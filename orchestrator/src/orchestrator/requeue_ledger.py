@@ -1,22 +1,32 @@
-"""The stateless part of the per-task requeue ledger: which lane a requeue takes, its
-record, the backoff a transient one arms, and the report a spent cap renders. The counts
-and histories live on the Scheduler (``orchestrator/src/orchestrator/scheduler.py::Scheduler.record_requeue``).
+"""The per-task requeue ledger: which lane a requeue takes, its record, the backoff a
+transient one arms, the report a spent cap renders, and the counts the retry caps read.
+
+``RequeueTally`` keeps the counts in the task row, in ``metadata.retry_ledger``, so they
+survive an orchestrator restart. The per-attempt histories do not: they live on the
+Scheduler (``orchestrator/src/orchestrator/scheduler.py::Scheduler.record_requeue``).
 """
 
 from __future__ import annotations
 
 import enum
+import logging
 import random
 import re
 from collections import Counter
-from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+from collections.abc import Awaitable, Callable, Mapping, Sequence
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
+from typing import Any
 
 from shared.cli_result import is_server_error_status
+from shared.task_metadata import RetryLedger
+from shared.task_read import TaskFound, TaskRead
 
 from orchestrator.requeue_cause import RequeueCause
+from orchestrator.task_write import MetadataWriteFailed, TaskMetadataWriter
 from orchestrator.triage_text import clip_passage, tail_passage
+
+logger = logging.getLogger(__name__)
 
 # LEGACY FALLBACK ONLY as of task 3315 (PRD contract C2).  The PRIMARY
 # transient-routing signal is the STRUCTURED ``api_error_status`` field,
@@ -179,6 +189,105 @@ class RequeueLane(enum.StrEnum):
 
 
 @dataclass(frozen=True)
+class RequeueCounts:
+    """How many of a task's requeues count toward each retry cap."""
+
+    genuine: int = 0
+    transient: int = 0
+
+    @classmethod
+    def from_metadata(cls, metadata: Mapping[str, Any] | None) -> RequeueCounts:
+        ledger = RetryLedger.from_metadata(metadata)
+        return cls(
+            genuine=ledger.genuine_requeue_count, transient=ledger.transient_requeue_count,
+        )
+
+    def after(self, lane: RequeueLane) -> RequeueCounts:
+        """The counts once a requeue has taken *lane*."""
+        match lane:
+            case RequeueLane.GENUINE:
+                return replace(self, genuine=self.genuine + 1)
+            case RequeueLane.TRANSIENT:
+                return replace(self, transient=self.transient + 1)
+            case RequeueLane.NON_COUNTING:
+                return self
+
+    def metadata_patch(self, metadata: Mapping[str, Any]) -> dict[str, Any]:
+        """The merge write that puts these counts in *metadata*'s row; empty when it holds them.
+
+        A merge write replaces ``retry_ledger`` whole, so the patch carries the
+        stored ledger's other keys, which the workflow's anti-thrash guards own.
+        """
+        if RequeueCounts.from_metadata(metadata) == self:
+            return {}
+        stored = metadata.get('retry_ledger')
+        return {
+            'retry_ledger': {
+                **(stored if isinstance(stored, dict) else {}),
+                'genuine_requeue_count': self.genuine,
+                'transient_requeue_count': self.transient,
+            },
+        }
+
+
+class RequeueTally:
+    """Each task's requeue counts, seeded from its row at dispatch and saved back to it.
+
+    Once the process knows a task, its own count wins over the row's, so a save
+    that did not land cannot bring the older stored count back.
+    """
+
+    def __init__(
+        self,
+        *,
+        read_task: Callable[[str], Awaitable[TaskRead]],
+        write_metadata: TaskMetadataWriter,
+    ) -> None:
+        self._read_task = read_task
+        self._write_metadata = write_metadata
+        self._counts: dict[str, RequeueCounts] = {}
+
+    def of(self, task_id: str) -> RequeueCounts:
+        return self._counts.get(task_id, RequeueCounts())
+
+    def seed(self, task_id: str, metadata: Mapping[str, Any] | None) -> None:
+        """Take the counts stored in *metadata* for a task the process does not know yet."""
+        self._counts.setdefault(task_id, RequeueCounts.from_metadata(metadata))
+
+    def count(self, task_id: str, lane: RequeueLane) -> RequeueCounts:
+        """Count one requeue that took *lane*, and return the task's new counts."""
+        counts = self.of(task_id).after(lane)
+        self._counts[task_id] = counts
+        return counts
+
+    def reset(self, task_id: str) -> None:
+        """Start the task from zero; kept as a count, so no later seed brings the old one back."""
+        self._counts[task_id] = RequeueCounts()
+
+    async def save(self, task_id: str) -> None:
+        """Write the task's counts to its row, unless it already holds them.
+
+        A failed read or write is logged and not raised: the next save writes
+        the full totals.
+        """
+        read = await self._read_task(task_id)
+        if not isinstance(read, TaskFound):
+            logger.warning(
+                'Task %s: requeue counts %s not saved, its row could not be read: %s',
+                task_id, self.of(task_id), read,
+            )
+            return
+        counts = self.of(task_id)
+        patch = counts.metadata_patch(read.task.get('metadata') or {})
+        if not patch:
+            return
+        try:
+            await self._write_metadata(task_id, patch, metadata_mode='merge')
+        except MetadataWriteFailed as exc:
+            logger.warning('Task %s: requeue counts %s not saved: %s', task_id, counts, exc)
+
+
+@dataclass(frozen=True)
 class RequeueRecord:
     """A single REQUEUED outcome for a task, tracked for the retry cap.
 
@@ -251,11 +360,14 @@ def render_retry_cap_report(
     history: list[RequeueRecord],
     cost_usd: float,
     outage: ServerErrorRequeues | None,
+    earlier_attempts: int,
 ) -> str:
     """Render the markdown report artifact for a retry-cap exhaustion event.
 
     Progressive-disclosure layout: header with totals, per-attempt timeline,
     then a documented SQL query for digging deeper into the event_store.
+    *earlier_attempts* is how many requeues the cap counted before an
+    orchestrator restart, which *history* cannot list.
     """
     exhausted_at = datetime.now(UTC).isoformat()
     lines = [
@@ -264,9 +376,13 @@ def render_retry_cap_report(
         f'- **Run ID:** {run_id}',
         f'- **Cap:** {cap}',
         f'- **Attempts recorded:** {len(history)}',
+    ]
+    if earlier_attempts > 0:
+        lines.append(f'- **Counted before a restart, not listed:** {earlier_attempts}')
+    lines.extend([
         f'- **Cost-to-date (this run):** ${cost_usd:.2f}',
         f'- **Exhausted at:** {exhausted_at}',
-    ]
+    ])
     if outage is not None:
         lines.append(f'- **Provider outage:** {outage.distribution()}')
     lines.extend(['', '## Timeline', ''])

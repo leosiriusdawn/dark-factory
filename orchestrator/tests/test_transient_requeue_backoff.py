@@ -81,7 +81,7 @@ class TestPendingTransientCooldownStamp:
 
     PRD open question 1.  ``record_requeue`` already runs strictly before
     ``Scheduler.release`` in ``Harness._run_slot``'s finally block, so the
-    cumulative ``_transient_requeue_counts`` value is post-increment by the
+    cumulative transient requeue count is post-increment by the
     time arming happens — but the count alone cannot say whether *this*
     requeue was transient.  A task with prior transients that then requeues
     GENUINELY would read a non-zero count and wrongly get a backoff,
@@ -163,11 +163,12 @@ class TestPendingTransientCooldownStamp:
         scheduler.release('T1', requeued=False)
         assert 'T1' not in scheduler._pending_transient_cooldown
 
-    def test_clear_requeue_count_drops_the_stamp(self):
+    @pytest.mark.asyncio
+    async def test_clear_requeue_count_drops_the_stamp(self):
         """DONE / cap-exhaust reset clears the stamp alongside the counters."""
         scheduler = self._scheduler()
         _requeue(scheduler, 'T1', api_error_status=529)
-        scheduler.clear_requeue_count('T1')
+        await scheduler.clear_requeue_count('T1')
         assert 'T1' not in scheduler._pending_transient_cooldown
         assert scheduler.transient_requeue_count('T1') == 0
 

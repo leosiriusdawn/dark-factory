@@ -1222,27 +1222,6 @@ class LedgerVerdict:
     trigger: str = ''
 
 
-def _build_retry_ledger(metadata: dict) -> RetryLedger:
-    """Safely reconstruct a :class:`RetryLedger` from ``metadata['retry_ledger']``.
-
-    Tolerates any shape of corruption a hand-edited or legacy metadata blob
-    might carry: a missing/None key, a non-dict value (a stray string, list,
-    or scalar — ``RetryLedger(**raw)`` would otherwise raise ``TypeError``
-    rather than the ``ValidationError`` callers expect), or a dict whose
-    fields fail pydantic validation (e.g. a non-numeric counter). Any of
-    these reset to a fresh all-zero ledger instead of crashing the calling
-    guard — mirrors the old per-field ``int(...)`` parsing's tolerance for a
-    mistyped value, now centralised for all three anti-thrash guards.
-    """
-    raw = metadata.get('retry_ledger')
-    if not isinstance(raw, dict):
-        return RetryLedger()
-    try:
-        return RetryLedger(**raw)
-    except (ValidationError, TypeError):
-        return RetryLedger()
-
-
 def evaluate_no_plan(ledger: RetryLedger, current_main_sha: str) -> LedgerVerdict:
     """Pure decision core for the no-plan-failure anti-thrash guard.
 
@@ -2208,7 +2187,7 @@ class TaskWorkflow:
         # The harness's _handle_outcome_post only special-cases REQUEUED/DONE;
         # MERGE_DEFERRED falls through with requeued=False, leaving a stranded
         # counter if we don't clear it here.
-        self.scheduler.clear_requeue_count(self.task_id)
+        await self.scheduler.clear_requeue_count(self.task_id)
         logger.info(
             'Task %s: train member workspace-green — parking in merge-deferred '
             '(group-merge worker owns done transition)',
@@ -2270,7 +2249,7 @@ class TaskWorkflow:
         # Clear any requeue counter accumulated from prior failed attempts: the
         # task's work is structurally complete — its branch was absorbed — so
         # old retry counts are no longer relevant.  Mirrors _enter_merge_deferred.
-        self.scheduler.clear_requeue_count(self.task_id)
+        await self.scheduler.clear_requeue_count(self.task_id)
         if self.event_store:
             self.event_store.emit(
                 EventType.merge_attempt,
@@ -8870,7 +8849,7 @@ class TaskWorkflow:
             current_main_sha = ''
 
         metadata = self.task.get('metadata') or {}
-        ledger = _build_retry_ledger(metadata)
+        ledger = RetryLedger.from_metadata(metadata)
 
         verdict = evaluate_no_plan(ledger, current_main_sha)
 
@@ -9082,7 +9061,7 @@ class TaskWorkflow:
         iter_entries, _ = self.artifacts.read_iteration_entries()
         current_iter_count = sum(1 for e in iter_entries if e.is_work)
 
-        ledger = _build_retry_ledger(metadata)
+        ledger = RetryLedger.from_metadata(metadata)
 
         verdict = evaluate_infra_resume(
             ledger, current_iter_count, recent_category,
@@ -9240,7 +9219,7 @@ class TaskWorkflow:
             )
             return None
 
-        ledger = _build_retry_ledger(metadata)
+        ledger = RetryLedger.from_metadata(metadata)
 
         verdict = evaluate_merge_thrash(
             ledger, prev_signature, current_signature,

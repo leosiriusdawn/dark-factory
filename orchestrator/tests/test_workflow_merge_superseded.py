@@ -61,6 +61,7 @@ def _make(*, task_id: str = '99') -> _Fixture:
     scheduler.update_task = AsyncMock(return_value=True)
     scheduler.set_task_status = AsyncMock()
     scheduler.get_status = AsyncMock(return_value='in-progress')
+    scheduler.clear_requeue_count = AsyncMock()
 
     git_ops = MagicMock()
     git_ops.get_main_sha = AsyncMock(return_value='SHA-A')
@@ -141,7 +142,7 @@ async def test_superseded_outcome_parks_as_merge_deferred(
     #     writer of _last_merge_block_reason in that method.
     # (d) clear_requeue_count was called — prevents stranded retry counter
     #     (mirrors _enter_merge_deferred; a regression dropping this call must fail).
-    cast(MagicMock, wf.scheduler.clear_requeue_count).assert_called_once_with('99')
+    cast(AsyncMock, wf.scheduler.clear_requeue_count).assert_awaited_once_with('99')
 
 
 # ---------------------------------------------------------------------------

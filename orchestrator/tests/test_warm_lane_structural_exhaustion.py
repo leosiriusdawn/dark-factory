@@ -26,7 +26,11 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from _git_fixtures import seed_repo
+from _retry_cap_rig import make_harness
 from _seed_script_stubs import seed_default_warm_base
+
+from orchestrator.harness import Harness
+from orchestrator.requeue_ledger import RequeueLane
 
 pytestmark = pytest.mark.medium
 
@@ -96,6 +100,17 @@ def _build_task_report(
     )
 
 
+def _lanes(harness: Harness) -> list[RequeueLane]:
+    return [record.lane for record in harness.scheduler.requeue_history('t1')]
+
+
+def _record_genuine(harness: Harness) -> int:
+    return harness.scheduler.record_requeue(
+        't1', phase='plan', reason='architect returned empty output', detail='d',
+        run_id='run-test', cost_usd=0.0,
+    )
+
+
 @pytest.mark.asyncio
 class TestWarmLanePoolExhaustedDoesNotCount:
     """Task 2988 prescribed observable: driving requeue_cap+2 EXHAUSTED
@@ -115,12 +130,10 @@ class TestWarmLanePoolExhaustedDoesNotCount:
         )
 
     async def test_warm_lane_pool_exhausted_does_not_count(self, tmp_path):
-        from test_retry_cap import _make_harness
-
         from orchestrator.workflow import WorkflowOutcome
 
         config = self._config(tmp_path)
-        harness = _make_harness(config)
+        harness = make_harness(config)
         trigger = AsyncMock()
         harness.scheduler.trigger_retry_cap_exhausted = trigger  # type: ignore[method-assign]
 
@@ -141,20 +154,18 @@ class TestWarmLanePoolExhaustedDoesNotCount:
         # No retry-cap escalation, no reblock arming: trigger never fired.
         assert trigger.await_count == 0
         # Neither the genuine nor the transient counter moved.
-        assert harness.scheduler._requeue_counts.get('t1', 0) == 0
+        assert _lanes(harness) == [RequeueLane.NON_COUNTING] * n
         assert harness.scheduler.transient_requeue_count('t1') == 0
         # The caller's requeued flag is preserved (cooldown path unaffected).
         assert all(r is True for r in results)
-        # ...but the attempt timeline is preserved for a later genuine failure.
-        assert len(harness.scheduler.requeue_history('t1')) == n
+        # ...and a later genuine failure is the first the cap counts.
+        assert _record_genuine(harness) == 1
 
     async def test_done_clears_and_counting_requeue_still_increments(self, tmp_path):
-        from test_retry_cap import _make_harness
-
         from orchestrator.workflow import WorkflowOutcome
 
         config = self._config(tmp_path)
-        harness = _make_harness(config)
+        harness = make_harness(config)
         harness.scheduler.trigger_retry_cap_exhausted = AsyncMock()  # type: ignore[method-assign]
 
         # A counts_against_requeue_cap=True REQUEUED DOES increment the genuine
@@ -168,7 +179,7 @@ class TestWarmLanePoolExhaustedDoesNotCount:
             ),
             True,
         )
-        assert harness.scheduler._requeue_counts['t1'] == 1
+        assert _lanes(harness) == [RequeueLane.GENUINE]
 
         # A non-counting EXHAUSTED requeue interleaves WITHOUT shifting it.
         await harness._apply_retry_cap(
@@ -178,14 +189,15 @@ class TestWarmLanePoolExhaustedDoesNotCount:
             ),
             True,
         )
-        assert harness.scheduler._requeue_counts['t1'] == 1
+        assert _lanes(harness) == [RequeueLane.GENUINE, RequeueLane.NON_COUNTING]
+        assert _record_genuine(harness) == 2
 
         # DONE clears everything.
         await harness._apply_retry_cap(
             't1', _build_task_report(WorkflowOutcome.DONE), False,
         )
-        assert 't1' not in harness.scheduler._requeue_counts
         assert harness.scheduler.requeue_history('t1') == []
+        assert _record_genuine(harness) == 1
 
 
 # ---------------------------------------------------------------------------

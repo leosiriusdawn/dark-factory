@@ -416,6 +416,8 @@ class TestRetryLedger:
         assert rl.last_no_plan_main_sha is None
         assert rl.last_merge_outcome_signature is None
         assert rl.merge_first_enqueued_at is None
+        assert rl.genuine_requeue_count == 0
+        assert rl.transient_requeue_count == 0
 
     def test_explicit_values_construct(self):
         rl = RetryLedger(
@@ -427,6 +429,8 @@ class TestRetryLedger:
             consecutive_merge_thrash=4,
             last_merge_outcome_signature='sig-1',
             merge_first_enqueued_at='2026-07-06T00:00:00+00:00',
+            genuine_requeue_count=6,
+            transient_requeue_count=7,
         )
         assert rl.consecutive_no_plan_failures == 2
         assert rl.total_no_plan_failures == 5
@@ -436,6 +440,8 @@ class TestRetryLedger:
         assert rl.consecutive_merge_thrash == 4
         assert rl.last_merge_outcome_signature == 'sig-1'
         assert rl.merge_first_enqueued_at == '2026-07-06T00:00:00+00:00'
+        assert rl.genuine_requeue_count == 6
+        assert rl.transient_requeue_count == 7
 
     def test_model_dump_round_trips_values(self):
         rl = RetryLedger(consecutive_no_plan_failures=2, last_no_plan_main_sha='abc123')
@@ -448,6 +454,28 @@ class TestRetryLedger:
         rl = RetryLedger(x_new_counter=3)  # type: ignore[call-arg]
         dumped = rl.model_dump()
         assert dumped['x_new_counter'] == 3
+
+    def test_from_metadata_reads_the_stored_ledger(self):
+        rl = RetryLedger.from_metadata({
+            'files': ['a.py'],
+            'retry_ledger': {
+                'total_no_plan_failures': 2, 'genuine_requeue_count': 4, 'x_new_counter': 3,
+            },
+        })
+        assert rl.total_no_plan_failures == 2
+        assert rl.genuine_requeue_count == 4
+        assert rl.model_dump()['x_new_counter'] == 3
+
+    @pytest.mark.parametrize('metadata', [
+        pytest.param(None, id='no-metadata'),
+        pytest.param({}, id='no-ledger'),
+        pytest.param({'retry_ledger': None}, id='null-ledger'),
+        pytest.param({'retry_ledger': 'corrupt'}, id='string-ledger'),
+        pytest.param({'retry_ledger': [1, 2]}, id='list-ledger'),
+        pytest.param({'retry_ledger': {'total_no_plan_failures': 'many'}}, id='non-numeric-counter'),
+    ])
+    def test_from_metadata_is_all_zero_for_an_unreadable_ledger(self, metadata: dict | None):
+        assert RetryLedger.from_metadata(metadata) == RetryLedger()
 
     # -- RetryLedger.normalize_cause_hint (staticmethod) --
     # Ported from test_workflow_signature_loop_guard.py::TestNormalizeCauseHint

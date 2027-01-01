@@ -71,7 +71,6 @@ DISPATCHES = Dropped('a restart ends every dispatch and workflow, and what is ke
 MID_WORK_HOLD = Dropped(
     "a task that was working holds nothing until its next start, so another task may take its keys first", OwnerTask(13856))
 RESERVE_NOW_PARK = Dropped('the owner loses its reservation: its reserve_now flag was cleared before the park was installed', OwnerTask(15761))
-RETRY_CAP_COUNTS = Dropped('both counts start from zero, so a thrashing task gets up to a full cap of further attempts', OwnerTask(15762))
 
 SCENES = TESTS + 'test_scheduler_restart_state_scenes.py'
 RECOVERED_HOLDS = TESTS + 'test_recovered_merge_holds.py'
@@ -173,6 +172,10 @@ ENTRIES: Entries = (
         RECOVERED_HOLDS, 'TestARejoinStampOwnsTheHold::test_a_stamp_restores_its_files_at_startup'))),
     *_held('recovery_emission.py', 'RecoveryVetoStreakTracker', ('_clock',), WIRED),
     *_held('recovery_emission.py', 'RecoveryVetoStreakTracker', ('_streaks',), OBSERVED),
+    *_held('requeue_ledger.py', 'RequeueTally', ('_read_task', '_write_metadata'), WIRED),
+    *_held('requeue_ledger.py', 'RequeueTally', ('_counts',), Restored('metadata.retry_ledger', RestartTest(
+        TESTS + 'test_retry_cap_restart.py',
+        'TestCountsSurviveARestart::test_the_cap_fires_at_its_total_across_a_restart'))),
     *_held('resume_record.py', 'ResumeRecord', ('_lock_depth', '_now', '_schema_version', 'db_path'), WIRED),
     *_held('resume_record.py', 'ResumeRowUnreadable', ('task_id',), VALUE),
     *_held('resume_row_faults.py', 'ResumeRowFaults', ('_escalate', '_resolve'), WIRED),
@@ -193,8 +196,9 @@ ENTRIES: Entries = (
     *_held('scheduler.py', 'Scheduler', (
         '_anchor_gate', '_attempts', '_eligibility', '_external_hold_reports', '_hold_history', '_later_start_unknowns',
         '_lookup_pins', '_main_conflicts', '_park_refusals', '_passed_over_count', '_pin_blocked', '_pin_journal',
-        '_premise_recheck_warner', '_queued_work_pause', '_recovery_veto_tracker', '_remembered_refusals', '_resume_row_faults',
-        '_storm_escapes', '_streak_registry', '_tip_checks', '_watchdog_state', 'age_anchors', 'lock_table', 'work_product'),
+        '_premise_recheck_warner', '_queued_work_pause', '_recovery_veto_tracker', '_remembered_refusals', '_requeue_tally',
+        '_resume_row_faults', '_storm_escapes', '_streak_registry', '_tip_checks', '_watchdog_state', 'age_anchors',
+        'lock_table', 'work_product'),
         COMPONENT),
     *_held('scheduler.py', 'Scheduler', (
         '_overrides_initialized', '_shutting_down', '_snapshot_write_lock', '_started', '_starvation_rehydrated'), PROCESS),
@@ -231,7 +235,6 @@ ENTRIES: Entries = (
     *_held('scheduler.py', 'Scheduler', (
         '_api_probes', '_backfill_grants', '_backfill_scan_cache', '_dispatched', '_dispatched_priority', '_merge_phase_at',
         '_pending_transient_cooldown', '_unconfirmed_claims', '_workflow_cancel_at'), DISPATCHES),
-    *_held('scheduler.py', 'Scheduler', ('_requeue_counts', '_transient_requeue_counts'), RETRY_CAP_COUNTS),
     *_held('scheduler_priority_lookup.py', 'LookupPins', ('_clock', '_current_store', '_project_root'), WIRED),
     *_held('scheduler_priority_lookup.py', 'LookupPins', ('_pins', '_read_at'), CACHE),
     *_held('starvation_state.py', 'StarvationStateStore', ('db_path',), WIRED),

@@ -304,6 +304,25 @@ class TestRedriveMember:
         )
 
     @pytest.mark.asyncio
+    async def test_redrive_clears_the_requeue_counts_before_the_pending_flip(
+        self, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Clearing rewrites metadata.retry_ledger, which a dispatched member's workflow also writes."""
+        from orchestrator.harness import build_train_callback_factory
+
+        sched = FakeScheduler()
+        await sched.set_task_status('5001', 'merge-deferred')
+        log = _ordered_call_log(sched, monkeypatch)
+
+        cbs = build_train_callback_factory(sched)('train-xyz')
+        assert cbs.redrive_member is not None
+        await cbs.redrive_member('5001', False, None)
+
+        assert log.index(('clear_requeue_count', '5001', None)) < log.index(
+            ('set_task_status', '5001', 'pending'),
+        )
+
+    @pytest.mark.asyncio
     async def test_redrive_on_main_marks_done_found_on_main(self) -> None:
         """redrive_member(mid, True, sha) marks seeded member done with found_on_main provenance."""
         from orchestrator.harness import build_train_callback_factory
@@ -427,7 +446,7 @@ class TestRedriveMember:
             ) -> None:
                 self.statuses.setdefault(task_id, []).append(status)
 
-            def clear_requeue_count(self, task_id: str) -> None:
+            async def clear_requeue_count(self, task_id: str) -> None:
                 pass
 
         sched = ErrorScheduler()
@@ -468,9 +487,10 @@ class _StampGitOps:
 def _ordered_call_log(
     sched: FakeScheduler, monkeypatch: pytest.MonkeyPatch,
 ) -> list[tuple[str, str, Any]]:
-    """Wrap the fake's two writers so their relative order is recorded."""
+    """Wrap the fake's writers so their relative order is recorded."""
     log: list[tuple[str, str, Any]] = []
     orig_update, orig_status = sched.update_task, sched.set_task_status
+    orig_clear = sched.clear_requeue_count
 
     async def update_task(task_id, metadata, **kwargs):
         log.append(('update_task', task_id, metadata))
@@ -480,8 +500,13 @@ def _ordered_call_log(
         log.append(('set_task_status', task_id, status))
         return await orig_status(task_id, status, **kwargs)
 
+    async def clear_requeue_count(task_id):
+        log.append(('clear_requeue_count', task_id, None))
+        await orig_clear(task_id)
+
     monkeypatch.setattr(sched, 'update_task', update_task)
     monkeypatch.setattr(sched, 'set_task_status', set_task_status)
+    monkeypatch.setattr(sched, 'clear_requeue_count', clear_requeue_count)
     return log
 
 

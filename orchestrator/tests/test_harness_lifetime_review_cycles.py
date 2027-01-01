@@ -84,6 +84,7 @@ def _harness(mock_orch_config: MagicMock, store: RunStore, events: EventStore) -
     h.scheduler.set_task_status = AsyncMock()
     h.scheduler.get_task = AsyncMock(return_value={'id': TASK_ID, 'metadata': {}})
     h.scheduler.update_task = AsyncMock(return_value=True)
+    h.scheduler.clear_requeue_count = AsyncMock()
     h.scheduler.release = MagicMock()
     h._run_store = store
     h._run_id = RUN_ID

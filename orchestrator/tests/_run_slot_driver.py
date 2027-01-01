@@ -45,6 +45,8 @@ def build_slot_harness(config: OrchestratorConfig, *, task_id: str) -> Harness:
     harness.scheduler.set_task_status = AsyncMock()
     harness.scheduler.update_task = AsyncMock(return_value=True)
     harness.scheduler.get_task = AsyncMock(return_value={'id': task_id, 'metadata': {}})
+    harness.scheduler.save_requeue_counts = AsyncMock()
+    harness.scheduler.clear_requeue_count = AsyncMock()
     harness.scheduler.release = MagicMock()
     harness.event_store = _RecordingEventStore()
     return harness

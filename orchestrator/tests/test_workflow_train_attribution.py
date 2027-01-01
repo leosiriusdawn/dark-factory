@@ -97,7 +97,7 @@ def _make(
     scheduler.get_status = AsyncMock(return_value='merge-deferred')
     scheduler.get_task = AsyncMock(return_value={'id': task_id, 'metadata': metadata or {}})
     scheduler.mark_done = AsyncMock()
-    scheduler.clear_requeue_count = MagicMock()
+    scheduler.clear_requeue_count = AsyncMock()
 
     if tasks_by_train_return is not None:
         scheduler.tasks_by_train = AsyncMock(return_value=tasks_by_train_return)

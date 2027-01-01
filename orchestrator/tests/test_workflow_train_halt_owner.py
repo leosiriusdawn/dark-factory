@@ -417,7 +417,7 @@ def _make_consumer_fixture(
     scheduler.get_status = AsyncMock(return_value='merge-deferred')
     scheduler.get_task = AsyncMock(return_value={'id': task_id, 'metadata': metadata or {}})
     scheduler.mark_done = AsyncMock()
-    scheduler.clear_requeue_count = MagicMock()
+    scheduler.clear_requeue_count = AsyncMock()
     scheduler.get_tasks = AsyncMock(return_value=[])
     scheduler.get_statuses = AsyncMock(
         return_value=(
@@ -694,7 +694,7 @@ async def test_consumer_no_merge_worker_preserves_existing_path(
     scheduler.get_status = AsyncMock(return_value='merge-deferred')
     scheduler.get_task = AsyncMock(return_value={'id': '103', 'metadata': {'train': {'id': 'T3', 'order': 2}}})
     scheduler.mark_done = AsyncMock()
-    scheduler.clear_requeue_count = MagicMock()
+    scheduler.clear_requeue_count = AsyncMock()
     scheduler.get_tasks = AsyncMock(return_value=[])
     scheduler.get_statuses = AsyncMock(
         return_value=({'101': 'merge-deferred', '102': 'merge-deferred', '103': 'merge-deferred'}, None)

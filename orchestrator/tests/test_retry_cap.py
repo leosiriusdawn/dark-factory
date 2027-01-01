@@ -2,13 +2,12 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
-from _orch_helpers import _init_harness_state_for_test
 from _packaged_defaults import load_packaged_defaults
+from _retry_cap_rig import StubEscalationQueue, build_529_report, build_report, make_harness
 from pydantic import ValidationError
 from shared.testing_elision import ends_in_elided, starts_with_elided
 
@@ -36,22 +35,6 @@ def scheduler(config: OrchestratorConfig) -> Scheduler:
     return Scheduler(config)
 
 
-@dataclass
-class _StubEscalationQueue:
-    """Records submit() calls without touching the filesystem."""
-
-    submitted: list = field(default_factory=list)
-    _next_id: int = 0
-
-    def make_id(self, task_id: str) -> str:
-        self._next_id += 1
-        return f'esc-{task_id}-{self._next_id}'
-
-    def submit(self, escalation) -> str:
-        self.submitted.append(escalation)
-        return escalation.id
-
-
 def _record_one(
     scheduler: Scheduler,
     task_id: str = 't1',
@@ -69,6 +52,10 @@ def _record_one(
         run_id=run_id,
         cost_usd=cost_usd,
     )
+
+
+def _lanes(scheduler: Scheduler, task_id: str = 't1') -> list[RequeueLane]:
+    return [record.lane for record in scheduler.requeue_history(task_id)]
 
 
 # --- Config: transient_requeue_cap field -------------------------------------
@@ -120,9 +107,7 @@ class TestDualCounter:
     def test_transient_does_not_touch_genuine_counter(self, scheduler: Scheduler):
         count = self._record_transient(scheduler)
         assert count == 0  # genuine count is 0
-        assert 't1' not in scheduler._requeue_counts
-        assert scheduler._transient_requeue_counts['t1'] == 1
-        assert len(scheduler._requeue_history['t1']) == 1
+        assert _lanes(scheduler) == [RequeueLane.TRANSIENT]
         assert scheduler.transient_requeue_count('t1') == 1
 
     def test_mixed_sequence_genuine_transient_genuine(self, scheduler: Scheduler):
@@ -131,9 +116,8 @@ class TestDualCounter:
         c2 = self._record_transient(scheduler)
         c3 = _record_one(scheduler)
         assert (c1, c2, c3) == (1, 1, 2)
-        assert scheduler._requeue_counts['t1'] == 2
-        assert scheduler._transient_requeue_counts['t1'] == 1
-        history = scheduler._requeue_history['t1']
+        assert scheduler.transient_requeue_count('t1') == 1
+        history = scheduler.requeue_history('t1')
         assert len(history) == 3
         assert [r.attempt for r in history] == [1, 2, 3]
 
@@ -143,11 +127,10 @@ class TestDualCounter:
 
 class TestRecordRequeueNonCounting:
     """Task 2988 (PRD ε / W3): ``record_requeue(counts_against_cap=False)`` is
-    a THIRD route — the requeue is recorded in ``_requeue_history`` (preserving
-    the attempt timeline for a later genuine failure's cap-exhaust report) but
-    increments NEITHER the genuine ``_requeue_counts`` nor the transient
-    ``_transient_requeue_counts``, so a WarmLanePoolExhausted requeue never
-    trips either retry-cap escalation.  A pool-level structural-exhaustion L2
+    a THIRD route — the requeue is recorded in the history (preserving the
+    attempt timeline for a later genuine failure's cap-exhaust report) but
+    increments NEITHER the genuine nor the transient count, so a
+    WarmLanePoolExhausted requeue never trips either retry-cap escalation.  A pool-level structural-exhaustion L2
     is the sole loud signal for sustained exhaustion.  Backward-compatible:
     the kwarg defaults True, so every existing caller is unchanged.
     """
@@ -168,8 +151,6 @@ class TestRecordRequeueNonCounting:
     def test_non_counting_returns_zero_and_touches_no_counter(self, scheduler: Scheduler):
         count = self._record_non_counting(scheduler)
         assert count == 0
-        assert 't1' not in scheduler._requeue_counts
-        assert 't1' not in scheduler._transient_requeue_counts
         assert scheduler.transient_requeue_count('t1') == 0
 
     def test_non_counting_still_records_history(self, scheduler: Scheduler):
@@ -197,9 +178,8 @@ class TestRecordRequeueNonCounting:
             cost_usd=1.0, counts_against_cap=False,
         )
         assert count == 0
-        assert 't1' not in scheduler._requeue_counts
-        assert 't1' not in scheduler._transient_requeue_counts
-        assert len(scheduler.requeue_history('t1')) == 1
+        assert scheduler.transient_requeue_count('t1') == 0
+        assert _lanes(scheduler) == [RequeueLane.NON_COUNTING]
 
 
 class TestRecordRequeueFieldFirstRouting:
@@ -229,10 +209,8 @@ class TestRecordRequeueFieldFirstRouting:
         count = self._record(scheduler, api_error_status=529)
 
         assert count == 0  # genuine count untouched
-        assert 't1' not in scheduler._requeue_counts
-        assert scheduler._transient_requeue_counts['t1'] == 1
         assert scheduler.transient_requeue_count('t1') == 1
-        assert len(scheduler._requeue_history['t1']) == 1
+        assert _lanes(scheduler) == [RequeueLane.TRANSIENT]
 
     @pytest.mark.parametrize('status', [429, 404, 401])
     def test_non_5xx_field_routes_genuine(self, scheduler: Scheduler, status: int):
@@ -241,8 +219,7 @@ class TestRecordRequeueFieldFirstRouting:
         count = self._record(scheduler, api_error_status=status)
 
         assert count == 1
-        assert scheduler._requeue_counts['t1'] == 1
-        assert 't1' not in scheduler._transient_requeue_counts
+        assert scheduler.transient_requeue_count('t1') == 0
 
     def test_absent_field_falls_back_to_legacy_marker_regex(self, scheduler: Scheduler):
         """No kwarg at all: the legacy marker in the reason still routes
@@ -257,8 +234,7 @@ class TestRecordRequeueFieldFirstRouting:
         )
 
         assert count == 0
-        assert 't1' not in scheduler._requeue_counts
-        assert scheduler._transient_requeue_counts['t1'] == 1
+        assert scheduler.transient_requeue_count('t1') == 1
 
     def test_non_counting_route_still_wins_over_5xx_field(self, scheduler: Scheduler):
         """Route 1 (task 2988) is decided FIRST and keeps winning: a
@@ -268,9 +244,8 @@ class TestRecordRequeueFieldFirstRouting:
         count = self._record(scheduler, counts_against_cap=False, api_error_status=529)
 
         assert count == 0
-        assert 't1' not in scheduler._requeue_counts
-        assert 't1' not in scheduler._transient_requeue_counts
-        assert len(scheduler._requeue_history['t1']) == 1
+        assert scheduler.transient_requeue_count('t1') == 0
+        assert _lanes(scheduler) == [RequeueLane.NON_COUNTING]
 
 
 class TestCounter:
@@ -279,9 +254,9 @@ class TestCounter:
         assert _record_one(scheduler, 't1') == 2
         assert _record_one(scheduler, 't2') == 1
         assert _record_one(scheduler, 't1') == 3
-        assert scheduler._requeue_counts == {'t1': 3, 't2': 1}
-        assert len(scheduler._requeue_history['t1']) == 3
-        assert len(scheduler._requeue_history['t2']) == 1
+        assert _record_one(scheduler, 't2') == 2
+        assert _lanes(scheduler, 't1') == [RequeueLane.GENUINE] * 3
+        assert _lanes(scheduler, 't2') == [RequeueLane.GENUINE] * 2
 
     def test_history_captures_record_fields(self, scheduler: Scheduler):
         _record_one(
@@ -301,27 +276,27 @@ class TestCounter:
         assert record.cost_usd == pytest.approx(4.25)
         assert record.timestamp > 0
 
-    def test_clear_requeue_count(self, scheduler: Scheduler):
+    @pytest.mark.asyncio
+    async def test_clear_requeue_count(self, scheduler: Scheduler):
         _record_one(scheduler, 't1')
         _record_one(scheduler, 't1')
-        scheduler.clear_requeue_count('t1')
-        assert 't1' not in scheduler._requeue_counts
-        assert 't1' not in scheduler._requeue_history
+        await scheduler.clear_requeue_count('t1')
+        assert scheduler.requeue_history('t1') == []
         # Next requeue starts from 1 again.
         assert _record_one(scheduler, 't1') == 1
 
-    def test_clear_also_clears_transient_counter(self, scheduler: Scheduler):
+    @pytest.mark.asyncio
+    async def test_clear_also_clears_transient_counter(self, scheduler: Scheduler):
         _529 = 'Planning failed: agent API error: HTTP 529'
         scheduler.record_requeue(
             't1', phase='plan', reason=_529, detail=_529, run_id='r', cost_usd=1.0,
         )
         _record_one(scheduler, 't1')
         assert scheduler.transient_requeue_count('t1') == 1
-        scheduler.clear_requeue_count('t1')
-        assert 't1' not in scheduler._requeue_counts
-        assert 't1' not in scheduler._requeue_history
-        assert 't1' not in scheduler._transient_requeue_counts
+        await scheduler.clear_requeue_count('t1')
+        assert scheduler.requeue_history('t1') == []
         assert scheduler.transient_requeue_count('t1') == 0
+        assert _record_one(scheduler, 't1') == 1
 
 
 # --- trigger_retry_cap_exhausted ---------------------------------------------
@@ -333,7 +308,7 @@ class TestTriggerRetryCapExhausted:
         self, scheduler: Scheduler, tmp_path: Path, monkeypatch
     ):
         scheduler.set_task_status = AsyncMock()
-        queue = _StubEscalationQueue()
+        queue = StubEscalationQueue()
         for i in range(3):
             _record_one(scheduler, 't1', reason=f'attempt-{i}', cost_usd=2.0)
 
@@ -413,8 +388,8 @@ class TestTriggerRetryCapExhausted:
         )
 
         scheduler.set_task_status.assert_any_await('t1', 'blocked')
-        assert 't1' not in scheduler._requeue_counts
-        assert 't1' not in scheduler._requeue_history
+        assert scheduler.requeue_history('t1') == []
+        assert _record_one(scheduler, 't1') == 1
 
     @pytest.mark.asyncio
     async def test_emits_event_store_row(
@@ -468,7 +443,7 @@ class TestTriggerRetryCapExhausted:
         scheduler.set_task_status = AsyncMock(
             side_effect=RuntimeError('memory unreachable')
         )
-        queue = _StubEscalationQueue()
+        queue = StubEscalationQueue()
         _record_one(scheduler, 't1')
 
         await scheduler.trigger_retry_cap_exhausted(
@@ -494,7 +469,7 @@ class TestTriggerRetryCapExhausted:
                 emitted.append((event_type, kwargs))
 
         scheduler.event_store = _FakeEventStore()  # type: ignore[assignment]
-        queue = _StubEscalationQueue()
+        queue = StubEscalationQueue()
         for i in range(3):
             _record_one(scheduler, 't1', reason=f'r{i}', cost_usd=1.0)
 
@@ -584,11 +559,11 @@ class TestCapExhaustNamesProviderOutage:
 
     async def _trigger(
         self, scheduler: Scheduler, tmp_path: Path, *, cap: int,
-    ) -> tuple[_StubEscalationQueue, MagicMock, Path | None]:
+    ) -> tuple[StubEscalationQueue, MagicMock, Path | None]:
         scheduler.set_task_status = AsyncMock()
         event_store = MagicMock(spec=EventStore)
         scheduler.event_store = event_store
-        queue = _StubEscalationQueue()
+        queue = StubEscalationQueue()
         report_path = await scheduler.trigger_retry_cap_exhausted(
             't1',
             run_id='run-abc',
@@ -700,11 +675,11 @@ class TestRetryCapTriageText:
 
     async def _trigger(
         self, scheduler: Scheduler, tmp_path: Path,
-    ) -> tuple[_StubEscalationQueue, MagicMock, Path | None]:
+    ) -> tuple[StubEscalationQueue, MagicMock, Path | None]:
         scheduler.set_task_status = AsyncMock()
         event_store = MagicMock(spec=EventStore)
         scheduler.event_store = event_store
-        queue = _StubEscalationQueue()
+        queue = StubEscalationQueue()
         report_path = await scheduler.trigger_retry_cap_exhausted(
             't1', run_id='run-abc', cost_usd=0.0, escalation_queue=queue,
             reports_dir=tmp_path / 'reports',
@@ -903,7 +878,7 @@ class TestRequeueCauseRecorded:
         from escalation.models import Escalation
 
         scheduler.set_task_status = AsyncMock()
-        queue = _StubEscalationQueue()
+        queue = StubEscalationQueue()
         self._record_storm(scheduler)
 
         await scheduler.trigger_retry_cap_exhausted(
@@ -923,7 +898,7 @@ class TestRequeueCauseRecorded:
         self, scheduler: Scheduler, tmp_path: Path,
     ):
         scheduler.set_task_status = AsyncMock()
-        queue = _StubEscalationQueue()
+        queue = StubEscalationQueue()
         self._record_storm(scheduler)
 
         await scheduler.trigger_retry_cap_exhausted(
@@ -939,49 +914,6 @@ class TestRequeueCauseRecorded:
 # --- Harness-level integration -----------------------------------------------
 
 
-def _build_report(outcome, *, cost_usd: float = 5.0, steward_cost_usd: float = 2.5):
-    from orchestrator.run_reports import TaskReport
-
-    return TaskReport(
-        task_id='t1',
-        title='T1',
-        outcome=outcome,
-        cost_usd=cost_usd,
-        steward_cost_usd=steward_cost_usd,
-        block_reason='architect returned empty output',
-        block_detail='see iteration log',
-        block_phase='plan',
-    )
-
-
-def _build_529_report(
-    outcome,
-    *,
-    cost_usd: float = 5.0,
-    steward_cost_usd: float = 2.5,
-    block_reason: str = 'Planning failed: agent API error: HTTP 529',
-    block_phase: str = 'plan',
-    api_error_status: int | None = None,
-):
-    """A 529-flavoured report.  Defaults carry the 5xx evidence in the LEGACY
-    marker prose; ``_build_field_only_529_report`` flips it to the structured
-    field instead.  Both shapes share this one construction site so the pair
-    of tests that contrast them cannot drift apart."""
-    from orchestrator.run_reports import TaskReport
-
-    return TaskReport(
-        task_id='t1',
-        title='T1',
-        outcome=outcome,
-        cost_usd=cost_usd,
-        steward_cost_usd=steward_cost_usd,
-        block_reason=block_reason,
-        block_detail='transient provider overload',
-        block_phase=block_phase,
-        api_error_status=api_error_status,
-    )
-
-
 def _build_field_only_529_report(outcome, **kwargs):
     """Task 3315: a REQUEUED report whose ONLY 5xx evidence is the structured
     ``api_error_status`` field — ``block_reason`` is deliberately MARKER-FREE,
@@ -989,27 +921,14 @@ def _build_field_only_529_report(outcome, **kwargs):
 
     A thin delegator, NOT a second builder: it overrides exactly the three
     fields that differ, so there is nothing here to fall out of sync with
-    ``_build_529_report``."""
-    return _build_529_report(
+    ``build_529_report``."""
+    return build_529_report(
         outcome,
         block_reason='implementer produced zero output',
         block_phase='execute',
         api_error_status=529,
         **kwargs,
     )
-
-
-def _make_harness(config: OrchestratorConfig):
-    """Minimal Harness instance for calling _apply_retry_cap directly."""
-    from orchestrator.harness import Harness
-
-    harness = Harness.__new__(Harness)
-    _init_harness_state_for_test(harness)  # task 1449: initialise digest counters
-    harness.config = config
-    harness.scheduler = Scheduler(config)
-    harness._escalation_queue = None
-    harness._run_id = 'run-test'
-    return harness
 
 
 class TestHarnessIntegration:
@@ -1022,25 +941,25 @@ class TestHarnessIntegration:
         """With requeue_cap=3, cap fires on the 3rd REQUEUED, not the 2nd."""
         from orchestrator.workflow import WorkflowOutcome
 
-        harness = _make_harness(config)
+        harness = make_harness(config)
         trigger = AsyncMock()
         harness.scheduler.trigger_retry_cap_exhausted = trigger  # type: ignore[method-assign]
 
         # After 2 REQUEUEDs: no trigger call.
         requeued_after_1 = await harness._apply_retry_cap(
-            't1', _build_report(WorkflowOutcome.REQUEUED), True,
+            't1', build_report(WorkflowOutcome.REQUEUED), True,
         )
         requeued_after_2 = await harness._apply_retry_cap(
-            't1', _build_report(WorkflowOutcome.REQUEUED), True,
+            't1', build_report(WorkflowOutcome.REQUEUED), True,
         )
         assert requeued_after_1 is True
         assert requeued_after_2 is True
         assert trigger.await_count == 0
-        assert harness.scheduler._requeue_counts['t1'] == 2
+        assert _lanes(harness.scheduler) == [RequeueLane.GENUINE] * 2
 
         # 3rd REQUEUED fires the trigger exactly once and returns requeued=False.
         requeued_after_3 = await harness._apply_retry_cap(
-            't1', _build_report(WorkflowOutcome.REQUEUED), True,
+            't1', build_report(WorkflowOutcome.REQUEUED), True,
         )
         assert requeued_after_3 is False  # cap path suppresses cooldown
         assert trigger.await_count == 1
@@ -1061,19 +980,19 @@ class TestHarnessIntegration:
 
         cfg = OrchestratorConfig(max_per_module=1, project_root=tmp_path)
         cap = cfg.requeue_cap
-        harness = _make_harness(cfg)
+        harness = make_harness(cfg)
         trigger = AsyncMock()
         monkeypatch.setattr(harness.scheduler, 'trigger_retry_cap_exhausted', trigger)
 
         for _ in range(cap - 1):
             requeued = await harness._apply_retry_cap(
-                't1', _build_report(WorkflowOutcome.REQUEUED), True,
+                't1', build_report(WorkflowOutcome.REQUEUED), True,
             )
             assert requeued is True
         assert trigger.await_count == 0
 
         requeued_at_cap = await harness._apply_retry_cap(
-            't1', _build_report(WorkflowOutcome.REQUEUED), True,
+            't1', build_report(WorkflowOutcome.REQUEUED), True,
         )
         assert requeued_at_cap is False
         assert trigger.await_count == 1
@@ -1084,27 +1003,24 @@ class TestHarnessIntegration:
     async def test_done_clears_counter(self, config: OrchestratorConfig):
         from orchestrator.workflow import WorkflowOutcome
 
-        harness = _make_harness(config)
+        harness = make_harness(config)
         harness.scheduler.trigger_retry_cap_exhausted = AsyncMock()  # type: ignore[method-assign]
 
         await harness._apply_retry_cap(
-            't1', _build_report(WorkflowOutcome.REQUEUED), True,
+            't1', build_report(WorkflowOutcome.REQUEUED), True,
         )
         await harness._apply_retry_cap(
-            't1', _build_report(WorkflowOutcome.REQUEUED), True,
+            't1', build_report(WorkflowOutcome.REQUEUED), True,
         )
-        assert harness.scheduler._requeue_counts['t1'] == 2
+        assert _lanes(harness.scheduler) == [RequeueLane.GENUINE] * 2
 
         await harness._apply_retry_cap(
-            't1', _build_report(WorkflowOutcome.DONE), False,
+            't1', build_report(WorkflowOutcome.DONE), False,
         )
-        assert 't1' not in harness.scheduler._requeue_counts
+        assert harness.scheduler.requeue_history('t1') == []
 
         # Subsequent REQUEUED starts fresh at 1.
-        await harness._apply_retry_cap(
-            't1', _build_report(WorkflowOutcome.REQUEUED), True,
-        )
-        assert harness.scheduler._requeue_counts['t1'] == 1
+        assert _record_one(harness.scheduler, 't1') == 1
 
     @pytest.mark.asyncio
     async def test_cap_action_returns_false_even_when_caller_requeued_true(
@@ -1113,20 +1029,20 @@ class TestHarnessIntegration:
         """When cap fires, _apply_retry_cap returns False so release() skips cooldown."""
         from orchestrator.workflow import WorkflowOutcome
 
-        harness = _make_harness(config)
+        harness = make_harness(config)
         harness.scheduler.trigger_retry_cap_exhausted = AsyncMock()  # type: ignore[method-assign]
 
         # Pre-seed 2 attempts (not yet at cap).
         await harness._apply_retry_cap(
-            't1', _build_report(WorkflowOutcome.REQUEUED), True,
+            't1', build_report(WorkflowOutcome.REQUEUED), True,
         )
         await harness._apply_retry_cap(
-            't1', _build_report(WorkflowOutcome.REQUEUED), True,
+            't1', build_report(WorkflowOutcome.REQUEUED), True,
         )
 
         # Cap-firing attempt must return False regardless of caller's input.
         result = await harness._apply_retry_cap(
-            't1', _build_report(WorkflowOutcome.REQUEUED), True,
+            't1', build_report(WorkflowOutcome.REQUEUED), True,
         )
         assert result is False
 
@@ -1140,7 +1056,7 @@ class TestHarnessIntegration:
         """
         from orchestrator.workflow import WorkflowOutcome
 
-        harness = _make_harness(config)
+        harness = make_harness(config)
         harness.scheduler.trigger_retry_cap_exhausted = AsyncMock(  # type: ignore[method-assign]
             side_effect=RuntimeError('boom')
         )
@@ -1148,7 +1064,7 @@ class TestHarnessIntegration:
         result: bool | None = None
         for _ in range(3):
             result = await harness._apply_retry_cap(
-                't1', _build_report(WorkflowOutcome.REQUEUED), True,
+                't1', build_report(WorkflowOutcome.REQUEUED), True,
             )
         # Cap fired on the 3rd call — returned False despite the exception.
         assert result is False
@@ -1168,7 +1084,7 @@ class TestHarnessDualCeiling:
             requeue_cap=3,
             transient_requeue_cap=2,
         )
-        return _make_harness(cfg)
+        return make_harness(cfg)
 
     @pytest.mark.asyncio
     async def test_transient_does_not_fire_genuine_cap(self, tmp_path):
@@ -1177,14 +1093,14 @@ class TestHarnessDualCeiling:
         trigger = AsyncMock()
         harness.scheduler.trigger_retry_cap_exhausted = trigger  # type: ignore[method-assign]
 
-        # 1st transient REQUEUED — no trigger, genuine counter stays empty
+        # 1st transient REQUEUED — no trigger, and it takes the transient lane
         r1 = await harness._apply_retry_cap(
-            't1', _build_529_report(WorkflowOutcome.REQUEUED), True,
+            't1', build_529_report(WorkflowOutcome.REQUEUED), True,
         )
         assert r1 is True
         assert trigger.await_count == 0
-        assert 't1' not in harness.scheduler._requeue_counts
-        assert harness.scheduler._transient_requeue_counts['t1'] == 1
+        assert _lanes(harness.scheduler) == [RequeueLane.TRANSIENT]
+        assert harness.scheduler.transient_requeue_count('t1') == 1
 
     @pytest.mark.asyncio
     async def test_transient_cap_fires_at_transient_ceiling(self, tmp_path):
@@ -1195,13 +1111,13 @@ class TestHarnessDualCeiling:
 
         # 1st transient — no trigger
         await harness._apply_retry_cap(
-            't1', _build_529_report(WorkflowOutcome.REQUEUED), True,
+            't1', build_529_report(WorkflowOutcome.REQUEUED), True,
         )
         assert trigger.await_count == 0
 
         # 2nd transient — hits transient_requeue_cap=2, trigger fires with cap=2
         r2 = await harness._apply_retry_cap(
-            't1', _build_529_report(WorkflowOutcome.REQUEUED), True,
+            't1', build_529_report(WorkflowOutcome.REQUEUED), True,
         )
         assert r2 is False
         assert trigger.await_count == 1
@@ -1219,12 +1135,12 @@ class TestHarnessDualCeiling:
         # 3 genuine requeues must fire at cap=3 regardless of transient state
         for _ in range(2):
             await harness._apply_retry_cap(
-                't2', _build_report(WorkflowOutcome.REQUEUED), True,
+                't2', build_report(WorkflowOutcome.REQUEUED), True,
             )
         assert trigger.await_count == 0
 
         r3 = await harness._apply_retry_cap(
-            't2', _build_report(WorkflowOutcome.REQUEUED), True,
+            't2', build_report(WorkflowOutcome.REQUEUED), True,
         )
         assert r3 is False
         assert trigger.await_count == 1
@@ -1249,12 +1165,13 @@ class TestHarnessDualCeiling:
 
         # Pre-seed: transient counter already at transient ceiling, genuine at cap-1.
         # We bypass _apply_retry_cap to avoid earlier cap firings.
-        harness.scheduler._transient_requeue_counts['t1'] = 2  # at transient_requeue_cap
-        harness.scheduler._requeue_counts['t1'] = 2            # one below requeue_cap
+        for _ in range(2):
+            _record_one(harness.scheduler, 't1', reason='Planning failed: agent API error: HTTP 529')
+            _record_one(harness.scheduler, 't1')
 
         # Final genuine requeue: genuine→3 (= requeue_cap), transient stays at 2 (= transient_cap).
         r = await harness._apply_retry_cap(
-            't1', _build_report(WorkflowOutcome.REQUEUED), True,
+            't1', build_report(WorkflowOutcome.REQUEUED), True,
         )
         assert r is False
         assert trigger.await_count == 1
@@ -1266,8 +1183,8 @@ class TestHarnessDualCeiling:
 
 class TestHarnessThreadsApiErrorStatus:
     """Task 3315 (PRD contract C2): the whole chain — ``TerminalReport ->
-    TaskReport -> record_requeue -> transient_api_error_status ->
-    _transient_requeue_counts`` — driven through the real ``_apply_retry_cap``
+    TaskReport -> record_requeue -> transient_api_error_status -> the
+    transient count`` — driven through the real ``_apply_retry_cap``
     with a real Scheduler, on a report whose reason carries NO marker.
     """
 
@@ -1278,7 +1195,7 @@ class TestHarnessThreadsApiErrorStatus:
             requeue_cap=3,
             transient_requeue_cap=2,
         )
-        return _make_harness(cfg)
+        return make_harness(cfg)
 
     @pytest.mark.asyncio
     async def test_field_only_report_lands_in_transient_bucket(self, tmp_path):
@@ -1294,8 +1211,8 @@ class TestHarnessThreadsApiErrorStatus:
 
         assert requeued is True
         assert trigger.await_count == 0
-        assert 't1' not in harness.scheduler._requeue_counts
-        assert harness.scheduler._transient_requeue_counts['t1'] == 1
+        assert _lanes(harness.scheduler) == [RequeueLane.TRANSIENT]
+        assert harness.scheduler.transient_requeue_count('t1') == 1
 
     @pytest.mark.asyncio
     async def test_field_only_report_fires_transient_ceiling_not_genuine(self, tmp_path):
@@ -1336,8 +1253,8 @@ class TestHarnessThreadsApiErrorStatus:
 
         await harness._apply_retry_cap('t1', report, True)
 
-        assert harness.scheduler._requeue_counts['t1'] == 1
-        assert 't1' not in harness.scheduler._transient_requeue_counts
+        assert _lanes(harness.scheduler) == [RequeueLane.GENUINE]
+        assert harness.scheduler.transient_requeue_count('t1') == 0
 
 
 class TestHarnessThreadsRequeueCause:
@@ -1365,7 +1282,7 @@ class TestHarnessThreadsRequeueCause:
     async def test_apply_retry_cap_records_the_cause(
         self, config: OrchestratorConfig,
     ):
-        harness = _make_harness(config)
+        harness = make_harness(config)
 
         await harness._apply_retry_cap(
             't1', self._report(RequeueCause.MODULE_LOCK_CONFLICT), True,
@@ -1386,7 +1303,7 @@ class TestHarnessThreadsRequeueCause:
         from orchestrator import digest
 
         escalations_dir = tmp_path / 'escalations'
-        harness = _make_harness(config)
+        harness = make_harness(config)
         harness._escalation_queue = EscalationQueue(escalations_dir)
         harness.scheduler.set_task_status = AsyncMock()
 

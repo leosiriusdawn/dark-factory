@@ -632,7 +632,7 @@ _RECURRENCE_KEY_MAX_LEN = 100
 class RetryLedger(BaseModel):
     """``metadata.retry_ledger`` — anti-thrash counters (PRD §5).
 
-    ``extra='allow'`` so a future 9th counter survives round-trip without a
+    ``extra='allow'`` so a future counter survives round-trip without a
     schema bump.
     """
 
@@ -646,6 +646,24 @@ class RetryLedger(BaseModel):
     consecutive_merge_thrash: int = 0
     last_merge_outcome_signature: str | None = None
     merge_first_enqueued_at: str | None = None
+    genuine_requeue_count: int = 0
+    transient_requeue_count: int = 0
+
+    @classmethod
+    def from_metadata(cls, metadata: Mapping[str, Any] | None) -> RetryLedger:
+        """Parse ``metadata['retry_ledger']``; all-zero when it is absent or unreadable.
+
+        Unreadable covers a non-dict ledger and one whose fields fail
+        validation (a non-numeric counter), so a hand-edited or legacy row
+        resets the counters instead of crashing the guard that reads them.
+        """
+        raw = (metadata or {}).get('retry_ledger')
+        if not isinstance(raw, dict):
+            return cls()
+        try:
+            return cls(**raw)
+        except (ValidationError, TypeError):
+            return cls()
 
     @staticmethod
     def normalize_cause_hint(hint: str | None) -> str:
@@ -972,7 +990,7 @@ class RoutingState(BaseModel):
     def from_metadata(cls, metadata: dict | None) -> RoutingState:
         """Safely reconstruct a :class:`RoutingState` from ``metadata['routing']``.
 
-        Mirrors ``orchestrator.workflow._build_retry_ledger``'s tolerance: a
+        Mirrors :meth:`RetryLedger.from_metadata`'s tolerance: a
         missing/None ``metadata``, a missing/non-dict ``routing`` key, or a
         dict that fails validation all degrade to a fresh default
         ``RoutingState()`` rather than raising — routing telemetry must
