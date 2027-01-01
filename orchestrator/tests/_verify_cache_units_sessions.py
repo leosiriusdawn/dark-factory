@@ -12,6 +12,7 @@ from _verify_cache_test_units import NOW
 
 from orchestrator.deployed_sha import DeployedSha
 from orchestrator.flake_ledger import DebtRow
+from orchestrator.verify_cache.modes import VerifyRole
 from orchestrator.verify_cache.registry import Registry
 from orchestrator.verify_cache.units import collector, dispatch, journal
 from orchestrator.verify_cache.units import documents as docs
@@ -19,6 +20,8 @@ from orchestrator.verify_cache.units.evidence import EvidenceFiles
 from orchestrator.verify_cache.units.filing import DivergenceFiling
 from orchestrator.verify_cache.units.state import ClassRecord
 from orchestrator.verify_cache.units.store import TestUnitStore
+from orchestrator.verify_cache.units.verify_record import LegSession, SessionUse, TestUnitsRecord
+from orchestrator.verify_evidence import Leg
 
 RUST = docs.TestUnitClass.RUST
 INFRA = docs.TestUnitClass.INFRA
@@ -77,6 +80,22 @@ def report(
         recordings=recordings, builds=builds, not_recorded=dict(not_recorded or {}), divergences=divergences,
         drawn=(), canary=canary, complete=complete,
     )
+
+
+def reported(
+    report_: docs.SessionReport, *, started_at: datetime = NOW, classes_on: frozenset[docs.TestUnitClass] = frozenset(),
+) -> LegSession:
+    """One test command's session, handed over at *started_at*, that left *report_*."""
+    use = SessionUse.VOID if report_.void else SessionUse.REPORTED
+    return LegSession('alpha', Leg.TEST, use, None, report_, False, False, False, classes_on, started_at=started_at)
+
+
+def verify_record(
+    *sessions: LegSession, role: VerifyRole = 'merge', host: str = 'runner-1',
+    classes: frozenset[docs.TestUnitClass] = frozenset({RUST}),
+) -> TestUnitsRecord:
+    """The record of a *role* verify on *host* that allowed *classes*."""
+    return TestUnitsRecord.of(DEPLOYED, sessions, classes=classes, role=role, host=host)
 
 
 # --- the dispatcher's units access ---------------------------------------------------------------

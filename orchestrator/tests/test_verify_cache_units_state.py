@@ -278,6 +278,28 @@ class TestStorms:
         assert sorted(_kinds(moved)) == [NoticeKind.STATE_CHANGED, NoticeKind.STORM]
 
 
+class TestTheCanaryOfAHost:
+    @pytest.mark.parametrize(('host', 'due'), [
+        (None, True),
+        (state.HostRecord('runner-1'), True),
+        (_host(canary_failing_since=NOW - HOUR), True),
+        (_host(canary_passed_at=NOW - DAY), True),
+        (_host(canary_passed_at=NOW - DAY + SECOND), False),
+    ], ids=['no-row', 'never-passed', 'failing', 'passed-a-day-ago', 'passed-within-the-day'])
+    def test_is_due_once_a_day_and_while_it_fails(self, host, due):
+        assert state.canary_due(host, NOW) is due
+
+    @pytest.mark.parametrize(('host', 'started_at', 'trusted'), [
+        (None, NOW, True),
+        (_host(), NOW, True),
+        (_host(canary_failing_since=NOW - HOUR, canary_failed_at=NOW - HOUR), NOW, False),
+        (_host(canary_failed_at=NOW - HOUR), NOW - HOUR, False),
+        (_host(canary_failed_at=NOW - HOUR), NOW - HOUR + SECOND, True),
+    ], ids=['no-row', 'never-failed', 'failing', 'started-at-the-last-failure', 'started-after-it'])
+    def test_trusts_only_a_session_that_started_after_its_last_failure(self, host, started_at, trusted):
+        assert state.trusted(host, started_at) is trusted
+
+
 class TestRules:
     @pytest.mark.parametrize(('changes', 'named'), [
         ({'unit_checks': {UNIT: -1}}, 'unit_checks'),

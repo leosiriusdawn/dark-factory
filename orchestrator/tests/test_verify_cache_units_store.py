@@ -10,14 +10,15 @@ from typing import Any
 
 import pytest
 from _verify_cache_test_units import NOW, OBSERVATIONS, PROGRAM, build, run, rust_unit
-from _verify_cache_units_sessions import class_record, divergence
+from _verify_cache_units_sessions import class_record, divergence, report, reported, verify_record
 
 from orchestrator.verify_cache import keys, registry
 from orchestrator.verify_cache.recording import RECORDING_MAX_AGE
 from orchestrator.verify_cache.units import documents as docs
 from orchestrator.verify_cache.units import parts, pins, state
 from orchestrator.verify_cache.units import store as units
-from orchestrator.verify_evidence import UnitTier
+from orchestrator.verify_cache.units.verify_record import LegSession, OffReason
+from orchestrator.verify_evidence import Leg, UnitTier
 
 RUST = docs.TestUnitClass.RUST
 INFRA = docs.TestUnitClass.INFRA
@@ -425,6 +426,148 @@ class TestTheCleanPeriod:
 
         assert await store.recordings([recorded.run.test_unit]) == {recorded.run.test_unit: (recorded,)}
         assert await store.pins() == ()
+
+
+_FAILED = report(canary=docs.CanaryResult.FAILED)
+_PASSED = report(canary=docs.CanaryResult.PASSED)
+_HOUR, _DAY = timedelta(hours=1), timedelta(days=1)
+
+
+async def _host(store: units.TestUnitStore, host: str = 'runner-1') -> state.HostRecord:
+    return {record.host: record for record in await store.host_records()}[host]
+
+
+async def _noticed(store: units.TestUnitStore) -> list[state.NoticeKind]:
+    return [pending.notice.kind for pending in await store.pending_notices()]
+
+
+class TestHosts:
+    """What a verify's sessions say of the host they ran on, in one transaction (R1, A8.6 The canary)."""
+
+    @pytest.mark.asyncio
+    async def test_a_failed_canary_evicts_what_its_host_recorded_since_it_last_passed(self, db_path):
+        for at, event in ((NOW - 2 * _DAY, 1), (NOW - _HOUR, 2)):
+            for host in ('runner-1', 'runner-2'):
+                unit = rust_unit(f'beam::{host}_{event}')
+                await _store(db_path, at).record_runs([run(unit)], host=host, evidence_event_id=event, run_id='r')
+                await _store(db_path, at).record_builds(
+                    [build(f'{host}-{event}::lib@debug')], host=host, evidence_event_id=event, run_id='r')
+        await _store(db_path, NOW - _DAY).note_hosts(verify_record(reported(_PASSED, started_at=NOW - _DAY)))
+
+        await _store(db_path).note_hosts(verify_record(reported(_FAILED)))
+
+        left = await _store(db_path).snapshot()
+        assert {cited.run.test_unit for cited in left.runs} == {
+            rust_unit(f'beam::{name}') for name in ('runner-1_1', 'runner-2_1', 'runner-2_2')}
+        assert {cited.build.program for cited in left.builds} == {
+            f'{name}::lib@debug' for name in ('runner-1-1', 'runner-2-1', 'runner-2-2')}
+        host = await _host(_store(db_path))
+        assert (host.canary_passed_at, host.canary_failing_since, host.canary_failed_at) == (NOW - _DAY, NOW, NOW)
+
+    @pytest.mark.asyncio
+    async def test_a_failed_canary_of_a_host_that_never_passed_evicts_all_it_recorded(self, db_path):
+        await _record(_store(db_path, NOW - 9 * _DAY), run())
+        await _record_build(_store(db_path, NOW - 9 * _DAY), build())
+
+        await _store(db_path).note_hosts(verify_record(reported(_FAILED)))
+
+        assert await _store(db_path).snapshot() == docs.SessionRecordings((), ())
+        assert _contents(db_path) == 0
+
+    @pytest.mark.asyncio
+    async def test_a_pass_clears_the_failure_only_when_its_session_started_after_it(self, db_path):
+        await _store(db_path, NOW - _HOUR).note_hosts(verify_record(reported(_FAILED)))
+        await _store(db_path).note_hosts(verify_record(reported(_FAILED)))
+        failing = await _host(_store(db_path))
+        assert (failing.canary_failing_since, failing.canary_failed_at) == (NOW - _HOUR, NOW)
+
+        later = _store(db_path, NOW + 2 * _HOUR)
+        await later.note_hosts(verify_record(reported(_PASSED, started_at=NOW)))
+        assert (await _host(later)).canary_failing_since == NOW - _HOUR
+        assert (await _host(later)).canary_passed_at is None
+
+        await later.note_hosts(verify_record(reported(_PASSED, started_at=NOW + _HOUR)))
+        passing = await _host(later)
+        assert (passing.canary_passed_at, passing.canary_failing_since, passing.canary_failed_at) == (NOW + _HOUR, None, NOW)
+
+    @pytest.mark.asyncio
+    async def test_of_two_sessions_of_one_verify_the_failed_canary_counts(self, store):
+        await store.note_hosts(verify_record(
+            reported(_FAILED, started_at=NOW - _HOUR), reported(_PASSED, started_at=NOW - timedelta(minutes=1))))
+
+        assert (await _host(store)).canary_failing_since == NOW
+
+    @pytest.mark.asyncio
+    async def test_a_canary_failing_for_a_day_is_told_once_until_it_passes_and_fails_again(self, db_path):
+        async def fail(at: datetime) -> list[state.NoticeKind]:
+            await _store(db_path, at).note_hosts(verify_record(reported(_FAILED, started_at=at)))
+            return [kind for kind in await _noticed(_store(db_path)) if kind is state.NoticeKind.CANARY_FAILING]
+
+        assert await fail(NOW) == await fail(NOW + 23 * _HOUR) == []
+        assert len(await fail(NOW + _DAY)) == 1
+        assert len(await fail(NOW + _DAY + _HOUR)) == 1
+        [told] = [pending.notice for pending in await _store(db_path).pending_notices()
+                  if pending.notice.kind is state.NoticeKind.CANARY_FAILING]
+        assert told.subject == 'runner-1' and NOW.isoformat() in told.headline + told.text
+
+        passed_at = NOW + 2 * _DAY
+        await _store(db_path, passed_at).note_hosts(verify_record(reported(_PASSED, started_at=passed_at)))
+        assert len(await fail(passed_at + _HOUR)) == 1
+        assert len(await fail(passed_at + _HOUR + _DAY)) == 2
+
+    @pytest.mark.asyncio
+    async def test_three_verifies_in_a_row_that_could_not_use_the_cache_are_told_once(self, db_path):
+        async def verify(*sessions: LegSession) -> tuple[int, int]:
+            store = _store(db_path)
+            await store.note_hosts(verify_record(*sessions))
+            return (await _host(store)).unusable_streak, len(await _noticed(store))
+
+        unusable = LegSession.off('alpha', Leg.TEST, OffReason.NO_CLIENT)
+        assert [await verify(unusable) for _ in range(2)] == [(1, 0), (2, 0)]
+        assert await verify(reported(report())) == (0, 0)
+        assert [await verify(unusable) for _ in range(4)] == [(1, 0), (2, 0), (3, 1), (4, 1)]
+        assert await _noticed(_store(db_path)) == [state.NoticeKind.CACHE_UNUSABLE]
+
+    @pytest.mark.asyncio
+    async def test_a_verify_that_asked_nothing_of_the_cache_creates_no_file(self, store, db_path):
+        await store.note_hosts(verify_record(LegSession.off('alpha', Leg.TEST, OffReason.NO_CLASS_ALLOWED)))
+
+        assert not db_path.exists()
+
+    @pytest.mark.asyncio
+    async def test_a_verify_that_asked_nothing_of_the_cache_leaves_the_host_as_it_was(self, store):
+        record = state.HostRecord('runner-1', unusable_streak=2)
+        await store.write_host_record(record)
+
+        await store.note_hosts(verify_record(LegSession.off('alpha', Leg.TEST, OffReason.FORCED_OFF)))
+
+        assert await store.host_records() == (record,)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('session', [
+        reported(report()), LegSession.off('alpha', Leg.TEST, OffReason.NO_CLIENT),
+    ], ids=['used', 'unusable'])
+    async def test_it_keeps_when_a_verify_and_a_merge_verify_last_asked_the_cache(self, db_path, session):
+        await _store(db_path, NOW - _HOUR).note_hosts(verify_record(session, role='merge'))
+        await _store(db_path).note_hosts(verify_record(session, role='task'))
+
+        host = await _host(_store(db_path))
+        assert (host.verified_at, host.merge_verified_at) == (NOW, NOW - _HOUR)
+
+
+class TestNotices:
+    @pytest.mark.asyncio
+    async def test_pending_ones_are_read_in_order_until_each_is_filed(self, db_path):
+        for host in ('runner-1', 'runner-2'):
+            for _ in range(3):
+                await _store(db_path).note_hosts(
+                    verify_record(LegSession.off('alpha', Leg.TEST, OffReason.NO_CLIENT), host=host))
+        first, second = await _store(db_path).pending_notices()
+        assert [pending.notice.subject for pending in (first, second)] == ['runner-1', 'runner-2']
+
+        await _store(db_path).notice_filed(first.notice_id)
+
+        assert await _store(db_path).pending_notices() == (second,)
 
 
 class TestRegistryFile:
