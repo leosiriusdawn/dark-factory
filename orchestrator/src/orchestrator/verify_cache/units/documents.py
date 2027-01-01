@@ -190,8 +190,13 @@ class SessionEnding(StrEnum):
     ABANDONED = 'abandoned'
 
 
-class CanaryResult(StrEnum):
+class CanaryState(StrEnum):
+    """Where a session's canary is (A8.6 The canary). The dispatcher says it is due or not; the first
+    call of a session it is due in runs it, and puts what came of it in its place. Still due in a
+    report: no call ended it."""
+
     NOT_DUE = 'not_due'
+    DUE = 'due'
     PASSED = 'passed'
     FAILED = 'failed'
 
@@ -398,7 +403,7 @@ class Session:
     pinned_programs: frozenset[str]
     flake_debt: FlakeDebt
     spot_check: SpotCheck
-    canary_due: bool
+    canary: CanaryState
     stop_at: datetime
     recordings: str
     dispatcher_variables: frozenset[str] = frozenset()
@@ -413,6 +418,14 @@ class Session:
             require_variable_name('session.dispatcher_variables', name)
 
     @property
+    def runs_everything(self) -> DecisionReason | None:
+        """Why this session builds and runs everything and records nothing, whatever it has recordings
+        of; None when it does not."""
+        if self.retry:
+            return DecisionReason.RETRY
+        return DecisionReason.CANARY_FAILED if self.canary is CanaryState.FAILED else None
+
+    @property
     def command_ends_at(self) -> datetime:
         """When its command reaches its own limit."""
         return self.stop_at - timedelta(seconds=STOP_MARGIN_SECONDS)
@@ -424,7 +437,7 @@ class Session:
             'pinned_units': sorted(self.pinned_units), 'pinned_programs': sorted(self.pinned_programs),
             'flake_debt': {'readable': self.flake_debt.readable, 'units': sorted(self.flake_debt.units)},
             'spot_check': {'share': self.spot_check.share, 'seed': self.spot_check.seed},
-            'canary_due': self.canary_due, 'stop_at': self.stop_at.isoformat(), 'recordings': self.recordings,
+            'canary': self.canary.value, 'stop_at': self.stop_at.isoformat(), 'recordings': self.recordings,
         }
         if self.dispatcher_variables:
             wire['dispatcher_variables'] = sorted(self.dispatcher_variables)
@@ -434,7 +447,7 @@ class Session:
     def from_wire(cls, raw: object, where: str = 'session') -> Session:
         fields = Fields(raw, where, (
             'schema', 'role', 'retry', 'warm_base', 'classes', 'pinned_units', 'pinned_programs',
-            'flake_debt', 'spot_check', 'canary_due', 'stop_at', 'recordings',
+            'flake_debt', 'spot_check', 'canary', 'stop_at', 'recordings',
         ), ('dispatcher_variables',))
         _require_schema(fields, SESSION_SCHEMA)
         role = fields.text('role')
@@ -455,7 +468,7 @@ class Session:
             pinned_programs=frozenset(fields.texts('pinned_programs')),
             flake_debt=FlakeDebt(debt.flag('readable'), frozenset(debt.texts('units'))),
             spot_check=SpotCheck(spot_check.number('share'), spot_check.typed('seed', str)),
-            canary_due=fields.flag('canary_due'),
+            canary=fields.choice('canary', CanaryState),
             stop_at=fields.instant('stop_at'),
             recordings=fields.text('recordings'),
             dispatcher_variables=frozenset(
@@ -954,7 +967,7 @@ class SessionReport:
     not_recorded: Mapping[NotRecordedReason, int]
     divergences: tuple[Divergence, ...]
     drawn: tuple[str, ...]
-    canary: CanaryResult
+    canary: CanaryState
     complete: bool
 
     def __post_init__(self) -> None:
@@ -1063,7 +1076,7 @@ class SessionReport:
             not_recorded=MappingProxyType(not_recorded),
             divergences=fields.objects('divergences', lambda entry, at: Divergence.from_wire(entry, parts, at)),
             drawn=fields.texts('drawn'),
-            canary=fields.choice('canary', CanaryResult),
+            canary=fields.choice('canary', CanaryState),
             complete=fields.flag('complete'),
         )
 

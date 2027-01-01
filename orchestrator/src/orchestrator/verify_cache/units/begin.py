@@ -6,8 +6,8 @@ and goes on only once the collector has read every unit that ended before it (co
 the pass's build cannot change a file the collector has yet to read. It then judges each program
 of the document, which names no inputs: begin asks a recording's own lists again.
 
-- Every program is built when the session's target/ may become the warm base (R9), in a retry
-  session, and when the session's recordings cannot be read.
+- Every program is built when the session's target/ may become the warm base (R9), in a session that
+  runs everything (Session.runs_everything), and when the session's recordings cannot be read.
 - Otherwise a program could be left out (R8) only when a build recording of it, of this class,
   selection and facts, holds: each input answers again as stored and each input variable has its
   stored value in begin's own environment. The builds that hold must agree on the program's content
@@ -77,6 +77,7 @@ class BuildReason(StrEnum):
 
     WARM_BASE = 'warm_base'
     RETRY = 'retry'
+    CANARY_FAILED = 'canary_failed'
     NO_RECORDINGS = 'no_recordings'
     """The session's recordings could not be read."""
     NO_BUILD = 'no_build'
@@ -227,7 +228,7 @@ def _judge(
     programs: Programs, session: Session, recordings: SessionRecordings | None, now: _Now,
 ) -> tuple[Verdict, ...]:
     """The verdict on each program of *programs*, in its order."""
-    if recordings is None or session.warm_base or session.retry:
+    if recordings is None or session.warm_base or session.runs_everything is not None:
         every = _every_program_built(session)
         return tuple(Built(entry.program, every) for entry in programs.programs)
     builds: dict[str, list[CitedBuild]] = {}
@@ -253,7 +254,7 @@ def _every_program_built(session: Session) -> BuildReason:
     """Why a session whose recordings may be unreadable builds every program: the warm base first."""
     if session.warm_base:
         return BuildReason.WARM_BASE
-    return BuildReason.RETRY if session.retry else BuildReason.NO_RECORDINGS
+    return BuildReason(session.runs_everything.value) if session.runs_everything else BuildReason.NO_RECORDINGS
 
 
 def _verdict_on(

@@ -383,8 +383,8 @@ def _traced(read: _Untraced | _FinalTrace, entered: journal.Entered, moment: Mom
 
 
 def _run_reasons(entered: journal.Entered, ended: journal.Ended, session: Session) -> frozenset[NotRecordedReason]:
-    """R3's reasons that need no trace: how the run ended, its attempt, the session's retry, and a
-    class the session does not list, whatever the client journalled."""
+    """R3's reasons that need no trace: how the run ended, its attempt, why the session runs everything,
+    and a class the session does not list, whatever the client journalled."""
     reasons: set[NotRecordedReason] = set()
     if entered.unit_class not in session.classes:
         reasons.add(NotRecordedReason.CLASS_OFF)
@@ -394,8 +394,8 @@ def _run_reasons(entered: journal.Entered, ended: journal.Ended, session: Sessio
         reasons.add(NotRecordedReason.FAILED)
     if entered.attempt > 1:
         reasons.add(NotRecordedReason.LATER_ATTEMPT)
-    if session.retry:
-        reasons.add(NotRecordedReason.RETRY)
+    if session.runs_everything is not None:
+        reasons.add(NotRecordedReason(session.runs_everything.value))
     return frozenset(reasons)
 
 

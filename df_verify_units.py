@@ -61,6 +61,7 @@ from orchestrator.verify_cache.units.documents import (
     SESSION_VARIABLE,
     SESSION_VARIABLE_PREFIX,
     BuildAnswer,
+    CanaryState,
     ClassState,
     Divergence,
     DocumentError,
@@ -306,7 +307,7 @@ def new_session(
         pinned_units=frozenset(pin.subject for pin in pins if pin.subject_kind is PinSubject.TEST_UNIT),
         pinned_programs=frozenset(pin.subject for pin in pins if pin.subject_kind is PinSubject.PROGRAM),
         flake_debt=FlakeDebt(readable=True, units=frozenset()), spot_check=SpotCheck(0.0, session_dir.name),
-        canary_due=False, stop_at=now + SESSION_LIFETIME, recordings=str(session_dir / RECORDINGS_FILE),
+        canary=CanaryState.NOT_DUE, stop_at=now + SESSION_LIFETIME, recordings=str(session_dir / RECORDINGS_FILE),
     )
     decide.write_recordings(session_dir / RECORDINGS_FILE, recordings)
     (session_dir / journal.PRIVATE_STORE).write_text(str(store.absolute()))

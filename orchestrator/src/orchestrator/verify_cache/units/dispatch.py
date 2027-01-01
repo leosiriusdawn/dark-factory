@@ -68,6 +68,7 @@ from orchestrator.verify_cache.units.documents import (
     ON_VARIABLE,
     SESSION_VARIABLE,
     STOP_MARGIN_SECONDS,
+    CanaryState,
     ClassState,
     Divergence,
     FlakeDebt,
@@ -526,7 +527,7 @@ class TestUnitsAccess:
             pinned_units=frozenset(pin.subject for pin in pins if pin.subject_kind is PinSubject.TEST_UNIT),
             pinned_programs=frozenset(pin.subject for pin in pins if pin.subject_kind is PinSubject.PROGRAM),
             flake_debt=flake_debt,
-            spot_check=SpotCheck(config.units_spot_check_share, ''), canary_due=state.canary_due(host, self.clock()),
+            spot_check=SpotCheck(config.units_spot_check_share, ''), canary=CanaryState.DUE if state.canary_due(host, self.clock()) else CanaryState.NOT_DUE,
             stop_at=self.clock(),
             recordings=str(directory / _RECORDINGS),
         )

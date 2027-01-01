@@ -28,7 +28,7 @@ again.
 
 df_verify_units_client.c is the held descriptor's one reader in C. open decides every unit of
 DECIDED_AT_OPEN; the client asks decide_at_run, through ``df_verify_units.py decide``, for a unit of
-any other class before its first attempt in a session that is not a retry. undecided names what a
+any other class before its first attempt in a session that does not run everything. undecided names what a
 unit no call decided ran as.
 
 Each decide_at_run is a Python of its own, so it reads its unit's slice of the recordings alone:
@@ -167,8 +167,7 @@ def decide(
     why_not: Callable[[CitedRun], NotHeld | None],
 ) -> Decided:
     """*test_unit*'s decision. It runs, in this order, when the session does not list its class, in a
-    retry session, when it or its program
-    is pinned, when the flake debt is unreadable, when it is in debt, with no recording, and when no
+    session that runs everything (Session.runs_everything), when it or its program is pinned, when the flake debt is unreadable, when it is in debt, with no recording, and when no
     recording tried holds; otherwise it replays when its class is on, and would replay in log. One
     that runs for a reason of RUN_AND_COMPARED holds the recording that would have been held.
     *why_not* says why a recording does not hold, None when it does."""
@@ -212,8 +211,8 @@ def faulted(unit_class: TestUnitClass, test_unit: str, session: Session) -> Deci
 
 def undecided(unit_class: TestUnitClass, test_unit: str, session: Session) -> Decided:
     """The decision of a unit no call decided: it runs for the first reason that runs it whatever its
-    recordings, or else as undecided. The client asks no decision in a retry session, so every such
-    unit there ran for RETRY."""
+    recordings, or else as undecided. The client asks no decision in a session that runs everything, so
+    every such unit there ran for that."""
     reason = _ran_because(unit_class, test_unit, session) or DecisionReason.UNDECIDED
     return Decided(test_unit, unit_class, TestUnitDecision.RUN, reason, None)
 
@@ -222,8 +221,8 @@ def _ran_because(unit_class: TestUnitClass, test_unit: str, session: Session) ->
     """Why the session runs *test_unit* whatever its recordings, if it does."""
     if unit_class not in session.classes:
         return DecisionReason.CLASS_OFF
-    if session.retry:
-        return DecisionReason.RETRY
+    if session.runs_everything is not None:
+        return session.runs_everything
     pinned_program = unit_class is TestUnitClass.RUST and rust_unit_program(test_unit) in session.pinned_programs
     if test_unit in session.pinned_units or pinned_program:
         return DecisionReason.PINNED

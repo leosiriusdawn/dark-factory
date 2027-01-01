@@ -33,7 +33,7 @@ from typing import Any, Final
 from orchestrator.deployed_sha import DeployedSha
 from orchestrator.verify_cache.modes import VerifyRole
 from orchestrator.verify_cache.units.documents import (
-    CanaryResult,
+    CanaryState,
     Citation,
     NotRecordedReason,
     SessionReport,
@@ -164,7 +164,7 @@ class LegSession:
 
     @property
     def canary_failed(self) -> bool:
-        return self.report is not None and self.report.canary is CanaryResult.FAILED
+        return self.report is not None and self.report.canary is CanaryState.FAILED
 
     def event_fields(self) -> dict[str, Any]:
         return {
@@ -245,7 +245,7 @@ class TestUnitsRecord:
         return tuple(
             session.started_at for session in self.sessions
             if session.started_at is not None and session.report is not None
-            and session.report.canary is CanaryResult.PASSED
+            and session.report.canary is CanaryState.PASSED
         )
 
     @property

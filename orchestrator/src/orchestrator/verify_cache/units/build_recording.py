@@ -27,9 +27,9 @@ def record_build(
 ) -> RecordedBuild | None:
     """The build recording of *entry*'s program, whose content identity is *identity*, from a pass of
     *unit_class*, its inputs as they are at *moment*; None for a program built without inputs, one
-    the policy never build-records, and every program of a retry session."""
+    the policy never build-records, and every program of a session that runs everything."""
     built = entry.built
-    if built is None or built.inputs is None or session.retry:
+    if built is None or built.inputs is None or session.runs_everything is not None:
         return None
     if any(row.program == entry.program for row in policy.never_record_build):
         return None
