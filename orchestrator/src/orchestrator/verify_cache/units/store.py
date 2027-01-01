@@ -25,7 +25,7 @@ import logging
 import sqlite3
 from collections import Counter
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import date, datetime
 from pathlib import Path
 from types import MappingProxyType
@@ -68,6 +68,7 @@ from orchestrator.verify_cache.units.state import (
     FILINGS_KEPT,
     ClassFacts,
     ClassRecord,
+    ConditionStatus,
     FilingDay,
     HostRecord,
     Sighting,
@@ -209,22 +210,36 @@ class PrunedTestUnits(NamedTuple):
 
 @dataclass(frozen=True)
 class ClassSummary:
-    """One class as an operator reads it: its record, its live recordings (and the units they are
-    of), its live build recordings and its pins. *written* is whether any producer has written for
-    the class, expired rows included: unwritten is "nothing recorded yet", not zero (INV-13)."""
+    """One class as an operator reads it: its record, its live recordings and build recordings, what
+    it is judged by beside its record, and what was last seen of it on each host. *written* is
+    whether any producer has written for the class, expired rows included: unwritten is "nothing
+    recorded yet", not zero (INV-13)."""
 
     unit_class: TestUnitClass
     record: ClassRecord | None
     recordings: int
-    units: int
     builds: int
-    pins: tuple[Pin, ...]
+    facts: ClassFacts
+    sightings: tuple[Sighting, ...]
     written: bool
 
     @property
     def state(self) -> ClassState:
         """The class's state; a class the loop has no record of is in log, where every class starts (A8.6)."""
         return ClassState.LOG if self.record is None else self.record.state
+
+    @property
+    def pins(self) -> tuple[Pin, ...]:
+        return self.facts.pins
+
+    @property
+    def units(self) -> int:
+        """How many units its live recordings are of."""
+        return len(self.facts.recorded_units)
+
+    def conditions(self, now: datetime) -> tuple[ConditionStatus, ...]:
+        """Every condition of its turning on, as the loop would judge it *now*."""
+        return state.conditions(self.record or ClassRecord.started(self.unit_class, now), self.facts, now)
 
 
 @dataclass(frozen=True)
@@ -1022,50 +1037,63 @@ def _count_filed(
 def _summarize(path: Path, conn: sqlite3.Connection | None, cutoff: datetime) -> TestUnitSummary:
     """The summary of the tables *conn* has; a missing file (None) or a missing table has no rows."""
     if conn is None:
-        return TestUnitSummary(path, False, _class_summaries({}, {}, {}, ()), ())
+        return TestUnitSummary(path, False, _class_summaries(_Rows()), ())
     tables = {name for (name,) in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
 
     def read(table: str, rows: Callable[[sqlite3.Connection], _T], empty: _T) -> _T:
         return rows(conn) if table in tables else empty
 
-    since = cutoff.isoformat()
-    recordings = read('test_unit_recordings', lambda conn: {
-        TestUnitClass(unit_class): (live, units, total)
-        for unit_class, live, units, total in conn.execute(
-            'SELECT unit_class, SUM(julianday(ran_at) >= julianday(?)), '
-            'COUNT(DISTINCT CASE WHEN julianday(ran_at) >= julianday(?) THEN test_unit END), COUNT(*) '
-            'FROM test_unit_recordings GROUP BY unit_class',
-            (since, since),
-        )
-    }, {})
-    builds = read('test_unit_builds', lambda conn: {
-        TestUnitClass(unit_class): (live, total)
-        for unit_class, live, total in conn.execute(
-            'SELECT unit_class, SUM(julianday(built_at) >= julianday(?)), COUNT(*) FROM test_unit_builds '
-            'GROUP BY unit_class',
-            (since,),
-        )
-    }, {})
-    classes = _class_summaries(
-        read('test_unit_classes', state_rows.class_records, {}), recordings, builds, read('test_unit_pins', _pins, ()),
+    def counts(table: str, made_at: str) -> Mapping[TestUnitClass, _Counts]:
+        return read(table, lambda conn: {
+            TestUnitClass(unit_class): _Counts(live, total)
+            for unit_class, live, total in conn.execute(
+                f'SELECT unit_class, SUM(julianday({made_at}) >= julianday(?)), COUNT(*) FROM {table} GROUP BY unit_class',
+                (cutoff.isoformat(),),
+            )
+        }, {})
+
+    rows = _Rows(
+        records=read('test_unit_classes', state_rows.class_records, {}),
+        recordings=counts('test_unit_recordings', 'ran_at'),
+        builds=counts('test_unit_builds', 'built_at'),
+        pins=read('test_unit_pins', _pins, ()),
+        hosts=read('test_unit_hosts', state_rows.host_records, ()),
+        recorded=read('test_unit_recordings', lambda conn: _recorded_units(conn, cutoff), {}),
+        sightings=read('test_unit_sightings', state_rows.sightings, ()),
     )
-    return TestUnitSummary(path, True, classes, read('test_unit_hosts', state_rows.host_records, ()))
+    return TestUnitSummary(path, True, _class_summaries(rows), rows.hosts)
 
 
-def _class_summaries(
-    records: Mapping[TestUnitClass, ClassRecord],
-    recordings: Mapping[TestUnitClass, tuple[int, int, int]],
-    builds: Mapping[TestUnitClass, tuple[int, int]],
-    pins: tuple[Pin, ...],
-) -> Mapping[TestUnitClass, ClassSummary]:
+class _Counts(NamedTuple):
+    """How many rows of a class a table has, and how many of them are live."""
+
+    live: int = 0
+    total: int = 0
+
+
+@dataclass(frozen=True)
+class _Rows:
+    """What one read of the tables a summary is made of gave; the defaults are a missing table's."""
+
+    records: Mapping[TestUnitClass, ClassRecord] = field(default_factory=dict)
+    recordings: Mapping[TestUnitClass, _Counts] = field(default_factory=dict)
+    builds: Mapping[TestUnitClass, _Counts] = field(default_factory=dict)
+    pins: tuple[Pin, ...] = ()
+    hosts: tuple[HostRecord, ...] = ()
+    recorded: Mapping[TestUnitClass, frozenset[str]] = field(default_factory=dict)
+    sightings: tuple[Sighting, ...] = ()
+
+
+def _class_summaries(rows: _Rows) -> Mapping[TestUnitClass, ClassSummary]:
     summaries = {}
     for unit_class in TestUnitClass:
-        live, units, total = recordings.get(unit_class, (0, 0, 0))
-        live_builds, total_builds = builds.get(unit_class, (0, 0))
-        class_pins = tuple(pin for pin in pins if pin.unit_class is unit_class)
-        record = records.get(unit_class)
+        recordings = rows.recordings.get(unit_class, _Counts())
+        builds = rows.builds.get(unit_class, _Counts())
+        facts = _class_facts(unit_class, rows.pins, rows.hosts, rows.recorded)
+        record = rows.records.get(unit_class)
         summaries[unit_class] = ClassSummary(
-            unit_class=unit_class, record=record, recordings=live, units=units, builds=live_builds, pins=class_pins,
-            written=record is not None or bool(total or total_builds or class_pins),
+            unit_class=unit_class, record=record, recordings=recordings.live, builds=builds.live, facts=facts,
+            sightings=tuple(seen for seen in rows.sightings if seen.unit_class is unit_class),
+            written=record is not None or bool(recordings.total or builds.total or facts.pins),
         )
     return MappingProxyType(summaries)

@@ -1,7 +1,8 @@
 """What `orchestrator verify-cache status` prints: each role's mode, the
 registry's recorded greens by tier, its per-test recordings by module, and the
 kill switch. And what `orchestrator verify-cache units status` prints: each
-test-unit class's state, counts and pins, and each host's canary."""
+test-unit class's state, counts, conditions of turning on and pins, and each
+host's canary."""
 
 from __future__ import annotations
 
@@ -10,9 +11,10 @@ from datetime import datetime, timedelta
 from typing import Any
 
 from orchestrator.config import VerifyCacheConfig
+from orchestrator.verify_cache.instants import iso_or_none
 from orchestrator.verify_cache.registry import PolicyState, RegistryError, RegistrySummary
 from orchestrator.verify_cache.units.pins import Pin
-from orchestrator.verify_cache.units.state import ClassRecord, HostRecord
+from orchestrator.verify_cache.units.state import ClassRecord, ConditionStatus, HostRecord
 from orchestrator.verify_cache.units.store import ClassSummary, TestUnitSummary
 from orchestrator.verify_evidence import UnitTier
 
@@ -76,7 +78,14 @@ def _class_lines(summary: ClassSummary, now: datetime) -> list[str]:
                      f'{record.merge_verifies} merge verifies, {record.checks} checks')
         parts.extend(
             f'inhibited ({inhibition.reason}) since {inhibition.since.isoformat()}' for inhibition in record.inhibitions)
-    return [f'{name}: ' + '; '.join(parts), *(_pin_line(pin, now) for pin in summary.pins)]
+    return [
+        f'{name}: ' + '; '.join(parts), *(_condition_line(status) for status in summary.conditions(now)),
+        *(_pin_line(pin, now) for pin in summary.pins),
+    ]
+
+
+def _condition_line(status: ConditionStatus) -> str:
+    return f'  {status.condition}: {"met" if status.met else "not met"}, {status.detail}'
 
 
 def _pin_line(pin: Pin, now: datetime) -> str:
@@ -93,7 +102,8 @@ def _host_line(host: HostRecord) -> str:
         canary = f'passed {host.canary_passed_at.isoformat()}'
     else:
         canary = 'never run'
-    return f'host {host.host}: canary {canary}; {host.unusable_streak} verifies in a row without the cache'
+    verified = 'never verified' if host.verified_at is None else f'last verified {host.verified_at.isoformat()}'
+    return f'host {host.host}: canary {canary}; {host.unusable_streak} verifies in a row without the cache; {verified}'
 
 
 def _age(age: timedelta) -> str:
@@ -125,6 +135,15 @@ def _class_json(summary: ClassSummary, now: datetime) -> dict[str, Any]:
         'units': summary.units,
         'builds': summary.builds,
         'record': None if summary.record is None else _record_json(summary.record),
+        'conditions': [
+            {'condition': status.condition.value, 'met': status.met, 'detail': status.detail}
+            for status in (summary.conditions(now) if summary.written else ())
+        ],
+        'sightings': [
+            {'host': seen.host, 'kind': seen.kind.value, 'evidence_event_id': seen.evidence_event_id,
+             'at': seen.at.isoformat()}
+            for seen in summary.sightings
+        ],
         'pins': [
             {
                 'subject_kind': pin.subject_kind.value, 'subject': pin.subject, 'divergence': pin.divergence.value,
@@ -142,6 +161,7 @@ def _record_json(record: ClassRecord) -> dict[str, Any]:
         'period_start': record.period_start.isoformat(),
         'merge_verifies': record.merge_verifies,
         'checks': record.checks,
+        'unit_checks': dict(record.unit_checks),
         'missed_inputs': [instant.isoformat() for instant in record.missed_inputs],
         'returns_to_log': [instant.isoformat() for instant in record.returns_to_log],
         'filings': [{'day': filing.day.isoformat(), 'filed': filing.filed} for filing in record.filings],
@@ -154,7 +174,10 @@ def _record_json(record: ClassRecord) -> dict[str, Any]:
 def _host_json(host: HostRecord) -> dict[str, Any]:
     return {
         'host': host.host,
-        'canary_passed_at': None if host.canary_passed_at is None else host.canary_passed_at.isoformat(),
-        'canary_failing_since': None if host.canary_failing_since is None else host.canary_failing_since.isoformat(),
+        'canary_passed_at': iso_or_none(host.canary_passed_at),
+        'canary_failing_since': iso_or_none(host.canary_failing_since),
+        'canary_failed_at': iso_or_none(host.canary_failed_at),
+        'verified_at': iso_or_none(host.verified_at),
+        'merge_verified_at': iso_or_none(host.merge_verified_at),
         'unusable_streak': host.unusable_streak,
     }
