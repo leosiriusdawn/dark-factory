@@ -10891,8 +10891,9 @@ class SpeculativeMergeWorker:
         PREDICATE: not GroupMergeRequest AND not speculative AND
         outcome.status not in {'done','already_merged'}.
 
-        Speculative items can be discarded and re-merged by the verifier
-        (which may flip 'conflict' → 'done'), so they must never be
+        A speculative conflict whose base dies before its dispatch is re-merged
+        there (``verify_dispatch.py::VerifyDispatcher.dispatch``, task 7250),
+        which may flip 'conflict' → 'done', so a speculative outcome is never
         early-delivered.  Trains are excluded by the isinstance guard.
         'done'/'already_merged' are excluded because they are either never
         produced here or are already handled at the door.
@@ -11468,20 +11469,10 @@ class SpeculativeMergeWorker:
                         # is a no-op for the already-merged arm — identical to
                         # the old bare-put that skipped the call entirely.
                         _already = self._oob_deliver(req, result.outcome, speculative=speculative)
-                        # base_sha=base_for_merge is used uniformly for EVERY
-                        # Decided arm here (branch-presence / rev-parse-failure
-                        # / already-merged included) — pre-kappa, those three
-                        # arms used actual_main while only conflict/failure/drop
-                        # used base_for_merge.  Confirmed inert for this
-                        # immediate_outcome (terminal) item: _finalize_inflight's
-                        # PASSTHROUGH branch resolves purely from
-                        # entry.passthrough_outcome and never reads
-                        # item.base_sha (:8381), VerifyDispatcher.dispatch's Mechanism-2
-                        # staleness check explicitly excludes
-                        # item.immediate_outcome is not None (:8901), and
-                        # detect_verify_base_divergence returns None for
-                        # any DecidedItem.
-                        # So this divergence has no observable effect.
+                        # base_sha=base_for_merge in every Decided arm.  Only a
+                        # speculative conflict rests on it: INV-3 judges that
+                        # one by it at dispatch (types.py::rests_on_base, task
+                        # 7250), and a base that died re-merges it.
                         _decided_item = DecidedItem(
                             request=req,
                             base_sha=base_for_merge, speculative=speculative,
@@ -14703,11 +14694,11 @@ class SpeculativeMergeWorker:
                 # PRD boundary row "Tip fail ⇒ chain discarded, zero queue
                 # mutation, head path unaffected" describes the CHAIN, not this
                 # downstream bookkeeping).  Per deep round, once cap > 0:
-                #   * the next speculative dispatch takes the `previous_failed`
-                #     branch, discards its already-built speculative merge and
-                #     re-merges -- observable 1:1 as a `speculative_discard`
-                #     event with reason='previous_failed', correlated with that
-                #     round's `chain_items >= 2` merge_verify;
+                #   * the next dispatch of a speculative merge built on this
+                #     item's commit, which the loop records dead (HEAD_FAILED),
+                #     is voided by INV-3 and re-merged -- observable 1:1 as a
+                #     `verdict_voided` event at point='dispatch', correlated
+                #     with that round's `chain_items >= 2` merge_verify;
                 #   * if downstream entries remain in `_inflight`, the
                 #     head-failure cascade fires with `_head_was_requeued`
                 #     True, so those verifies are cancelled and their requests
