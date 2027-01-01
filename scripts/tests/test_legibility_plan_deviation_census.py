@@ -1036,12 +1036,54 @@ def test_evaluate_a_kind_share_rising_past_the_margin_below_the_share_bar_does_n
     assert 'never_checked_fact 14/35' in _reason(verdict, _KIND_PATTERN)
 
 
+@pytest.mark.parametrize(('pattern_share', 'baseline', 'recent', 'shares'), [
+    pytest.param(
+        0.5,
+        HALF_NEVER_CHECKED,
+        ('never_checked_fact', 'never_checked_fact', 'wrong_inference', 'wrong_inference'),
+        (0.25, 0.5),
+        id='tied-with-the-steady-kind',
+    ),
+    pytest.param(
+        0.3,
+        ('never_checked_fact',) * 5 + ('wrong_inference',) + ('other',) * 4,
+        ('never_checked_fact',) * 5 + ('wrong_inference',) * 4 + ('other',),
+        (0.1, 0.4),
+        id='outnumbered-by-the-steady-kind',
+    ),
+])
+def test_evaluate_a_steady_most_recorded_kind_does_not_hide_one_that_rose(
+    pattern_share, baseline, recent, shares,
+):
+    verdict = _evaluate(
+        _daily_mix(BASELINE_DAYS, baseline) + _daily_mix(RECENT_DAYS, recent),
+        config=config_mod.PlanDeviationCensus(pattern_share=pattern_share),
+    )
+
+    assert _fired(verdict) == [_KIND_PATTERN]
+    assert 'wrong_inference' in _reason(verdict, _KIND_PATTERN)
+    kinds = _evidence(verdict, 'kinds')
+    assert kinds['reported_kind'] == 'wrong_inference'
+    assert (kinds['baseline_share'], kinds['recent_share']) == shares
+
+
+def test_evaluate_reports_the_most_recorded_of_two_kinds_that_rose():
+    verdict = _evaluate(
+        _daily_mix(BASELINE_DAYS, ('other',) * 5)
+        + _daily_mix(RECENT_DAYS, ('never_checked_fact',) * 2 + ('wrong_inference',) * 3),
+        config=config_mod.PlanDeviationCensus(pattern_share=0.3),
+    )
+
+    assert _fired(verdict) == [_KIND_PATTERN]
+    assert _evidence(verdict, 'kinds')['reported_kind'] == 'wrong_inference'
+
+
 @pytest.mark.parametrize(('records', 'expected'), [
     pytest.param(_daily_mix(ALL_DAYS, HALF_NEVER_CHECKED), {
-        'top_kind': 'never_checked_fact',
-        'top_kind_count': 14,
+        'reported_kind': 'never_checked_fact',
+        'reported_kind_count': 14,
         'recent_share': 0.5,
-        'baseline_top_kind_count': 42,
+        'baseline_reported_kind_count': 42,
         'baseline_kinded_count': 84,
         'baseline_share': 0.5,
         'rise_judged': True,
@@ -1060,8 +1102,8 @@ def test_evaluate_a_kind_share_rising_past_the_margin_below_the_share_bar_does_n
         id='too-little-baseline-fired',
     ),
     pytest.param(_daily(3, ALL_DAYS, kindless=True), {
-        'top_kind': None,
-        'top_kind_count': 0,
+        'reported_kind': None,
+        'reported_kind_count': 0,
         'recent_share': None,
         'baseline_share': None,
         'rise_judged': False,
@@ -1073,7 +1115,7 @@ def test_evaluate_kinds_evidence_carries_what_the_kind_pattern_was_judged_on(rec
     assert {name: kinds.get(name, 'absent') for name in expected} == expected
 
 
-def test_evaluate_kinds_observation_names_the_top_kinds_baseline_counts():
+def test_evaluate_kinds_observation_names_the_reported_kinds_baseline_counts():
     kinds = _evidence(_evaluate(_daily_mix(ALL_DAYS, HALF_NEVER_CHECKED)), 'kinds')
 
     assert '42/84' in kinds['observation']
