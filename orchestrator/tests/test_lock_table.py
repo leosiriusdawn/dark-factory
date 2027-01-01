@@ -14,12 +14,14 @@ test_scheduler.py alongside TestModuleLockTable / TestHierarchicalLocking.
 from __future__ import annotations
 
 import logging
+import random
 import subprocess
 import sys
 from datetime import UTC, datetime, timedelta
 
 import pytest
 from df_pytest_child_env import workspace_child_env
+from shared.locking import modules_conflict
 
 from orchestrator.config import PRIORITY_RANK, OrchestratorConfig
 from orchestrator.lock_table import AdditionalAcquisition, ModuleLockTable
@@ -978,6 +980,65 @@ class TestBlockingHolders:
         lt.try_acquire('H', ['a/b'])
 
         assert lt.blocking_holders(['a/b/c'], exclude_task='P') == {'a/b/c': ['H']}
+
+
+_RULE_KEYS = ('a', 'a/b', 'a/bc', 'a/b/c', 'a/b/d.py', 'a/bc/e.py', 'ab', 'ab/b', 'd.py', 'x', 'x/y')
+_RULE_LIMITS = {'a/b': 2, 'd.py': 3}
+_RULE_TASKS = ('1', '2', '3', '4')
+_RULE_STEPS = 40
+
+
+class _HoldWalk:
+    """A seeded random walk over every public operation that changes what a task holds."""
+
+    def __init__(self, seed: int) -> None:
+        self.rng = random.Random(seed)
+        self.lt = ModuleLockTable(OrchestratorConfig(
+            max_per_module=1, lock_depth=4, module_overrides=dict(_RULE_LIMITS),
+        ))
+
+    def step(self) -> None:
+        task = self.rng.choice(_RULE_TASKS)
+        keys = self.rng.sample(_RULE_KEYS, self.rng.randint(1, 3))
+        self.rng.choice((
+            lambda: self.lt.try_acquire(task, keys),
+            lambda: self.lt.try_acquire_additional(task, keys),
+            lambda: self.lt.acquire_uncontested(task, keys),
+            lambda: self.lt.release_subset(task, keys),
+            lambda: self.lt.withdraw_acquire(task, keep=keys),
+            lambda: self.lt.release(task),
+        ))()
+
+    def refused_by_the_rule(self, requester: str) -> dict[str, list[str]]:
+        """What ``blocking_holders`` must answer for every key, from each task's keys and ``modules_conflict`` alone."""
+        held = self.lt.snapshot_held_by_task()
+        refused: dict[str, list[str]] = {}
+        for key in _RULE_KEYS:
+            if key in held.get(requester, ()):
+                continue
+            holders = sorted(
+                task for task, keys in held.items()
+                if task != requester and any(modules_conflict(own, key) for own in keys)
+            )
+            if len(holders) >= _RULE_LIMITS.get(key, 1):
+                refused[key] = holders
+        return refused
+
+
+class TestConflictingHoldersFollowTheRule:
+    """Who is refused on a key is decided by ``shared.locking.modules_conflict`` and the key's limit, however the table finds them."""
+
+    @pytest.mark.parametrize('seed', range(20))
+    def test_every_refusal_matches_the_rule_after_every_operation(self, seed: int):
+        walk = _HoldWalk(seed)
+        for step in range(_RULE_STEPS):
+            walk.step()
+            for requester in ('1', '2', 'never-holds'):
+                assert walk.lt.blocking_holders(
+                    list(_RULE_KEYS), exclude_task=requester
+                ) == walk.refused_by_the_rule(requester), (
+                    f'seed {seed} step {step} requester {requester}: {walk.lt.snapshot_held_by_task()}'
+                )
 
 
 class TestTryAcquireAdmittedParks:
