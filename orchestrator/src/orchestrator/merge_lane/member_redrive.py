@@ -29,11 +29,11 @@ if TYPE_CHECKING:
     from escalation.queue import EscalationQueue
 
     from orchestrator.git_ops import GitOps
+    from orchestrator.merge_lane.types import RedriveMember
 
 logger = logging.getLogger('orchestrator.merge_lane')
 
 StatusCheck = Callable[[list[str]], Awaitable[Mapping[str, str]]]
-RedriveMember = Callable[[str, bool, str | None], Awaitable[None]]
 
 
 class MemberRedriveOutcome(enum.StrEnum):

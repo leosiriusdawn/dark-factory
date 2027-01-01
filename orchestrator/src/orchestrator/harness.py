@@ -1608,7 +1608,10 @@ def build_train_callback_factory(
                     train_id, mid,
                 )
 
-        async def redrive_member(mid: str, found_on_main: bool, sha: str | None) -> None:
+        async def redrive_member(
+            mid: str, found_on_main: bool, sha: str | None,
+            *, landing: LandingEvidenceVerdict | None = None,
+        ) -> None:
             # Existence check (mirrors mark_member_done): non-task members
             # (absent from the scheduler) are no-op'd without raising.
             # status_check synthesises 'merge-deferred' for them, so the worker
@@ -1648,11 +1651,15 @@ def build_train_callback_factory(
                     return
                 # Double-landing guard: a partner's merge already brought this
                 # branch into main, so we mark it done directly.
+                base_note = f'parked-member re-drive: branch already on main (train {train_id})'
                 await scheduler.mark_done(
                     mid,
                     kind='found_on_main',
                     sha=sha,
-                    note=f'parked-member re-drive: branch already on main (train {train_id})',
+                    note=(
+                        found_on_main_note(base_note, landing)
+                        if landing is not None else base_note
+                    ),
                 )
                 # task 2280 (PRD WA-3): consume the tip's write-ahead LandedRow on
                 # this found_on_main done-write, mirroring mark_member_done above.
