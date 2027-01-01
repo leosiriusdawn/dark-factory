@@ -5,6 +5,7 @@ Few and slow: the matrix of cases is in ``test_agent_dispatch.py``.
 
 from __future__ import annotations
 
+import json
 from typing import Any
 
 import pytest
@@ -18,6 +19,7 @@ from shared.run_events import EventType
 
 from orchestrator.agent_attempt_state import AttemptState
 from orchestrator.config import TimeoutsConfig
+from orchestrator.mcp_lifecycle import escalation_mcp_url
 
 __all__ = ['remote_reviews']
 
@@ -37,7 +39,7 @@ async def test_the_workers_verdict_is_the_review(remote_reviews: Any) -> None:
     review = await scene.review()
 
     assert (review['verdict'], review['summary']) == ('PASS', SUMMARY)
-    assert scene.runs_here() == []
+    assert scene.runs_here() == [], scene.told(EventType.agent_attempt_placed)
     [attempt] = await scene.attempts()
     assert attempt.state is AttemptState.SETTLED
     request_id, session_id = str(attempt.ref.request_id), str(attempt.session_id)
@@ -51,20 +53,11 @@ async def test_the_workers_verdict_is_the_review(remote_reviews: Any) -> None:
     assert len(scene.leaked()) == 1
 
     [run] = scene.runs_there()
-    assert set(_servers(run)) == {'verdict-tools'}
-    for central in ('/mcp', 'fused', 'ESCALATION'):
-        for text in (str(run['argv'][1:]), run['mcp_config'], *_settings(run)):
-            assert central not in text, text
-
-
-def _servers(run: dict[str, Any]) -> list[str]:
-    import json
-    return list(json.loads(run['mcp_config'])['mcpServers'])
-
-
-def _settings(run: dict[str, Any]) -> list[str]:
-    """The environment of a run, without the paths of this test."""
-    return [f'{name}={value}' for name, value in run['environment'].items() if '/' not in value]
+    assert set(json.loads(run['mcp_config'])['mcpServers']) == {'verdict-tools'}
+    for central in (scene.config.fused_memory.url, escalation_mcp_url(scene.config.escalation)):
+        address = central.removeprefix('http://').removesuffix('/mcp')
+        for what in ('argv', 'mcp_config', 'environment'):
+            assert address not in str(run[what]), what
 
 
 async def test_uncommitted_work_keeps_the_review_here(remote_reviews: Any) -> None:
@@ -76,7 +69,7 @@ async def test_uncommitted_work_keeps_the_review_here(remote_reviews: Any) -> No
     assert review['verdict'] == 'PASS'
     assert len(scene.runs_here()) == 1
     [placed] = scene.told(EventType.agent_attempt_placed)
-    assert (placed['host'], placed['reason']) == (None, 'dirty')
+    assert (placed['host'], placed['reason']) == (None, 'dirty'), placed['detail']
     assert scene.host.ssh_calls() == []
     assert git(scene.project, '--git-dir', str(scene.host.project), 'count-objects').startswith('0 ')
     [row] = scene.rows()

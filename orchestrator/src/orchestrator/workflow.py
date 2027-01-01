@@ -108,6 +108,7 @@ from shared.wait_ledger import TimeLedger
 
 from orchestrator import premise_correction
 from orchestrator.agent_cgroups import AgentCgroups, placement_kwargs
+from orchestrator.agent_dispatch import AgentDispatch, SessionDispatch
 from orchestrator.agent_execution import (
     AttemptExecutor,
     AttemptLauncher,
@@ -115,6 +116,7 @@ from orchestrator.agent_execution import (
     FencedExecutor,
     LocalExecutor,
 )
+from orchestrator.agent_portability import AttemptSite
 from orchestrator.agent_preparation import prepare_launch
 from orchestrator.agent_pytest_runs import (
     discard_record_dir,
@@ -1695,6 +1697,7 @@ class TaskWorkflow:
         api_health: ApiHealthPolicy | None = None,
         agent_cgroups: AgentCgroups | None = None,
         attempt_fence: Callable[[str], Awaitable[str | None]] | None = None,
+        agent_dispatch: AgentDispatch | None = None,
     ):
         if queued_work_launch is not None and stack_target is not None:
             raise ValueError('a start on queued work makes its own stack target; pass one or the other')
@@ -1749,6 +1752,8 @@ class TaskWorkflow:
         self.agent_cgroups = AgentCgroups(config) if agent_cgroups is None else agent_cgroups
         # Why an earlier remote attempt forbids launching an agent for a task, or None (task 15641).
         self._attempt_fence = attempt_fence
+        # How an attempt may get an agent host; None runs every one of them here (task 15642).
+        self._agent_dispatch = agent_dispatch
 
         self.machine = WorkflowStateMachine(WorkflowState.PLAN)
         self._phase_cost_at_entry: float = 0.0
@@ -6292,6 +6297,19 @@ class TaskWorkflow:
         """What runs this workflow's agents, unless an unresolved remote attempt holds the task."""
         local = LocalExecutor(invoke_agent)
         return local if self._attempt_fence is None else FencedExecutor(local, self._attempt_fence)
+
+    def _session_dispatch(self) -> SessionDispatch | None:
+        """What may run one session's attempts on an agent host, or None while this process has no dispatch."""
+        if self._agent_dispatch is None:
+            return None
+        assert self.artifacts is not None
+        gate = self.usage_gate
+        return self._agent_dispatch.session(self._attempt_executor(), AttemptSite(
+            artifacts=self.artifacts, base=self._own_work_base, pooled=self.git_ops.pool_in_use(),
+            archive_root=resolve_archive_root(self.config.project_root, self.config.transcript_archive.root),
+            run_id=self.event_store.run_id if self.event_store else '', charge_role=None,
+            account_name_of=(lambda token: '') if gate is None else gate.account_name_of,
+        ))
 
     async def _exit_requeued(
         self, reason: str, *, detail: str, api_error_status: int | None,
@@ -17957,6 +17975,8 @@ class TaskWorkflow:
         started_at = datetime.now(UTC).isoformat()
         placement = self.agent_cgroups.placement_for(task_id=str(self.task_id), role=role.name)
         cancelled = False
+        session = self._session_dispatch()
+        session_kwargs: dict[str, Any] = {} if session is None else {'on_attempt_decided': session.decided}
         pytest_record_dir = open_record_dir(cwd) if self.config.record_agent_pytest_runs else None
         try:
             async with self.git_ops.lane_in_use(cwd):
@@ -17972,7 +17992,7 @@ class TaskWorkflow:
                     task_id=str(self.task_id),
                     role=role.name,
                     invoke_fn=AttemptLauncher(
-                        executor=self._attempt_executor(),
+                        executor=session or self._attempt_executor(),
                         project_id=self.config.fused_memory.project_id,
                         task_id=str(self.task_id),
                         claimant=self.claimant_run_id,
@@ -18054,6 +18074,7 @@ class TaskWorkflow:
                         own_priority=self.assignment.task.get('priority'),
                     ),
                     **placement_kwargs(placement),
+                    **session_kwargs,
                 )
         except asyncio.CancelledError:
             # A clean SIGTERM shutdown surfaces as CancelledError from THIS
@@ -18325,6 +18346,7 @@ class TaskWorkflow:
             system_prompt=system_prompt,
         )
 
+        charged = True
         if self.cost_store:
             try:
                 await self.cost_store.save_invocation(
@@ -18350,9 +18372,21 @@ class TaskWorkflow:
                     started_at=started_at,
                     completed_at=completed_at,
                     resources=result.cgroup_resources,
+                    attempt_request_id=(
+                        None if result.remote_attempt is None else result.remote_attempt.request_id
+                    ),
                 )
             except Exception:
-                logger.warning('Failed to save invocation cost', exc_info=True)
+                charged = False
+                logger.warning(
+                    'Failed to save invocation cost%s',
+                    '' if result.remote_attempt is None
+                    else f'; recovery charges and settles remote attempt {result.remote_attempt.request_id}',
+                    exc_info=True,
+                )
+        # The receipt first: an attempt settled without its row would never be charged.
+        if session is not None and charged:
+            await session.charged(result)
 
         return RanSession(result, ran_session_id, ran_resume_count, trigger)
 
@@ -23155,6 +23189,7 @@ def build_workflow(
     api_health: ApiHealthPolicy | None = None,
     agent_cgroups: AgentCgroups | None = None,
     attempt_fence: Callable[[str], Awaitable[str | None]] | None = None,
+    agent_dispatch: AgentDispatch | None = None,
 ) -> TaskWorkflow:
     """Single construction point for :class:`TaskWorkflow` (PRD C2 / Invariant P2).
 
@@ -23201,4 +23236,5 @@ def build_workflow(
         api_health=api_health,
         agent_cgroups=agent_cgroups,
         attempt_fence=attempt_fence,
+        agent_dispatch=agent_dispatch,
     )

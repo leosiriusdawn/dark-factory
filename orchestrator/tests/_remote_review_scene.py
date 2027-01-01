@@ -51,7 +51,7 @@ from orchestrator.agent_review import ReviewPublisher, workspace_of_task
 from orchestrator.agent_transport import AgentTransport
 from orchestrator.agents.roles import REVIEWER_COMPREHENSIVE
 from orchestrator.artifacts import TaskArtifacts
-from orchestrator.config import OrchestratorConfig
+from orchestrator.config import OrchestratorConfig, SandboxConfig
 from orchestrator.event_store import EventStore
 from orchestrator.mcp.verdict_tools import MARKUP_SINK_SPEC
 from orchestrator.scheduler import TaskAssignment
@@ -191,7 +191,7 @@ async def remote_reviews(
         host = build_agent_host_scene(tmp_path / 'scene', monkeypatch)
         for name, value in host.environ.items():
             monkeypatch.setenv(name, value)
-        config = _config(seed_project(tmp_path), **config_fields)
+        config = _config(seed_project(tmp_path), **{'sandbox': SandboxConfig(enabled=True), **config_fields})
         store = CostStore(runs_db(config.project_root))
         await store.open()
         events = EventStore(runs_db(config.project_root), 'run-1')

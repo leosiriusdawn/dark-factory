@@ -62,7 +62,6 @@ from orchestrator.agent_recovery import (
     RecoveryPacing,
     RecoveryPassFailed,
 )
-from orchestrator.agent_recovery_ports import ResultPublisher
 from orchestrator.agent_review import workspace_of_task
 from orchestrator.agent_worker_store import WorkerStore
 
@@ -168,7 +167,7 @@ async def _passes(scene: RecoveryScene, recovery: AgentRecovery, *, secs: float,
     return contacted
 
 
-def _verdicts(publisher: ResultPublisher | None) -> list[bytes]:
+def _verdicts(publisher: RecordingPublisher | None) -> list[bytes]:
     assert publisher is not None
     return [file.path.read_bytes() for result in publisher.received for file in result.files(OutputKind.VERDICT)]
 
@@ -583,16 +582,12 @@ class TestAnOperatorAsksAgain:
 
 
 class TestTheProductionPublisher:
-    @pytest.fixture(autouse=True)
-    def _publishes(self, scene: RecoveryScene, reviews: ReviewScene) -> None:
-        scene.publisher = reviews.publisher()
-
     async def test_settles_a_review_that_sealed_as_its_connection_was_lost(
         self, scene: RecoveryScene, reviews: ReviewScene,
     ) -> None:
         lost = await scene.lost(*LOST_SEAL)
 
-        await scene.recovery().reconcile()
+        await scene.recovery(publisher=reviews.publisher()).reconcile()
 
         assert (await scene.again(lost)).state is S.SETTLED
         assert reviews.archived(lost) is not None
@@ -610,7 +605,7 @@ class TestTheProductionPublisher:
         if charged:
             await reviews.charge_as_the_workflow(record)
 
-        await scene.recovery().reconcile()
+        await scene.recovery(publisher=reviews.publisher()).reconcile()
 
         assert (await scene.again(record)).state is S.SETTLED
         [row] = reviews.rows()
@@ -621,7 +616,7 @@ class TestTheProductionPublisher:
         self, scene: RecoveryScene, reviews: ReviewScene,
     ) -> None:
         running = await scene.journaled(S.RUNNING)
-        await scene.recovery().abandon(running.ref, _order())
+        await scene.recovery(publisher=reviews.publisher()).abandon(running.ref, _order())
         [row] = reviews.rows()
         assert (row['attempt_request_id'], row['cost_usd'], row['cost_known']) == (str(running.ref.request_id), 0.0, 0)
 
@@ -631,20 +626,20 @@ class TestTheProductionPublisher:
         running = await scene.journaled(S.RUNNING)
         await reviews.charge_as_the_workflow(running)
         before = reviews.rows()
-        await scene.recovery().abandon(running.ref, _order())
+        await scene.recovery(publisher=reviews.publisher()).abandon(running.ref, _order())
         assert reviews.rows() == before
 
     async def test_charges_nothing_for_what_never_launched(self, scene: RecoveryScene, reviews: ReviewScene) -> None:
         prepared = await scene.journaled(S.PREPARED)
-        await scene.recovery().abandon(prepared.ref, _order())
+        await scene.recovery(publisher=reviews.publisher()).abandon(prepared.ref, _order())
         assert reviews.rows() == []
 
     async def test_that_cannot_charge_undoes_no_abandonment_and_says_so(
         self, scene: RecoveryScene, reviews: ReviewScene,
     ) -> None:
-        scene.publisher = reviews.publisher(charges=AttemptCharges(lambda: None))
+        penniless = reviews.publisher(charges=AttemptCharges(lambda: None))
         running = await scene.journaled(S.RUNNING)
-        report = await scene.recovery().abandon(running.ref, _order())
+        report = await scene.recovery(publisher=penniless).abandon(running.ref, _order())
         assert (report.resolved, report.state) == (True, 'abandoned')
         assert 'no cost store' in report.detail
         assert (await scene.again(running)).state is S.ABANDONED

@@ -44,7 +44,7 @@ from orchestrator.agent_ledger import AgentLedger
 from orchestrator.agent_protocol import Side, TransportPolicy
 from orchestrator.agent_recovery import AgentRecovery
 from orchestrator.agent_recovery_escalations import AttemptEscalations
-from orchestrator.agent_recovery_ports import RecoveryEscalations, ResultPublisher, Ruling
+from orchestrator.agent_recovery_ports import RecoveryEscalations, Ruling
 
 __all__ = ['Ladder', 'RecordingEscalations', 'RecordingPublisher', 'RecoveryScene', 'rig', 'scene', 'worker_host']
 
@@ -157,7 +157,7 @@ class RecoveryScene:
     revoked: set[str] = field(default_factory=set)
     escalations: RecoveryEscalations = field(default_factory=RecordingEscalations)
     policy: LeasePolicy = LeasePolicy()
-    publisher: ResultPublisher | None = field(init=False)
+    publisher: RecordingPublisher | None = field(init=False)
 
     def __post_init__(self) -> None:
         self.publisher = RecordingPublisher(lambda: self.ledger)
