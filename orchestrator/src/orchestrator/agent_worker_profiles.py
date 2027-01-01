@@ -20,7 +20,7 @@ from orchestrator.agent_protocol import InputKind, InputManifest, OutputKind, pi
 from orchestrator.agents.roles import REVIEWER_COMPREHENSIVE, AgentRole
 from orchestrator.session_mcp_registration import required_session_servers
 
-__all__ = ['ProfileRefused', 'WorkerProfile', 'profile_for', 'profile_named']
+__all__ = ['ProfileRefused', 'WorkerProfile', 'profile_for', 'profile_named', 'profile_of_role']
 
 _SHARED_SERVICE_FAMILY: Final = 'orchestrator'
 
@@ -101,6 +101,11 @@ def profile_named(name: str) -> WorkerProfile:
     if profile is None:
         raise ProfileRefused(f'profile {name} is unknown here; this checkout has {sorted(_PROFILES)}')
     return profile
+
+
+def profile_of_role(role_name: str) -> WorkerProfile | None:
+    """The profile that runs *role_name*, or None when no worker does."""
+    return next((profile for profile in _PROFILES.values() if profile.role.name == role_name), None)
 
 
 def profile_for(spec: AgentAttemptSpec) -> WorkerProfile:
