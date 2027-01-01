@@ -62,6 +62,8 @@ from orchestrator.agent_protocol import (
     Start,
     Started,
     Status,
+    ToolCall,
+    ToolMethod,
     TransportPolicy,
     pins_of,
     protocol_identity,
@@ -78,7 +80,8 @@ from orchestrator.gate_deployment import run_captured
 from orchestrator.mcp.markup_outbox import OutboxEntry
 
 __all__ = [
-    'CREDENTIAL', 'OUTBOX_ENTRY', 'VERDICT', 'ScriptedWorker', 'TransportRig', 'review_files', 'rig', 'worker_host',
+    'CREDENTIAL', 'OUTBOX_ENTRY', 'VERDICT', 'WORKER_IDENTITY', 'ScriptedWorker', 'TransportRig', 'review_files', 'rig',
+    'worker_host',
 ]
 
 Preflight: TypeAlias = Callable[[AgentHostTarget], Awaitable[AgentHostProof]]
@@ -86,7 +89,7 @@ Preflight: TypeAlias = Callable[[AgentHostTarget], Awaitable[AgentHostProof]]
 CREDENTIAL = 'sk-ant-oat01-the-credential-of-this-run'
 VERDICT = b'{"role": "reviewer_comprehensive", "verdict": "PASS"}'
 OUTBOX_ENTRY = 'markup_outbox/verdict-tools/1.json'
-_IDENTITY = WORKER.model_copy(update={'machine_id': 'a' * 32})
+WORKER_IDENTITY = WORKER.model_copy(update={'machine_id': 'a' * 32})
 
 
 def review_files(spec: AgentAttemptSpec) -> dict[str, bytes]:
@@ -109,7 +112,7 @@ class ScriptedWorker:
     """
 
     def __init__(self, spool: Path) -> None:
-        self.identity = _IDENTITY
+        self.identity = WORKER_IDENTITY
         self.refuses: str | None = None
         """Why it cannot run the attempt, which it says instead of getting ready."""
         self.refuses_start: str | None = None
@@ -117,6 +120,8 @@ class ScriptedWorker:
         """The files the agent leaves, by output path."""
         self.sealed_as: Mapping[str, Any] = {}
         """What the seal says instead of a clean success, e.g. ``outcome``, ``head_sha`` or ``omissions``."""
+        self.calls_a_tool = False
+        """Whether the agent asks the controller for a service of this workstation."""
         self.finishes = asyncio.Event()
         """The agent ends once this is set; it is, unless the test clears it."""
         self.finishes.set()
@@ -187,6 +192,9 @@ class ScriptedWorker:
             await self.say(Heartbeat)
             await self.say(
                 Progress, process=ProcessState.RUNNING, transcript_turns=2, transcript_at=datetime.now(UTC))
+            if self.calls_a_tool:
+                await self.say(
+                    ToolCall, call_id='call-1', server='fused-memory', method=ToolMethod.CALL, tool='add_memory', arguments={})
             await poll_responsive(
                 lambda: self.finishes.is_set() or self.heeds_cancel and attempt.record().cancel_reason,
                 label='the agent to end')
@@ -260,8 +268,8 @@ class TransportRig:
     @property
     def target(self) -> AgentHostTarget:
         host = AgentHost.model_validate({
-            'ssh_host': 'box', 'host_key': 'ssh-ed25519 AAAA', 'machine_id': _IDENTITY.machine_id,
-            'principal': _IDENTITY.principal, 'worker_root': '/srv/work', 'gate_root': '/srv/gate',
+            'ssh_host': 'box', 'host_key': 'ssh-ed25519 AAAA', 'machine_id': WORKER_IDENTITY.machine_id,
+            'principal': WORKER_IDENTITY.principal, 'worker_root': '/srv/work', 'gate_root': '/srv/gate',
             'min_free_disk_gib': 1, 'approved_files': '/srv/approved',
             'projects': {'dark_factory': {
                 'git_target': str(self.repository), 'roles': ['reviewer_comprehensive'], 'slots': 1,
@@ -334,7 +342,7 @@ class TransportRig:
     async def _preflight(self, target: AgentHostTarget) -> AgentHostProof:
         await self._note('preflight')
         report = AgentHostReport(
-            target=target, deployed=DeployedSha(_IDENTITY.factory_sha, indeterminate=False, dirty_wire_path=False),
+            target=target, deployed=DeployedSha(WORKER_IDENTITY.factory_sha, indeterminate=False, dirty_wire_path=False),
             gate_checkout='/srv/gate/a', gate_built=False, own_protocol=protocol_identity(),
             host_protocol=protocol_identity(), observed_at=datetime.now(UTC),
             findings=tuple(
@@ -343,7 +351,7 @@ class TransportRig:
         if self.refuses_preflight:
             raise AgentHostRefused(report)
         return AgentHostProof(
-            report=report, worker=_IDENTITY, protocol=protocol_identity(), gate_python='/srv/gate/a/python')
+            report=report, worker=WORKER_IDENTITY, protocol=protocol_identity(), gate_python='/srv/gate/a/python')
 
     async def _run_command(self, argv: list[str], *, cwd: str | Path | None = None) -> tuple[int, str, str]:
         if 'push' in argv or argv[0] == 'ssh':
@@ -358,7 +366,7 @@ class TransportRig:
     async def _connect(
         self, host: HostBinding, factory_sha: str, policy: TransportPolicy,
     ) -> AsyncIterator[FrameStream]:
-        assert (host, factory_sha) == (host_binding(self.target), _IDENTITY.factory_sha)
+        assert (host, factory_sha) == (host_binding(self.target), WORKER_IDENTITY.factory_sha)
         number, self.connections = self.connections, self.connections + 1
         self.arrived.append(self.objects())
         if self.unreachable is not None:
