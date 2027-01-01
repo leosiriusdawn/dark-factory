@@ -4650,8 +4650,10 @@ class _ParkingAllocator(HostAllocator):
       is still the production one.
     """
 
-    def __init__(self, runners, *, quarantine=None, on_dropped=None):
-        super().__init__(runners, quarantine=quarantine, on_dropped=on_dropped)
+    def __init__(self, runners, *, quarantine=None, on_dropped=None, now, benched_since):
+        super().__init__(
+            runners, quarantine=quarantine, on_dropped=on_dropped, now=now, benched_since=benched_since,
+        )
         self.cancel_and_release_calls = []
 
     async def cancel_and_release(self, lease, *, sleep=None, max_attempts=10):

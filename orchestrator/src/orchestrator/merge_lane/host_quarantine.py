@@ -257,9 +257,12 @@ class HostQuarantine:
         quarantines then share one source of truth, and a bench here stops
         ``acquire_remote`` handing the host out with no allocator rebuild.
         A host the allocator drops is forgotten here (:meth:`_forget_dropped_host`).
+        The allocator also gets this lane's clock and its bench dates, which
+        ``local_last_resort`` ages a benched host by.
         """
         return factory(
             list(remotes), quarantine=self._runner_quarantine, on_dropped=self._forget_dropped_host,
+            now=self._clock.now, benched_since=self._benched_since,
         )
 
     def remote_runners_from(self, config: OrchestratorConfig, cwd: Path) -> list:
@@ -914,6 +917,10 @@ class HostQuarantine:
         if entry is not None:
             return entry.to_wire(now)
         return UNTRACKED_HOST_WIRE
+
+    def _benched_since(self, name: str) -> float | None:
+        """When *name*'s open bench began; None when this lane recorded none."""
+        return self._bench_wire(name, self._clock.now())['unavailable_since']
 
     def _quarantine_class_of(self, name: str, *, benched: bool) -> str | None:
         """*name*'s quarantine class: the one home of the snapshot's and the clear's reading.
