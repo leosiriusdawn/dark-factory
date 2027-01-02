@@ -23,7 +23,7 @@ from orchestrator.verify_cache.units import economics
 from orchestrator.verify_cache.units.economics import ChangedMiss, ClassDay, Spent, Verdict
 from orchestrator.verify_cache.units.parts import ObservationKind
 from orchestrator.verify_cache.units.store import TestUnitStore
-from orchestrator.verify_cache.units.verify_record import TestUnitsRecord
+from orchestrator.verify_cache.units.verify_record import RECORDING_ROLE, TestUnitsRecord
 
 RUST, INFRA, GUI = docs.TestUnitClass
 TODAY = NOW.date()
@@ -171,6 +171,17 @@ class TestWhatAVerifySpentOnAClass:
 
         assert economics.spent(verify, INFRA) == Spent(0.0, 0.0, tracer_cpu_unknown=0)
         assert economics.spent(verify, RUST) == Spent(0.0, 0.0, tracer_cpu_unknown=2)
+
+    @pytest.mark.parametrize(('role', 'saved'), [('merge', 3.0), (RECORDING_ROLE, 0.0)])
+    def test_an_offline_recording_costs_what_it_traced_and_saves_nothing(self, role, saved):
+        record = dataclasses.replace(_verify(report(units=(
+            unit_report(_UNIT, decision=docs.TestUnitDecision.REPLAY, cites=_CITES, cpu_seconds=3.0),
+            unit_report(_OTHER, tracer_cpu_seconds=0.5),
+        ))), role=role)
+
+        assert economics.spent(record, RUST) == Spent(0.5, saved, tracer_cpu_unknown=0)
+        fields = record.event_fields()
+        assert (fields['saved_cpu_seconds'], fields['tracer_cpu_seconds'], fields['replayed']) == (saved, 0.5, 1)
 
     def test_is_nothing_when_no_report_names_a_unit_of_it(self):
         assert economics.spent(_verify(report(units=(unit_report(_UNIT),))), GUI) is None
