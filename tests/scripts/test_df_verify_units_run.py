@@ -14,13 +14,15 @@ compiler, or with ptrace refused, FAILS here, naming why: it never skips.
 from __future__ import annotations
 
 import contextlib
+import fcntl
 import json
 import os
 import shutil
 import signal
 import subprocess
 import sys
-from collections.abc import Iterator, Mapping, Sequence
+import time
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
 
@@ -215,6 +217,25 @@ def _await_ready(client: subprocess.Popen[str]) -> None:
     assert client.stdout.readline() == 'ready\n'
 
 
+@contextlib.contextmanager
+def _lock_held(directory: Path) -> Iterator[None]:
+    """Holds the lock on *directory* under which a session's calls prepare it, one at a time."""
+    descriptor = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    try:
+        fcntl.flock(descriptor, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(descriptor)
+
+
+def _until(holds: Callable[[], bool]) -> None:
+    """Returns once *holds* does; an AssertionError after WAIT_SECONDS."""
+    deadline = time.monotonic() + WAIT_SECONDS
+    while not holds():
+        assert time.monotonic() < deadline, 'it did not come to hold'
+        time.sleep(0.01)
+
+
 @pytest.mark.defect('review:15453:bf283015ceee')
 @pytest.mark.parametrize('broken', [
     {'TMPDIR': '/nonexistent/df-verify-units'}, {'GIT_TEST_ASSUME_DIFFERENT_OWNER': '1'},
@@ -263,6 +284,24 @@ def test_sigkill_of_the_client_leaves_an_entered_unit_with_no_end(scene: Scene) 
         client.communicate()
 
     assert [entered.test_unit for entered in journal.units_without_end(records)] == ['scripts/sleeps.sh']
+
+
+def test_sigkill_of_a_run_that_waits_for_the_first_call_leaves_a_unit_given_up(scene: Scene) -> None:
+    session = scene.session()
+    client_dir = session_dir_of(session) / journal.CLIENT_DIR
+    client_dir.mkdir()
+    with _lock_held(client_dir):  # as the call that runs the session's canary holds it
+        client = scene.start(run_arguments('scripts/exits.sh', 'sh', 'scripts/exits.sh'), session)
+        try:
+            _until(lambda: journal.units_given_up(records_of(session)) == ('scripts/exits.sh',))
+        finally:
+            os.killpg(client.pid, signal.SIGKILL)
+            client.communicate()
+
+    other = scene.call(run_arguments('scripts/reads.sh', 'sh', 'scripts/reads.sh'), session)
+
+    assert other.returncode == 0, other.stderr
+    assert journal.units_given_up(records_of(session)) == ('scripts/exits.sh',), records_of(session)
 
 
 #: Starts the client in its arguments as the canary does, naming itself in the variable given first.

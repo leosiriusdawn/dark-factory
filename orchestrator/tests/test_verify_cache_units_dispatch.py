@@ -730,6 +730,19 @@ class TestHowALegCommandsSessionEnded:
         assert outcome.unended is True
         assert outcome.failed_units is False
 
+    @pytest.mark.parametrize(('first', 'use'), [
+        pytest.param((), SessionUse.UNUSED, id='before-its-first-use'),
+        pytest.param((first_use(),), SessionUse.REPORTED, id='in-its-canary'),
+    ])
+    @pytest.mark.asyncio
+    async def test_a_run_given_up_while_it_waited_for_the_first_call_left_its_unit_unended(self, tmp_path, first, use):
+        outcome, _ = await _outcome(
+            units_access(tmp_path), lambda d: leave(d, journal.Preparing('scripts/a.sh'), *first, report=report()))
+
+        assert outcome.use is use
+        assert (outcome.failed_units, outcome.unended) == (False, True)
+        assert TestUnitsRecord.of(None, [outcome]).no_verdict_for(False) is NoVerdict.UNENDED
+
     @pytest.mark.parametrize('timed_out', [False, True])
     @pytest.mark.asyncio
     async def test_the_dispatcher_stopped_it_when_the_leg_timed_out(self, tmp_path, timed_out):

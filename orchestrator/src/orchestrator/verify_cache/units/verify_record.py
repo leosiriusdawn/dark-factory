@@ -2,21 +2,21 @@
 A8.4 How a session ended, R1, R2).
 
 Each test or lint command's session ends one of five ways (SessionUse): off, when it was handed no
-variables, for an OffReason; unused, when its journal holds nothing but faults; reported, with a
-complete report; void, a complete report with a shared-path divergence; or unreported, used but with
-no complete report that could be read, for an UnreportedReason. Whatever the ending, the session
-says what went wrong with the cache in it (its faults), since every such fault only costs the cache
-and so shows nowhere else. A verify has one record of them, joining every leg's and module's
-sessions, so it is counted once.
+variables, for an OffReason; unused, when its journal holds nothing but faults and runs that waited
+for its first use; reported, with a complete report; void, a complete report with a shared-path
+divergence; or unreported, used but with no complete report that could be read, for an
+UnreportedReason. Whatever the ending, the session says what went wrong with the cache in it (its
+faults), since every such fault only costs the cache and so shows nowhere else. A verify has one
+record of them, joining every leg's and module's sessions, so it is counted once.
 
 R1 gives a verify no verdict from its sessions together: a passing verify with a void session, or
 with an unreported one whose class was on; or a failing verify where no unit ended in failure and
-some session the dispatcher did not stop left a unit unended. A pass is asked only of the sessions
-it rests on: one whose command's result another attempt replaced is superseded, and stays on the
-record for everything else. R2 adds a fourth: a replay whose citation the store does not back (the
-dispatcher checks it, units/dispatch.py). A verify with no verdict is run once more with no
-sessions, and that run's record says so. R1 is settled on the verdict the commands gave: a later
-step that turns that red into a pass asks refuses_later_pass first.
+some session the dispatcher did not stop left a unit unended, or given up before it was entered. A
+pass is asked only of the sessions it rests on: one whose command's result another attempt replaced is
+superseded, and stays on the record for everything else. R2 adds a fourth: a replay whose citation the
+store does not back (the dispatcher checks it, units/dispatch.py). A verify with no verdict is run once
+more with no sessions, and that run's record says so. R1 is settled on the verdict the commands gave: a
+later step that turns that red into a pass asks refuses_later_pass first.
 """
 from __future__ import annotations
 
@@ -110,11 +110,11 @@ class NoVerdict(StrEnum):
 class LegSession:
     """How one *leg* command of *module* used its session: its ending and, when off or
     unreported, why; its complete report (reported or void only); whether a unit ended in failure,
-    whether a unit was left unended, whether the dispatcher stopped the command; the session's
-    classes on; what went wrong with the cache in it, for a reader; whether it is superseded, the
-    verify's verdict resting on another attempt's result instead of its command's; when it was
-    handed over (None: it never was); and the units that fell back, started without the cache by a `run`
-    that met a fault first, which no report names (journal.units_fell_back)."""
+    whether a unit was left unended or given up before it was entered, whether the dispatcher stopped
+    the command; the session's classes on; what went wrong with the cache in it, for a reader; whether it
+    is superseded, the verify's verdict resting on another attempt's result instead of its command's;
+    when it was handed over (None: it never was); and the units that fell back, started without the cache
+    by a `run` that met a fault first, which no report names (journal.units_fell_back)."""
 
     module: str | None
     leg: Leg

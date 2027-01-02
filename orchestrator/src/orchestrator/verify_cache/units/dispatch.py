@@ -229,10 +229,11 @@ def _left_undone(report: SessionReport, fell_back: Sequence[str]) -> tuple[str, 
 @dataclass(frozen=True)
 class _Journalled:
     """What a session's journal says: whether the session was used, whether a unit ended in failure,
-    whether one was left unended, the faults, a line that cannot be read among them, and the units that
-    fell back (journal.units_fell_back); or, when the journal is not *readable*, only why. A session is
-    unused only when its journal holds faults and nothing else, since a line that cannot be read may have
-    been its first use."""
+    whether one was left unended or given up on before it was entered (journal.units_given_up), the
+    faults, a line that cannot be read among them, and the units that fell back (journal.units_fell_back);
+    or, when the journal is not *readable*, only why. A session is unused only when its journal holds
+    nothing but faults and runs that waited for its first use, since a line that cannot be read may have
+    been that."""
 
     used: bool
     failed_units: bool
@@ -260,12 +261,12 @@ def _journalled(session_dir: Path) -> _Journalled:
     if cut_short:
         faults.append(f'the journal ends partway through a line, at byte {read_to}')
     return _Journalled(
-        used=cut_short or any(not isinstance(line.record, journal.Fault) for line in lines),
+        used=cut_short or any(not isinstance(line.record, (journal.Fault, journal.Preparing)) for line in lines),
         failed_units=any(
             isinstance(record, journal.Ended) and (record.signal is not None or record.exit_code != 0)
             for record in records
         ),
-        unended=bool(journal.units_without_end(records)),
+        unended=bool(journal.units_without_end(records) or journal.units_given_up(records)),
         faults=tuple(faults),
         fell_back=journal.units_fell_back(records),
     )

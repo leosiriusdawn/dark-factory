@@ -97,8 +97,9 @@ programs, the units in open flake debt, the spot check's share and seed, whether
 the time by which the command will be stopped, and the file of recordings. Where the canary is due, the session's
 first call runs it and puts `passed` or `failed` in its place, so every later call reads the outcome there. The
 executable keeps the rest of its
-state there too: the traces, and a journal in which it marks its first use, each unit entered and each replay
-before they take effect, and how each unit that ran ended, a stop by the runner included.
+state there too: the traces, and a journal in which it marks its first use, each `run` that has to wait for that
+first call, each unit entered and each replay before they take effect, and how each unit that ran ended, a stop by
+the runner included.
 
 The *report* (`df.verify-report/1`) holds the host, how the session ended, the programs built and left out with
 their tests, and per unit what was decided, the reason, how it ended, its CPU and the tracer's; the new
@@ -292,10 +293,11 @@ it started.
   dispatch no test's first attempt runs twice. A verify is *no verdict*, and the dispatcher runs the whole of it
   once more without the cache and with a full time limit, in two cases. It passes, and a session is void, or was
   used with a class `on` and has no complete report. Or it fails, no unit in the journal has ended in failure,
-  and one was entered and has no end, which is what a `run` that was killed leaves, and the dispatcher did not
-  stop the command itself, as it does at a time limit, killing everything. Any other failure stands. Such a
-  second run counts towards the three below. So a fault of the cache can now and then cost a red verify, when it
-  leaves no mark or falls together with a test that failed and passed on retry. It cannot cost a wrong green one.
+  and one was entered and has no end, or its `run` waited for the session's first call and nothing came of it,
+  which is what a `run` that was killed leaves, and the dispatcher did not stop the command itself, as it does at a
+  time limit, killing everything. Any other failure stands. Such a second run counts towards the three below. So a
+  fault of the cache can now and then cost a red verify, when it leaves no mark or falls together with a test that
+  failed and passed on retry. It cannot cost a wrong green one.
   A session the project never used needs no report; one whose directory cannot be read back counts as used. The
   event always says which of *off*, *unused*, *reported*, *unreported* or *void* each session was, with the
   reason. Three verifies in a row on one host that could not use the cache raise one level-1 escalation. A tracer
@@ -461,9 +463,16 @@ its sessions still running is admitted or backed. Two days in a row raise one le
 
 The project times the first call from outside, and no call comes before it, so the canary's time counts against
 that call. A call the project gives up on leaves the canary due, the next call runs it, and until one ends it
-the project builds and runs everything. A canary that has not ended after five minutes has failed. A session
-that ends with its canary still due could not use the cache: it says so among its faults and counts towards
-R1's three in a row, so a host on which the project always gives up before the canary ends is reported.
+the project builds and runs everything. Giving up on `begin` or `open` costs no more than that. Where the first
+call is `run`, as in a command of infra scripts alone, the time counts against the limit of that one test, and of
+every other whose `run` comes meanwhile and waits. A runner that gives up on one of these fails a test that never
+started. So that `run` has marked in the journal that it waits, and a verify red for nothing else is no verdict
+(R1). A test that did start, and then ran out of a limit of which the canary had taken part, has failed like any
+other.
+
+A canary that has not ended after five minutes has failed. A session that ends with its canary still due could not
+use the cache: it says so among its faults and counts towards R1's three in a row, so a host on which the project
+always gives up before the canary ends is reported.
 
 The dispatcher learns of a failure or a pass from a report, while other sessions of that host run. It dates a
 failure when it admits the report, and a pass when the session started. Once a host has failed, a session counts
@@ -556,7 +565,7 @@ and the flake ledger can be read.
 | 11 | a holding unit depends on an unobserved input, which changes; it fails and fails again twice | missed input: evicted, pinned, filed; the period restarts |
 | 12 | a holding unit fails once and then passes twice | unstable result: evicted, pinned, filed with the project; the period goes on |
 | 13 | the executable is missing; `begin` or `open` crashes or hangs; `run` meets a fault of its own before the test starts | everything not yet replayed builds and runs; no first attempt runs twice; the reason is on the event |
-| 13a | `run` is killed while its unit is entered, and nothing else fails | the command fails; no verdict; run once more without the cache |
+| 13a | `run` is killed while its unit is entered, or while it waits for the canary, and nothing else fails | the command fails; no verdict; run once more without the cache |
 | 13b | the launch is equal and `open` decided to replay, but the prefix's environment has a variable the recording's had not | the unit runs, and the report names the variable |
 | 14 | units replayed, the verify passes, and `close` crashes or its report is lost | no verdict; run once more without the cache |
 | 15 | the runner cites a recording evicted meanwhile, by another verify's divergence | no verdict; run once more without the cache |

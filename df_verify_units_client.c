@@ -16,7 +16,7 @@
      orchestrator/src/orchestrator/verify_cache/units/client_setup.py (framing: tagged_fields.py);
    - the decision directory, its held descriptor, the held command and the recorded outputs:
      orchestrator/src/orchestrator/verify_cache/units/decide.py;
-   - the journal records it appends (Entered, Ended, Replayed, LaterRunEnded, Fault) and every name
+   - the journal records it appends (Preparing, Entered, Ended, Replayed, LaterRunEnded, Fault) and every name
      inside a session directory: orchestrator/src/orchestrator/verify_cache/units/journal.py;
    - the limit a granted later run may take: orchestrator/src/orchestrator/verify_cache/units/later_runs.py;
    - the unit's command file, its placeholders, the output copies and the untraced mark:
@@ -393,9 +393,19 @@ static int prepare(const char *session, const char *policy) {
     return call_entry(arguments, 0);
 }
 
-/* The session's conf for *policy*, prepared once more when it is missing or names other policy
-   bytes; -1 with *why* set when there is none. */
-static int current_conf(const char *session, const char *policy, const char *key, Conf *conf, const char **why) {
+/* Journals that the run of *unit* waits for prepare (journal.py::Preparing): its runner may stop it there,
+   since the first prepare of a session runs its canary when one is due. */
+static void append_preparing(const char *session, const char *unit) {
+    Buffer record = {0};
+    add_text(&record, "{\"record\":\"preparing\",\"test_unit\":");
+    add_json_string(&record, unit);
+    append_record(session, &record);
+}
+
+/* The session's conf for *policy*, which the run of *unit* needs, prepared once more when it is missing or
+   names other policy bytes; -1 with *why* set when there is none. */
+static int current_conf(const char *session, const char *unit, const char *policy, const char *key, Conf *conf,
+                        const char **why) {
     Buffer bytes = {0};
     if (read_file(policy, &bytes) != 0) {
         *why = "the policy file cannot be read";
@@ -406,7 +416,9 @@ static int current_conf(const char *session, const char *policy, const char *key
         if (read_conf(path, conf) == 0 && strlen(conf->policy) == bytes.length &&
             memcmp(conf->policy, bytes.data, bytes.length) == 0)
             return 0;
-        if (attempt == 0 && prepare(session, policy) != 0) {
+        if (attempt > 0) break;
+        append_preparing(session, unit);
+        if (prepare(session, policy) != 0) {
             *why = "prepare failed";
             return -1;
         }
@@ -1244,7 +1256,7 @@ static int run(int argc, char **argv) {
     fnv_key(policy, key);
     unit.policy_key = key;
     Conf conf;
-    if (current_conf(unit.session, policy, key, &conf, &why) != 0) fallback(why);
+    if (current_conf(unit.session, unit.options.unit, policy, key, &conf, &why) != 0) fallback(why);
     unit.conf = &conf;
     unit.untraced = untraced_reason(&unit.options, &conf);
     char *decided = decision_directory(&unit, policy);
