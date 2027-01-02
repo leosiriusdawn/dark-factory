@@ -13,6 +13,7 @@ from typing import Any
 import pytest
 import uvicorn
 from _agent_attempt_fakes import (
+    EFFECT,
     LOST,
     PROJECT,
     UNREACHABLE,
@@ -37,6 +38,8 @@ from shared.transcript_archive import durable_archive_path, resolve_archive_root
 from orchestrator.agent_attempt_state import (
     AttemptRecord,
     AttemptState,
+    EffectOutcome,
+    EffectReported,
     HandedToOperator,
     Owner,
     StartIntended,
@@ -125,6 +128,23 @@ class TestWhileTheServiceIsStopped:
                 return await store.attempt_is_charged(str(record.ref.request_id))
         assert asyncio.run(charged())
 
+    def test_what_the_operator_found_out_settles_an_unknown_call(
+        self, config: OrchestratorConfig, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        install_fake_ssh(tmp_path / 'ssh', monkeypatch)
+        unknown = EffectReported(call_id=EFFECT.call_id, outcome=EffectOutcome.UNKNOWN)
+        record = asyncio.run(review_left_stored(
+            AgentLedger(agent_attempts_db(config.project_root)), agent_results_dir(config.project_root),
+            review_spec(), binding(), EFFECT, unknown))
+
+        unresolved = carry_out(RecoverRequest(record.ref, operator='leo', reason='try it'), config)
+        report = carry_out(RecoverRequest(
+            record.ref, operator='leo', reason='it is there', effects={EFFECT.call_id: EffectOutcome.APPLIED}), config)
+
+        assert (unresolved.resolved, unresolved.state) == (False, AttemptState.HELD.value)
+        assert EFFECT.call_id in unresolved.detail
+        assert (report.resolved, report.state) == (True, AttemptState.SETTLED.value)
+
     def test_the_command_acts_itself_and_closes_the_escalation_on_disk(self, config: OrchestratorConfig) -> None:
         record = asyncio.run(_held(config))
 
@@ -208,8 +228,10 @@ class TestWhileTheServiceRuns:
     ) -> None:
         asked: list[tuple[Any, ...]] = []
 
-        async def recover(ref: RequestRef, *, operator: str, reason: str) -> dict[str, Any]:
-            asked.append((ref, operator, reason))
+        async def recover(
+            ref: RequestRef, *, operator: str, reason: str, effects: dict[str, EffectOutcome],
+        ) -> dict[str, Any]:
+            asked.append((ref, operator, reason, effects))
             return self._report().to_dict()
 
         async def abandon(ref: RequestRef, order: AbandonOrder) -> dict[str, Any]:
@@ -218,10 +240,13 @@ class TestWhileTheServiceRuns:
 
         with _serving(config, listener, recover_agent_attempt=recover, abandon_agent_attempt=abandon):
             assert carry_out(RecoverRequest(self._REF, operator='leo', reason='try it'), config) == self._report()
+            outcomes = {'call-1': EffectOutcome.APPLIED, 'call-2': EffectOutcome.NOT_APPLIED}
+            carry_out(RecoverRequest(self._REF, operator='leo', reason='seen', effects=outcomes), config)
             with pytest.raises(RequestRefused, match='unproven: nothing shows it'):
                 carry_out(AbandonRequest(self._REF, _ORDER), config)
 
-        assert asked == [(self._REF, 'leo', 'try it'), (self._REF, _ORDER)]
+        assert asked == [
+            (self._REF, 'leo', 'try it', {}), (self._REF, 'leo', 'seen', outcomes), (self._REF, _ORDER)]
         assert not agent_attempts_db(config.project_root).exists()
 
     def test_a_trial_is_asked_for_and_not_started_here(

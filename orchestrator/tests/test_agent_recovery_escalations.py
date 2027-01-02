@@ -6,13 +6,13 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from _agent_attempt_fakes import NOW, attempt_spec, record_in, reserved
+from _agent_attempt_fakes import EFFECT, NOW, attempt_spec, record_in, reserved
 from _agent_recovery_rig import Ladder
 from escalation.models import Escalation, Sentinel
 from escalation.queue import EscalationQueue
 from shared.task_statuses import TaskStatus
 
-from orchestrator.agent_attempt_state import AttemptRecord, AttemptState
+from orchestrator.agent_attempt_state import AttemptRecord, AttemptState, Effect, EffectOutcome
 from orchestrator.agent_host_health import HostHealth
 from orchestrator.agent_recovery_ports import Ruling
 
@@ -53,6 +53,25 @@ class TestHandingAHoldOver:
             f'orchestrator agent-host abandon --request {request} --generation {generation}',
         ):
             assert fact in record.detail
+
+    async def test_names_each_open_call_and_how_to_say_what_it_did(self, ladder: Ladder, held: AttemptRecord) -> None:
+        def begun(call_id: str, outcome: EffectOutcome | None) -> Effect:
+            return Effect(call=EFFECT.model_copy(update={'call_id': call_id}), begun_at=NOW, outcome=outcome)
+
+        without = ladder.record(await ladder.escalations().hand_over(held, 'held too long')).detail
+        later = reserved(attempt_spec(generation=2))
+        record = held.model_copy(update={'identity': later.identity, 'pins': later.pins, 'effects': (
+            begun('call-1', EffectOutcome.UNKNOWN), begun('call-2', EffectOutcome.APPLIED), begun("it's", None))})
+
+        detail = ladder.record(await ladder.escalations().hand_over(record, 'nobody knows')).detail
+
+        for name, outcome in (('call-1', 'unknown'), ("it's", 'no answer yet')):
+            assert f'call {name} to {EFFECT.server}/{EFFECT.tool}, begun {NOW.isoformat()}: {outcome}' in detail
+        assert 'call-2' not in detail
+        command = f'orchestrator agent-host recover --request {record.ref.request_id} --generation 2'
+        assert f"""{command} --effect call-1=applied|not_applied --effect 'it'"'"'s'=applied|not_applied""" in detail
+        assert '--effect' not in without
+        assert 'tool call' not in without
 
     async def test_is_repeated_without_a_second_record(self, ladder: Ladder, held: AttemptRecord) -> None:
         assert ladder.queue is not None

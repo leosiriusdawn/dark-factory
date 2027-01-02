@@ -39,6 +39,8 @@ from _poll_responsive import poll_responsive
 from orchestrator.agent_attempt_state import (
     AttemptRecord,
     AttemptState,
+    EffectBegun,
+    EffectReported,
     HostBinding,
     Owner,
     ResultSealed,
@@ -124,15 +126,19 @@ def review_files(spec: AgentAttemptSpec) -> dict[str, bytes]:
 
 async def review_left_stored(
     ledger: AgentLedger, results: Path, spec: AgentAttemptSpec, host: HostBinding,
+    *effects: EffectBegun | EffectReported,
 ) -> AttemptRecord:
-    """*spec*'s review on *host*, whose result arrived in *results* before its workflow died."""
+    """*spec*'s review on *host*, whose result arrived in *results* before its workflow died.
+
+    *effects* is what its tool calls did, as far as the journal was told.
+    """
     store, files = ResultStore(results), review_files(spec)
     record = await ledger.acquire(spec, host, slots=99, charge=CHARGE)
     worker = WORKER.model_copy(update={'machine_id': host.machine_id, 'principal': host.principal})
     sealed = review_manifest(spec, files)
     for event in (
         workspace_ready(record, worker=worker, input_digest=record.pins.input_digest), StartIntended(),
-        StartConfirmed(), ResultSealed.of(sealed),
+        StartConfirmed(), *effects, ResultSealed.of(sealed),
     ):
         record = (await ledger.apply(record.ref, event, by=Owner.WORKFLOW)).record
     receive_files(store.accept(record, sealed), sealed, files)

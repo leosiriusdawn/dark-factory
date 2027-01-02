@@ -1435,8 +1435,10 @@ class _FakeRecovery:
     def __init__(self) -> None:
         self.asked: list[tuple[Any, ...]] = []
 
-    async def recover(self, ref: RequestRef, *, operator: str, reason: str) -> dict[str, Any]:
-        self.asked.append((ref, operator, reason))
+    async def recover(
+        self, ref: RequestRef, *, operator: str, reason: str, effects: dict[str, EffectOutcome],
+    ) -> dict[str, Any]:
+        self.asked.append((ref, operator, reason, effects))
         return {'resolved': True}
 
     async def abandon(self, ref: RequestRef, order: AbandonOrder) -> dict[str, Any]:
@@ -1454,7 +1456,14 @@ class TestTheAgentAttemptTools:
     async def test_recover_hands_the_exact_request_on(self, queue: EscalationQueue) -> None:
         answer, asked = await self._call(queue, 'recover_agent_attempt', **_ATTEMPT)
         assert answer == {'resolved': True}
-        assert asked == [(RequestRef(request_id=uuid.UUID(_REQUEST), generation=3), 'leo', 'the disk died')]
+        assert asked == [(RequestRef(request_id=uuid.UUID(_REQUEST), generation=3), 'leo', 'the disk died', {})]
+
+    async def test_recover_hands_on_what_each_call_did(self, queue: EscalationQueue) -> None:
+        answer, asked = await self._call(
+            queue, 'recover_agent_attempt', **_ATTEMPT, effects={'call-1': 'applied', 'call-2': 'not_applied'})
+        assert answer == {'resolved': True}
+        [(*_, effects)] = asked
+        assert effects == {'call-1': EffectOutcome.APPLIED, 'call-2': EffectOutcome.NOT_APPLIED}
 
     async def test_abandon_hands_the_whole_order_on(self, queue: EscalationQueue) -> None:
         answer, asked = await self._call(
@@ -1471,6 +1480,9 @@ class TestTheAgentAttemptTools:
         ('recover_agent_attempt', {**_ATTEMPT, 'request_id': '0f0e'}, 'request_id'),
         ('recover_agent_attempt', {**_ATTEMPT, 'generation': 0}, 'generation'),
         ('recover_agent_attempt', {**_ATTEMPT, 'operator': ' '}, 'operator'),
+        ('recover_agent_attempt', {**_ATTEMPT, 'effects': {'call-1': 'maybe'}}, 'effects[call-1]'),
+        ('recover_agent_attempt', {**_ATTEMPT, 'effects': {'call-1': 'unknown'}}, 'effects[call-1]'),
+        ('abandon_agent_attempt', {**_LOSS, **_PROOF, 'effects': {'call-1': 'unknown'}}, 'effects[call-1]'),
         ('abandon_agent_attempt', {**_LOSS, **_PROOF, 'loss': ''}, 'loss'),
         ('abandon_agent_attempt', {**_LOSS, **_PROOF, 'termination_kind': 'vanished'}, 'termination_kind'),
         ('abandon_agent_attempt', {**_LOSS, 'termination_kind': 'host_isolated'}, 'termination_evidence'),

@@ -16,13 +16,22 @@ from _import_probe import orchestrator_modules_loaded_by
 from click.testing import CliRunner, Result
 from shared.project_layout import agent_attempts_db
 
-from orchestrator.agent_attempt_state import AttemptRecord, Owner, StartConfirmed, StartIntended
+from orchestrator.agent_attempt_state import (
+    AttemptRecord,
+    EffectOutcome,
+    Owner,
+    StartConfirmed,
+    StartIntended,
+)
 from orchestrator.agent_host_health import HostFailed, HostHealth
 from orchestrator.agent_host_readiness import Requirement
 from orchestrator.agent_host_ssh import host_binding
 from orchestrator.agent_ledger import AgentLedger
+from orchestrator.agent_recovery import RecoveryReport
+from orchestrator.agent_recovery_control import RecoverRequest
 from orchestrator.agent_review_trial import ReviewTrial, TrialReport
 from orchestrator.cli import main
+from orchestrator.config import OrchestratorConfig
 
 pytestmark = pytest.mark.medium
 
@@ -286,13 +295,36 @@ class TestRecoverAndAbandon:
         assert again.exit_code == 0
         assert 'the disk died' in again.stdout
 
+    def test_recover_carries_what_each_open_call_did(
+        self, operator: _Operator, monkeypatch: pytest.MonkeyPatch,
+    ):
+        asked: list[RecoverRequest] = []
+
+        def carry_out(request: RecoverRequest, config: OrchestratorConfig) -> RecoveryReport:
+            asked.append(request)
+            return RecoveryReport(
+                request_id='r', generation=1, project_id='p', task_id='42', host='box', state='settled', resolved=True,
+                detail='settled')
+
+        monkeypatch.setattr('orchestrator.agent_recovery_control.carry_out', carry_out)
+        request = ('--request', str(uuid.uuid4()), '--generation', '1')
+
+        told = operator.run('recover', *request, '--effect', 'call-1=applied', '--effect', 'a=b=not_applied')
+        untold = operator.run('recover', *request)
+
+        assert (told.exit_code, untold.exit_code) == (0, 0)
+        assert [request.effects for request in asked] == [
+            {'call-1': EffectOutcome.APPLIED, 'a=b': EffectOutcome.NOT_APPLIED}, {}]
+
     @pytest.mark.parametrize('options', [
+        ('recover', '--request', str(uuid.uuid4()), '--generation', '1', '--effect', 'call-1'),
+        ('recover', '--request', str(uuid.uuid4()), '--generation', '1', '--effect', 'call-1=unknown'),
         ('recover', '--request', str(uuid.uuid4()), '--generation', '1'),
         ('recover', '--request', 'half-an-id', '--generation', '1'),
         ('abandon', '--request', str(uuid.uuid4()), '--generation', '1', *_GIVEN_UP, '--effect', 'call-1'),
         ('abandon', '--request', str(uuid.uuid4()), '--generation', '1', *_GIVEN_UP, '--effect', 'call-1=maybe'),
         ('abandon', '--request', str(uuid.uuid4()), '--generation', '1', *_GIVEN_UP, '--evidence', 'alone'),
-    ], ids=['unknown', 'not an id', 'no outcome', 'no such outcome', 'no kind'])
+    ], ids=['no outcome to recover with', 'not known either', 'unknown', 'not an id', 'no outcome', 'no such outcome', 'no kind'])
     def test_what_cannot_be_asked_exits_2_and_writes_nothing(self, operator: _Operator, options: tuple[str, ...]):
         result = operator.run(*options)
         assert result.exit_code == 2

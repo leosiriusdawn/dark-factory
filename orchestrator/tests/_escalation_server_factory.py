@@ -15,7 +15,7 @@ subprojects' conftests collides on ``sys.modules['conftest']``.
 from __future__ import annotations
 
 import inspect
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from typing import Any
 
 from escalation.queue import EscalationQueue
@@ -24,6 +24,7 @@ from fastmcp import FastMCP
 from fastmcp.tools import FunctionTool
 from shared.task_statuses import TaskStatus
 
+from orchestrator.agent_attempt_state import EffectOutcome
 from orchestrator.agent_protocol import RequestRef
 from orchestrator.agent_recovery import AbandonOrder
 from orchestrator.git_ops import GitOps
@@ -108,8 +109,10 @@ class StubHarnessOps:
     async def clear_verify_host_quarantine(self, host: str) -> dict[str, Any]:
         return await self._delegate('clear_verify_host_quarantine')(host)
 
-    async def recover_agent_attempt(self, ref: RequestRef, *, operator: str, reason: str) -> dict[str, Any]:
-        return await self._delegate('recover_agent_attempt')(ref, operator=operator, reason=reason)
+    async def recover_agent_attempt(
+        self, ref: RequestRef, *, operator: str, reason: str, effects: Mapping[str, EffectOutcome],
+    ) -> dict[str, Any]:
+        return await self._delegate('recover_agent_attempt')(ref, operator=operator, reason=reason, effects=effects)
 
     async def abandon_agent_attempt(self, ref: RequestRef, order: AbandonOrder) -> dict[str, Any]:
         return await self._delegate('abandon_agent_attempt')(ref, order)
