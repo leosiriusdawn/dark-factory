@@ -259,3 +259,182 @@ class TestDegradedCollaborators:
         [refusal] = scene.refusals()
         assert refusal['data']['tripped'] is False
         assert refusal['data']['escalation_id'] is None
+
+
+def _cleared(at: str | None) -> dict[str, Any]:
+    latch: dict[str, Any] = {'latched': False, 'cleared_by': 'human:leo'}
+    return {CAP_LATCH_KEY: latch if at is None else {**latch, 'cleared_at': at}}
+
+
+@pytest.mark.asyncio
+class TestLatchRelease:
+    """Only a human or an L2 resolution releases the latch, and a release starts both counts afresh.
+
+    ``EscalationQueue.resolve`` stamps the wall clock, so the cases that close a
+    record block at real times around that stamp.
+    """
+
+    async def _trip(self, scene: CapScene) -> str:
+        """Trip the cap now, and return the id of the escalation that reports it."""
+        now = datetime.now(UTC)
+        await scene.investigated(15, cost_usd=1.0, at=now - timedelta(hours=1))
+        assert await scene.block(now=now) is True
+        return scene.latch['escalation_id']
+
+    def _after(self, record: Escalation | None) -> datetime:
+        assert record is not None
+        assert record.resolved_at is not None
+        return datetime.fromisoformat(record.resolved_at) + timedelta(seconds=1)
+
+    async def test_a_human_clear_starts_both_counts_afresh(self, scene: CapScene):
+        cleared_at = NOW - timedelta(hours=2)
+        scene.backend = FakeMetadataBackend(_cleared(cleared_at.isoformat()))
+        await scene.investigated(15, cost_usd=20 / 15, at=cleared_at - timedelta(hours=1))
+        await scene.investigated(cost_usd=0.1, at=cleared_at + timedelta(hours=1))
+
+        assert await scene.block() is False
+
+    async def test_all_spend_since_the_clear_counts_against_the_budget(self, scene: CapScene):
+        scene.backend = FakeMetadataBackend(_cleared((NOW - timedelta(days=3)).isoformat()))
+        await scene.investigated(cost_usd=5.0, at=NOW - timedelta(days=4))
+        await scene.investigated(cost_usd=12.0, at=NOW - timedelta(days=2))
+
+        assert await scene.block() is True
+
+        assert scene.latch['investigations_in_window'] == 0
+        assert scene.latch['cost_usd'] == pytest.approx(12.0)
+
+    @pytest.mark.parametrize(
+        'cleared_at',
+        [
+            pytest.param(None, id='missing'),
+            pytest.param('yesterday', id='unparseable'),
+            pytest.param((NOW - timedelta(hours=2)).replace(tzinfo=None).isoformat(), id='naive'),
+            pytest.param((NOW + timedelta(days=1)).isoformat(), id='future'),
+        ],
+    )
+    async def test_an_unusable_clear_time_counts_the_lifetime_spend(
+        self, scene: CapScene, cleared_at: str | None,
+    ):
+        scene.backend = FakeMetadataBackend(_cleared(cleared_at))
+        await scene.investigated(4, cost_usd=5.0, at=NOW - timedelta(days=30))
+
+        assert await scene.block() is True
+
+        assert scene.latch['latched'] is True
+        assert scene.latch['cost_usd'] == pytest.approx(20.0)
+
+    async def test_resolving_the_trip_at_l2_releases_the_latch(self, scene: CapScene):
+        trip_id = await self._trip(scene)
+        scene.queue.park(trip_id, 'for a human')
+        resolved = scene.queue.resolve(trip_id, 'let it look again', resolution_class='actionable')
+
+        assert await scene.block(now=self._after(resolved)) is False
+
+        assert resolved is not None
+        assert scene.latch['latched'] is False
+        assert scene.latch['cleared_at'] == resolved.resolved_at
+        assert trip_id in scene.latch['cleared_by']
+
+    async def test_resolving_the_l2_over_the_trip_releases_the_latch(self, scene: CapScene):
+        trip_id = await self._trip(scene)
+        l2_id = scene.queue.submit(Escalation(
+            id=scene.queue.make_id(TASK), task_id=TASK, agent_role='escalation-watcher',
+            severity='blocking', category='unblock_auto_cap_exceeded', summary='one cluster',
+            level=2, members=[trip_id],
+        ))
+        scene.queue.resolve(l2_id, 'let it look again', resolution_class='actionable')
+        member = scene.queue.get(trip_id)
+
+        assert await scene.block(now=self._after(member)) is False
+
+        assert scene.latch['latched'] is False
+        assert l2_id in scene.latch['cleared_by']
+
+    @pytest.mark.parametrize(
+        'closer',
+        [
+            pytest.param({'resolved_by': 'interactive'}, id='attended-seat'),
+            pytest.param(
+                {'resolved_by': 'some-agent', 'ruled_by_human': True}, id='human-ruling',
+            ),
+        ],
+    )
+    async def test_a_human_close_at_l1_releases_the_latch(
+        self, scene: CapScene, closer: dict[str, Any],
+    ):
+        trip_id = await self._trip(scene)
+        resolved = scene.queue.resolve(trip_id, 'let it look again', **closer)
+
+        assert await scene.block(now=self._after(resolved)) is False
+
+        assert scene.latch['latched'] is False
+
+    @pytest.mark.parametrize(
+        'resolved_by',
+        ['escalation-watcher-auto', f'claude-task-{TASK}-steward', 'harness-orphan-reaper'],
+    )
+    async def test_an_automated_close_at_l1_keeps_the_latch(
+        self, scene: CapScene, resolved_by: str,
+    ):
+        trip_id = await self._trip(scene)
+        resolved = scene.queue.resolve(trip_id, 'predicate stale', resolved_by=resolved_by)
+
+        assert await scene.block(now=self._after(resolved)) is True
+
+        assert scene.latch['latched'] is True
+        assert [record.id for record in scene.filed()] == [trip_id]
+
+    async def test_a_dismissal_keeps_the_latch(self, scene: CapScene):
+        trip_id = await self._trip(scene)
+        scene.queue.park(trip_id, 'for a human')
+        dismissed = scene.queue.resolve(
+            trip_id, 'leave it', dismiss=True, resolved_by='interactive', resolution_class='benign',
+        )
+
+        assert await scene.block(now=self._after(dismissed)) is True
+
+        assert scene.latch['latched'] is True
+
+    async def test_a_released_task_trips_again_on_new_usage(self, scene: CapScene):
+        trip_id = await self._trip(scene)
+        resolved = scene.queue.resolve(trip_id, 'let it look again', resolved_by='interactive')
+        released = self._after(resolved)
+        assert await scene.block(now=released) is False
+
+        await scene.investigated(15, cost_usd=0.1, at=released)
+        assert await scene.block(now=released + timedelta(minutes=1)) is True
+
+        assert len(scene.filed()) == 2
+        assert scene.latch['latched'] is True
+        assert scene.latch['escalation_id'] != trip_id
+        assert scene.latch['cost_usd'] == pytest.approx(1.5)
+
+    async def test_a_close_stamped_after_the_block_began_releases_only_the_next_block(
+        self, scene: CapScene,
+    ):
+        trip_id = await self._trip(scene)
+        resolved = scene.queue.resolve(trip_id, 'let it look again', resolved_by='interactive')
+        released = self._after(resolved)
+
+        assert await scene.block(now=released - timedelta(seconds=2)) is True
+        assert len(scene.filed()) == 1
+
+        assert await scene.block(now=released) is False
+
+    async def test_a_release_that_cannot_be_recorded_stays_refused(self, scene: CapScene):
+        trip_id = await self._trip(scene)
+        resolved = scene.queue.resolve(trip_id, 'let it look again', resolved_by='interactive')
+        scene.backend.refusal = FakeMetadataBackend.refusing(TASK).refusal
+
+        assert await scene.block(now=self._after(resolved)) is True
+
+        assert scene.latch['latched'] is True
+
+    async def test_a_trip_record_that_cannot_be_read_keeps_the_latch(self, scene: CapScene):
+        trip_id = await self._trip(scene)
+        resolved = scene.queue.resolve(trip_id, 'let it look again', resolved_by='interactive')
+
+        assert await scene.block(now=self._after(resolved), escalation_queue=None) is True
+
+        assert scene.latch['latched'] is True
