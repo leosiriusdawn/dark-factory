@@ -99,9 +99,13 @@ class LeasePolicy:
     """For each of collecting, storing and publishing a result."""
     hold_secs: float = 3600.0
     """How long recovery keeps trying a held attempt before it goes to an operator."""
+    tool_call_secs: float = 240.0
+    """How long one forwarded tool call may take. An effect that has no outcome by then never gets one."""
 
     def __post_init__(self) -> None:
-        for name in ('launch_secs', 'reconcile_secs', 'max_unanswered_probes', 'delivery_secs', 'hold_secs'):
+        for name in (
+            'launch_secs', 'reconcile_secs', 'max_unanswered_probes', 'delivery_secs', 'hold_secs', 'tool_call_secs',
+        ):
             if getattr(self, name) <= 0:
                 raise ValueError(f'{name} must be positive, got {getattr(self, name)}')
 
