@@ -734,7 +734,7 @@ class TestScenario5LivenessEscalation:
 
 
 def _real_kwargs() -> dict:
-    """Minimal well-formed RealMergeItem kwargs (mirrors test_merge_types_invariants.py)."""
+    """Minimal well-formed RealMergeItem kwargs (mirrors test_merge_lane_pipeline_items.py)."""
     return dict(
         request=MagicMock(),
         merge_result=MergeResult(success=True, merge_commit='deadbeef'),
@@ -745,7 +745,7 @@ def _real_kwargs() -> dict:
 
 
 def _decided_kwargs() -> dict:
-    """Minimal well-formed DecidedItem kwargs (mirrors test_merge_types_invariants.py)."""
+    """Minimal well-formed DecidedItem kwargs (mirrors test_merge_lane_pipeline_items.py)."""
     return dict(
         request=MagicMock(),
         base_sha='aabbccdd',
@@ -767,7 +767,7 @@ class TestScenario7ItemShape:
     an unknown-kwarg TypeError raised by the dataclass constructor itself,
     never a runtime ValueError, so this class deliberately does NOT pin a
     message substring (neither does the precedent module). Model:
-    test_merge_types_invariants.py.
+    test_merge_lane_pipeline_items.py.
 
     The InflightEntry.passthrough_outcome shadow invariant (ε=1890) survives
     this split unchanged as a runtime __post_init__ ValueError — pinned here

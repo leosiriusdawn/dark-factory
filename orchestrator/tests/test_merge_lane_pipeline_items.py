@@ -1,20 +1,10 @@
-"""I2 shape-validation invariants for the merge-queue message dataclasses (task 1990).
+"""``merge_lane/pipeline_items.py``: the shapes the merge pipeline's item model admits.
 
-Retires the task-1928 field-drop bug class structurally: SpeculativeItem and
-InflightEntry validate their own shape at construction time instead of relying
-on every call site to hand-build a consistent set of fields.
-
-Task ο (2000) supersedes the original XOR / merge_wt-iff-merge_result /
-already_delivered ValueError tests: SpeculativeItem is now a
-``RealMergeItem | DecidedItem`` union alias, so the illegal states those
-tests used to construct-then-reject are UNREPRESENTABLE — attempting to pass
-a cross-variant field is a TypeError (unknown kwarg) at construction time,
-not a post-hoc ValueError from __post_init__. See
-TestRealMergeItemUnrepresentability / TestDecidedItemUnrepresentability.
-
-step-1  RED  — [ο] union unrepresentability (supersedes SpeculativeItem XOR / merge_wt-iff / already_delivered)
-step-3  RED  — InflightEntry passthrough_outcome shadow invariant (retargeted to isinstance(item, DecidedItem))
-step-7  RED  — InflightStatus str-compatible Enum
+A merged item and a decided one are separate classes joined by the
+``SpeculativeItem`` union, so a field of the wrong variant is a TypeError at
+construction.  The cross-field rules a class cannot express that way are
+``__post_init__`` refusals.  Requests are mocks: nothing here needs a git
+repository or an event loop.
 """
 
 from __future__ import annotations
@@ -25,16 +15,34 @@ from unittest.mock import MagicMock
 import pytest
 
 from orchestrator.git_ops import MergeResult
-from orchestrator.merge_lane.worker import (
+from orchestrator.merge_lane import worker
+from orchestrator.merge_lane.pipeline_items import (
     DecidedItem,
     InflightEntry,
+    InflightStatus,
     InflightVerifyResult,
-    MergeOutcome,
     RealMergeItem,
     SpeculativeItem,
+    rests_on_base,
 )
+from orchestrator.merge_lane.types import MergeOutcome
+from orchestrator.merge_lane.worker import _elapsed_ms
 
-# ── ο: RealMergeItem / DecidedItem unrepresentability (supersedes step-1 XOR/merge_wt/already_delivered) ──
+
+@pytest.mark.parametrize(
+    ('name', 'moved'),
+    [
+        ('RealMergeItem', RealMergeItem),
+        ('DecidedItem', DecidedItem),
+        ('SpeculativeItem', SpeculativeItem),
+        ('InflightStatus', InflightStatus),
+    ],
+)
+def test_the_worker_serves_the_same_object(name: str, moved: object) -> None:
+    assert getattr(worker, name) is moved
+
+
+# ── RealMergeItem / DecidedItem: a field of the other variant is unrepresentable ──
 
 
 def _real_kwargs() -> dict:
@@ -117,8 +125,7 @@ class TestDecidedItemUnrepresentability:
 
 
 class TestSpeculativeItemUnionAlias:
-    """SpeculativeItem is a RealMergeItem | DecidedItem union alias,
-    importable unchanged from both merge_types and the merge_queue shim."""
+    """SpeculativeItem is a RealMergeItem | DecidedItem union alias."""
 
     def test_isinstance_real_against_union(self) -> None:
         assert isinstance(RealMergeItem(**_real_kwargs()), SpeculativeItem)
@@ -126,16 +133,123 @@ class TestSpeculativeItemUnionAlias:
     def test_isinstance_decided_against_union(self) -> None:
         assert isinstance(DecidedItem(**_decided_kwargs()), SpeculativeItem)
 
-    def test_importable_from_merge_types(self) -> None:
-        from orchestrator.merge_lane.types import DecidedItem as mt_DecidedItem
-        from orchestrator.merge_lane.types import RealMergeItem as mt_RealMergeItem
-        from orchestrator.merge_lane.types import SpeculativeItem as mt_SpeculativeItem
-        assert mt_SpeculativeItem is SpeculativeItem
-        assert mt_RealMergeItem is RealMergeItem
-        assert mt_DecidedItem is DecidedItem
+
+class TestSpeculativeItemDefaults:
+    def test_started_monotonic_default_is_none(self):
+        """SpeculativeItem.started_monotonic defaults to None when not passed.
+
+        Ensures construction sites that omit started_monotonic produce NULL
+        duration_ms (via _elapsed_ms) rather than a bogus time-since-process-start
+        value derived from the 0.0 sentinel.
+
+        Uses a MagicMock for request to avoid the asyncio.Future that
+        MergeRequest.result requires (we only care about the dataclass default).
+        """
+        item = DecidedItem(
+            request=MagicMock(),
+            base_sha='',
+            speculative=False,
+            immediate_outcome=MergeOutcome('blocked'),
+        )
+        assert item.started_monotonic is None
+        # Tie the default to the observability guarantee: None → NULL duration_ms
+        assert _elapsed_ms(item.started_monotonic) is None
+
+    def test_already_delivered_default_is_false(self):
+        """SpeculativeItem.already_delivered defaults to False when not passed.
+
+        True means the merger already resolved req.result out-of-band; the
+        verifier must skip set_result but still run n_failed / slot bookkeeping
+        for that ordering token.  The default must be False so existing
+        construction sites that omit the flag behave identically to before.
+        """
+        item = DecidedItem(
+            request=MagicMock(),
+            base_sha='',
+            speculative=False,
+            immediate_outcome=MergeOutcome('blocked'),
+        )
+        assert item.already_delivered is False
 
 
-# ── step-3: InflightEntry passthrough_outcome shadow invariant ───────────────
+def test_speculative_item_has_merged_branch_tip() -> None:
+    """RealMergeItem can carry merged_branch_tip (default None).
+
+    merged_branch_tip is a RealMergeItem-only field (task ο); a DecidedItem
+    has no such field at all, so this is exercised on the REAL variant.
+    """
+    item = RealMergeItem(
+        request=MagicMock(),
+        merge_result=MagicMock(),
+        merge_wt=MagicMock(),
+        base_sha='base',
+        speculative=False,
+    )
+    assert hasattr(item, 'merged_branch_tip')
+    assert item.merged_branch_tip is None
+    # Can be set explicitly
+    item2 = RealMergeItem(
+        request=MagicMock(),
+        merge_result=MagicMock(),
+        merge_wt=MagicMock(),
+        base_sha='base',
+        speculative=False,
+        merged_branch_tip='T1',
+    )
+    assert item2.merged_branch_tip == 'T1'
+
+
+class TestRestsOnBase:
+    """``rests_on_base`` names the items INV-3 judges by their base (task 7250).
+
+    A real merge always does. A decided item does only when it is a conflict
+    decided on a speculative base: main never dies under a conflict decided
+    against it, and an already-merged verdict holds whatever that base's owner
+    later does. A speculative ``blocked`` is left out although a merge-screen
+    bounce or a drop-guard block also depends on its base.
+    """
+
+    @pytest.mark.parametrize('speculative', [False, True], ids=['on-main', 'speculative'])
+    def test_a_real_merge_rests_on_its_base(self, speculative: bool) -> None:
+        item = RealMergeItem(
+            request=MagicMock(),
+            merge_result=MergeResult(success=True, merge_commit='deadbeef'),
+            merge_wt=Path('/fake/merge-wt'),
+            base_sha='aabbccdd',
+            speculative=speculative,
+        )
+
+        assert rests_on_base(item) is True
+
+    @pytest.mark.parametrize(
+        ('speculative', 'outcome', 'rests'),
+        [
+            (True, MergeOutcome('conflict'), True),
+            (False, MergeOutcome('conflict'), False),
+            (True, MergeOutcome('already_merged'), False),
+            (True, MergeOutcome('blocked'), False),
+        ],
+        ids=[
+            'speculative-conflict',
+            'conflict-on-main',
+            'speculative-already-merged',
+            'speculative-blocked',
+        ],
+    )
+    def test_a_decided_item_rests_on_its_base_only_as_a_speculative_conflict(
+        self, speculative: bool, outcome: MergeOutcome, rests: bool,
+    ) -> None:
+        item = DecidedItem(
+            request=MagicMock(),
+            immediate_outcome=outcome,
+            base_sha='aabbccdd',
+            speculative=speculative,
+        )
+
+        assert rests_on_base(item) is rests
+
+
+# ── InflightEntry passthrough_outcome shadow invariant ───────────────────────
 
 
 def _entry_kwargs(item: SpeculativeItem, **overrides: object) -> dict:
@@ -173,18 +287,12 @@ class TestInflightEntryPassthroughInvariant:
         InflightEntry(**_entry_kwargs(decided_item, passthrough_outcome=None))
 
 
-# ── step-7: InflightStatus str-compatible Enum ───────────────────────────────
+# ── InflightStatus ───────────────────────────────────────────────────────────
 
 
 class TestInflightStatusEnum:
     """InflightStatus is a single str-compatible Enum shared by
-    InflightEntry.status and InflightVerifyResult.status.
-
-    Imported inside each test body (not at module scope) so that, until
-    step-8 lands the enum, only these tests fail with ImportError — the
-    rest of this file's already-green step-1/step-3 tests keep collecting
-    and passing.
-    """
+    InflightEntry.status and InflightVerifyResult.status."""
 
     _MEMBER_NAMES = (
         'DROPPED',
@@ -194,32 +302,21 @@ class TestInflightStatusEnum:
         'REQUEUED_PREDISPATCH',
     )
 
-    def test_importable_from_merge_types(self) -> None:
-        from orchestrator.merge_lane.types import InflightStatus
-        assert issubclass(InflightStatus, str)
-
-    def test_importable_from_merge_queue_reexport_shim(self) -> None:
-        from orchestrator.merge_lane.worker import InflightStatus
-        assert issubclass(InflightStatus, str)
-
     def test_members_exist_with_value_equal_to_name(self) -> None:
-        from orchestrator.merge_lane.types import InflightStatus
         for name in self._MEMBER_NAMES:
             member = getattr(InflightStatus, name)
             assert member.value == name
 
     def test_str_compatibility(self) -> None:
-        from orchestrator.merge_lane.types import InflightStatus
         assert InflightStatus.DROPPED == 'DROPPED'
         assert InflightStatus.REQUEUED in ('DROPPED', 'REQUEUED')
 
     def test_inflight_verify_result_status_is_str_compatible(self) -> None:
-        from orchestrator.merge_lane.types import InflightStatus
         result = InflightVerifyResult(outcome=None, merge_wt=None, status=InflightStatus.DROPPED)
         assert result.status == 'DROPPED'
 
 
-# ── amendment (task 1990 review): InflightVerifyResult status subset ────────
+# ── InflightVerifyResult status subset ───────────────────────────────────────
 
 
 class TestInflightVerifyResultStatusInvariant:
@@ -233,7 +330,6 @@ class TestInflightVerifyResultStatusInvariant:
         assert result.status is None
 
     def test_each_valid_member_constructs(self) -> None:
-        from orchestrator.merge_lane.types import InflightStatus
         for member in (
             InflightStatus.DROPPED,
             InflightStatus.REQUEUED,
@@ -251,14 +347,12 @@ class TestInflightVerifyResultStatusInvariant:
         assert result.status == 'DROPPED'
 
     def test_predispatch_only_member_raises(self) -> None:
-        from orchestrator.merge_lane.types import InflightStatus
         with pytest.raises(ValueError):
             InflightVerifyResult(
                 outcome=None, merge_wt=None, status=InflightStatus.ABANDONED_PREDISPATCH,
             )
 
     def test_other_predispatch_only_member_raises(self) -> None:
-        from orchestrator.merge_lane.types import InflightStatus
         with pytest.raises(ValueError):
             InflightVerifyResult(
                 outcome=None, merge_wt=None, status=InflightStatus.REQUEUED_PREDISPATCH,

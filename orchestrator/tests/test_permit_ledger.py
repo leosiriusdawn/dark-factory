@@ -427,7 +427,7 @@ class TestPermitStorageSlot:
     RED until step-8 GREEN adds ``permit: SpecPermit | None = None`` as the
     trailing field of all three dataclasses. eta populates/reads this slot;
     zeta only establishes the storage contract, exercised here via minimal,
-    git-free construction (mirrors test_merge_types_invariants.py's
+    git-free construction (mirrors test_merge_lane_pipeline_items.py's
     _real_kwargs/_decided_kwargs convention).
     """
 
