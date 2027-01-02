@@ -12,6 +12,7 @@ from __future__ import annotations
 import enum
 import logging
 from collections.abc import Collection
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -19,7 +20,7 @@ from typing import Any
 from shared.async_sqlite_base import AsyncSqliteBase
 from shared.billing_mode import BillingMode
 from shared.cgroup_placement import RESOURCE_COLUMNS, AttemptResources, resource_column_values
-from shared.invocation_attempts import ATTEMPT_COLUMNS
+from shared.invocation_attempts import ATTEMPT_COLUMNS, returned_attempt_sql
 from shared.sqlite_column_migration import add_column_if_missing
 
 __all__ = ['CostStore']
@@ -49,6 +50,15 @@ class CapReason(enum.StrEnum):
     BUDGET = 'budget'
     TURNS = 'turns'
     ACCOUNT = 'account'
+
+
+@dataclass(frozen=True)
+class TaskRoleUsage:
+    """What one role has run and spent on one task; see :meth:`CostStore.task_role_usage`."""
+
+    invocations: int
+    cost_usd: float
+
 
 # Schema without PRAGMA — pragmas are set once on the persistent connection.
 _SCHEMA = """\
@@ -665,6 +675,53 @@ class CostStore(AsyncSqliteBase):
         if row is None:
             return 0.0
         return float(row[0])
+
+    async def task_role_usage(
+        self,
+        project_id: str,
+        task_id: str,
+        role: str,
+        *,
+        count_since: datetime,
+        cost_since: datetime | None,
+    ) -> TaskRoleUsage:
+        """One role's usage on one task: its invocations since *count_since*, its spend since *cost_since*.
+
+        An invocation counts once, by its returned attempt, and the spend sums
+        every attempt (``shared/src/shared/invocation_attempts.py``). Both
+        bounds are inclusive and aware; ``cost_since=None`` sums the task's
+        lifetime. *cost_since* must not be later than *count_since*, because
+        one row bound serves both figures. Raises ``ValueError`` on a naive or
+        misordered bound and ``RuntimeError`` when the store is not open.
+        """
+        for name, bound in (('count_since', count_since), ('cost_since', cost_since)):
+            if bound is not None and bound.utcoffset() is None:
+                raise ValueError(f'task_role_usage: {name} must be timezone-aware (got {bound!r})')
+        if cost_since is not None and cost_since > count_since:
+            raise ValueError(
+                f'task_role_usage: cost_since must not be later than count_since '
+                f'(got {cost_since!r} > {count_since!r})'
+            )
+        conn = self._require_conn()
+        returned = await returned_attempt_sql(conn)
+        sql = (
+            'SELECT '
+            f'  COALESCE(SUM(CASE WHEN completed_at >= ? AND {returned} THEN 1 ELSE 0 END), 0), '
+            '  COALESCE(SUM(cost_usd), 0.0) '
+            'FROM invocations '
+            'WHERE project_id = ? AND task_id = ? AND role = ?'
+        )
+        params: tuple[Any, ...] = (
+            count_since.astimezone(UTC).isoformat(), project_id, task_id, role,
+        )
+        if cost_since is not None:
+            sql += ' AND completed_at >= ?'
+            params += (cost_since.astimezone(UTC).isoformat(),)
+        async with conn.execute(sql, params) as cur:
+            row = await cur.fetchone()
+        if row is None:
+            return TaskRoleUsage(invocations=0, cost_usd=0.0)
+        return TaskRoleUsage(invocations=int(row[0]), cost_usd=float(row[1]))
 
     async def account_events_in_window(
         self,
