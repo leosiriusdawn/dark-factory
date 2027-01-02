@@ -1,5 +1,8 @@
 """What a worker may be sent, run with and return, for each role it runs.
 
+A profile also says which central tools are relayed for its role
+(``agent_tool_policies.py``): a worker reaches no shared service itself.
+
 A profile holds a spec to the role as *this* checkout defines it. The two
 machines run one factory commit, so a difference means the spec was not made
 by the workflow's own call site, and it is refused by the field at fault.
@@ -14,15 +17,15 @@ from typing import Final
 
 from shared.backends import Backend
 from shared.billing_mode import BillingMode
+from shared.mcp_tool_catalogue import McpServer
 
 from orchestrator.agent_execution import AgentAttemptSpec
 from orchestrator.agent_protocol import InputKind, InputManifest, OutputKind, pins_of
+from orchestrator.agent_tool_policies import ToolPolicy, ToolsNotRelayed, relayed_tools
 from orchestrator.agents.roles import REVIEWER_COMPREHENSIVE, AgentRole
 from orchestrator.session_mcp_registration import required_session_servers
 
 __all__ = ['ProfileRefused', 'WorkerProfile', 'profile_for', 'profile_named', 'profile_of_role', 'supported_roles']
-
-_SHARED_SERVICE_FAMILY: Final = 'orchestrator'
 
 
 class ProfileRefused(Exception):
@@ -38,15 +41,17 @@ class WorkerProfile:
     inputs: frozenset[InputKind]
     outputs: frozenset[OutputKind]
 
-    def __post_init__(self) -> None:
-        if _SHARED_SERVICE_FAMILY in self.role.mcp_families:
-            raise ValueError(
-                f'profile {self.name}: role {self.role.name} needs the {_SHARED_SERVICE_FAMILY} MCP family, '
-                'and a worker reaches no shared service'
-            )
+    @property
+    def relayed(self) -> Mapping[McpServer, Mapping[str, ToolPolicy]]:
+        """The central tools its role is given, by server; raises ``ToolsNotRelayed`` if one has no policy."""
+        return relayed_tools(self.role)
 
     def check(self, spec: AgentAttemptSpec) -> None:
         """Refuse *spec* unless it launches this role, with this role's own policy, on what a worker supports."""
+        try:
+            relayed_tools(self.role)
+        except ToolsNotRelayed as unsupported:
+            raise ProfileRefused(str(unsupported)) from None
         launch, role = spec.launch, self.role
         expected = {
             'role': (spec.identity.role, role.name),

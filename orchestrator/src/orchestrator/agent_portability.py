@@ -13,10 +13,10 @@ Contract: ``plans/remote-agent-workers-prd.md`` §2 and §3.
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Collection, Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Final
+from typing import Any, Final
 
 from orchestrator.agent_execution import (
     PORTABLE_ENV,
@@ -105,6 +105,7 @@ def _portable_launch(
 ) -> LaunchInputs:
     """The launch as a worker gets it, with the settings that travel; decided without reading the checkout."""
     profile.check(spec)
+    _require_reachable(profile.relayed, context.mcp_config)
     if context.oauth_token is None:
         raise _unsupported('no credential was selected for it, and a worker has none of its own')
     if context.canon_root:
@@ -115,6 +116,14 @@ def _portable_launch(
     if not settings:
         return spec.launch
     return spec.launch.model_copy(update={'spawn_env': {**settings, **spec.launch.spawn_env}})
+
+
+def _require_reachable(relayed: Collection[str], mcp_config: Mapping[str, Any] | None) -> None:
+    """Refuse a session whose own configuration does not say where each central server is that its tools are on."""
+    servers = (mcp_config or {}).get('mcpServers', {})
+    for server in relayed:
+        if servers.get(server, {}).get('type') != 'http':
+            raise _unsupported(f'its role uses tools of {server}, and its configuration names no HTTP server for them')
 
 
 def _travelling(overrides: Mapping[str, str]) -> dict[str, str]:
