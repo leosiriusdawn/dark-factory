@@ -23,19 +23,17 @@ from shared.merge_evidence import Evidence, FailingChecks, NoEvidence, ScanBlock
 from orchestrator.config import OrchestratorConfig
 from orchestrator.git_ops import MergeResult
 from orchestrator.merge_lane.cas_cursor import CasCursor
-from orchestrator.merge_lane.tested_tree import TestedTree, TreeMember, resolve_tested_tree
-from orchestrator.merge_lane.types import (
+from orchestrator.merge_lane.pipeline_items import (
     ChainPlan,
     ChainResult,
-    GroupMergeRequest,
     InflightEntry,
     InflightStatus,
     LandingCandidate,
-    MergeOutcome,
-    MergeRequest,
     PendingGate,
     RealMergeItem,
 )
+from orchestrator.merge_lane.tested_tree import TestedTree, TreeMember, resolve_tested_tree
+from orchestrator.merge_lane.types import GroupMergeRequest, MergeOutcome, MergeRequest
 
 MAIN = 'sha-main'
 

@@ -248,7 +248,7 @@ def _make_spec_item(tmp_path: Path, *, speculative: bool):
     same reason: each entry's ``bounces`` reads the kept conflict-bounce
     count, whose row key is built from it (task 11061).
     """
-    from orchestrator.merge_lane.types import RealMergeItem
+    from orchestrator.merge_lane.pipeline_items import RealMergeItem
 
     return RealMergeItem(
         request=MagicMock(enqueued_at=1_000_000.0, **{'branch.bare_id': 'task/spec'}),
@@ -308,7 +308,7 @@ class TestMergeAheadCapHandoffCrossCheck:
         never reads the item's stamped token, only the ledger's own
         bookkeeping.
         """
-        from orchestrator.merge_lane.types import CapPermit
+        from orchestrator.merge_lane.pipeline_items import CapPermit
         from orchestrator.merge_lane.worker import SpeculativeMergeWorker
 
         worker = SpeculativeMergeWorker(git_ops, asyncio.Queue(), speculation_depth=2)

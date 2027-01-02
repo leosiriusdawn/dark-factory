@@ -18,7 +18,7 @@ from escalation.categories import EscalationCategory
 from escalation.models import Escalation
 
 from orchestrator.event_store import EventType
-from orchestrator.merge_lane.types import (
+from orchestrator.merge_lane.pipeline_items import (
     RealMergeItem,
     RemergeBase,
     SpeculativeItem,

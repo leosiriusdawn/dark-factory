@@ -13,7 +13,7 @@ The reply keys it reads, and who writes them:
 
 - ``restart_drain.verifies_in_flight[].{task_id, host, kind, started_ts,
   deadline_ts}`` —
-  ``orchestrator/src/orchestrator/merge_lane/types.py::VerifyInFlight.to_wire``
+  ``orchestrator/src/orchestrator/merge_lane/host_health.py::VerifyInFlight.to_wire``
   (task 5371; a reply with no ``restart_drain`` predates it);
 - ``chain_reservations[].{owner_task_id, link_task_ids, tip, seconds_left}`` —
   ``orchestrator/src/orchestrator/merge_lane/chain_reservation.py::ChainReservations.snapshot``;
@@ -46,7 +46,7 @@ from datetime import UTC, datetime
 FINALIZING_KIND = 'finalizing'
 """The verify kind of an owner that is landing its chain.
 
-``orchestrator/src/orchestrator/merge_lane/types.py::VerifyInFlightKind.FINALIZING``.
+``orchestrator/src/orchestrator/merge_lane/host_health.py::VerifyInFlightKind.FINALIZING``.
 """
 
 PREDATES_RESTART_DRAIN = (

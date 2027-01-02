@@ -20,20 +20,18 @@ from shared.merge_evidence import Evidence
 
 from orchestrator.merge_lane.contained_entries import LANDED_STATUSES, built_on_commits
 from orchestrator.merge_lane.dead_base_ledger import DeadBaseLedger
+from orchestrator.merge_lane.pipeline_items import (
+    InflightEntry,
+    PendingGate,
+    RealMergeItem,
+)
 from orchestrator.merge_lane.remerge_base import (
     entry_bases,
     entry_commit,
     entry_successor_base,
     tree_contains,
 )
-from orchestrator.merge_lane.types import (
-    GroupMergeRequest,
-    InflightEntry,
-    MergeOutcome,
-    MergeRequest,
-    PendingGate,
-    RealMergeItem,
-)
+from orchestrator.merge_lane.types import GroupMergeRequest, MergeOutcome, MergeRequest
 
 __all__ = [
     'Death',

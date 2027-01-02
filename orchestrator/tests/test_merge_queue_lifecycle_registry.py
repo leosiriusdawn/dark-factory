@@ -61,7 +61,8 @@ from orchestrator.config import GitConfig, MergeDeepConfig, OrchestratorConfig
 from orchestrator.event_store import EventStore, EventType
 from orchestrator.git_ops import GitOps
 from orchestrator.merge_lane import MergeLane
-from orchestrator.merge_lane.types import InflightEntry, MergeOutcome, MergeRequest
+from orchestrator.merge_lane.pipeline_items import InflightEntry
+from orchestrator.merge_lane.types import MergeOutcome, MergeRequest
 
 pytestmark = pytest.mark.medium
 
@@ -3248,7 +3249,7 @@ async def _verify_exit_scene(
     always-succeeding release.
     """
     from orchestrator.git_ops import MergeVerifyLeaseContended
-    from orchestrator.merge_lane.types import InflightEntrySlot
+    from orchestrator.merge_lane.pipeline_items import InflightEntrySlot
     from orchestrator.merge_lane.worker import InflightEntry, ItemLifecycleState
     from orchestrator.verify_runner import HostLease
 

@@ -340,19 +340,18 @@ from _shared_scenes import SHARED_SCENES, frozen_record
 from shared.task_metadata import RetryLedger
 
 from orchestrator.event_store import EventType
-from orchestrator.git_ops import GitOps
+from orchestrator.git_ops import GitOps, MergeResult
 from orchestrator.merge_evidence_config import MergeEvidenceConfig
 from orchestrator.merge_lane import worker as merge_queue
 from orchestrator.merge_lane.batch_rule import Caps, Kind, plan_batch
-from orchestrator.merge_lane.ports import ProductionVerifier, VerifyPort
-from orchestrator.merge_lane.rule_rates import start_rates
-from orchestrator.merge_lane.types import (
+from orchestrator.merge_lane.pipeline_items import (
     CapPermit,
     InflightEntry,
-    MergeResult,
     RealMergeItem,
     SpecPermit,
 )
+from orchestrator.merge_lane.ports import ProductionVerifier, VerifyPort
+from orchestrator.merge_lane.rule_rates import start_rates
 from orchestrator.merge_lane.worker import MergeRequest, SpeculativeMergeWorker
 from orchestrator.merge_verify_facts import ChainDepthBasis
 
@@ -2890,7 +2889,7 @@ class TestRow3RedChainIsolatesTheBadItem:
              un-chained verify and blocks through the ordinary path; the two
              items the red chain never held then chain together and land.
         """
-        from orchestrator.merge_lane.types import InflightStatus
+        from orchestrator.merge_lane.pipeline_items import InflightStatus
         from orchestrator.merge_verify_facts import ChainDepthReason
 
         scene, queue_lens, _permits = await self._walk(
@@ -4210,7 +4209,8 @@ class TestBoundaryRowsComposed:
         tip's verdict, because the tip's verify is the only one it landed on
         (task 7810).
         """
-        from orchestrator.merge_lane.types import InflightVerifyResult, MergeOutcome
+        from orchestrator.merge_lane.pipeline_items import InflightVerifyResult
+        from orchestrator.merge_lane.types import MergeOutcome
 
         def _red_head_task(_git_ops):
             """A head verify that ALREADY came back red, before δ looks at it."""

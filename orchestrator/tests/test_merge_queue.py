@@ -97,14 +97,11 @@ from orchestrator.merge_lane.intake import (
     register_and_enqueue_merge_request,
 )
 from orchestrator.merge_lane.outcome_facts import ConflictEvidence, MergeBlockCategory
+from orchestrator.merge_lane.pipeline_items import RemergeBase
 from orchestrator.merge_lane.ports import ProductionVerifier, VerifyPort
 from orchestrator.merge_lane.remerge_base import RemergeClaim
 from orchestrator.merge_lane.reverify_gate_decision import GateClearance
-from orchestrator.merge_lane.types import (
-    DiskGuardOutcome,
-    RemergeBase,
-    RemergeReason,
-)
+from orchestrator.merge_lane.types import DiskGuardOutcome
 from orchestrator.merge_lane.verify_dispatch import VerifyDispatcher
 from orchestrator.merge_lane.verify_failure_outcome import (
     TRANSIENT_INFRA_REASON_PREFIX,
@@ -132,6 +129,7 @@ from orchestrator.merge_lane.worker import (
     item_merge_wt,
 )
 from orchestrator.merge_pool_config import MergePoolConfig
+from orchestrator.merge_verify_facts import RemergeReason
 from orchestrator.task_priority import TaskPriority
 from orchestrator.verify import VerifyResult, cached_main_baseline_failing_ids
 from orchestrator.verify_categories import INFRA_TRANSIENT_CATEGORIES
@@ -5600,54 +5598,6 @@ class TestGenerationFieldsIdentity:
             assert req.generation == 1  # type: ignore[attr-defined]
         finally:
             loop.close()
-
-
-# ---------------------------------------------------------------------------
-# TestSpeculativeItemDefaults — unit tests for SpeculativeItem field defaults
-# ---------------------------------------------------------------------------
-
-
-class TestSpeculativeItemDefaults:
-    def test_started_monotonic_default_is_none(self):
-        """SpeculativeItem.started_monotonic defaults to None when not passed.
-
-        Ensures construction sites that omit started_monotonic produce NULL
-        duration_ms (via _elapsed_ms) rather than a bogus time-since-process-start
-        value derived from the 0.0 sentinel.
-
-        Uses a MagicMock for request to avoid the asyncio.Future that
-        MergeRequest.result requires (we only care about the dataclass default).
-        """
-        from unittest.mock import MagicMock
-
-        from orchestrator.merge_lane.worker import _elapsed_ms
-        item = DecidedItem(
-            request=MagicMock(),
-            base_sha='',
-            speculative=False,
-            immediate_outcome=MergeOutcome('blocked'),
-        )
-        assert item.started_monotonic is None
-        # Tie the default to the observability guarantee: None → NULL duration_ms
-        assert _elapsed_ms(item.started_monotonic) is None
-
-    def test_already_delivered_default_is_false(self):
-        """SpeculativeItem.already_delivered defaults to False when not passed.
-
-        True means the merger already resolved req.result out-of-band; the
-        verifier must skip set_result but still run n_failed / slot bookkeeping
-        for that ordering token.  The default must be False so existing
-        construction sites that omit the flag behave identically to before.
-        """
-        from unittest.mock import MagicMock
-
-        item = DecidedItem(
-            request=MagicMock(),
-            base_sha='',
-            speculative=False,
-            immediate_outcome=MergeOutcome('blocked'),
-        )
-        assert item.already_delivered is False
 
 
 # ---------------------------------------------------------------------------
@@ -16872,32 +16822,6 @@ class TestMergedBranchTipReachesFinalize:
         assert outcome is not None and outcome.status == 'done'
         finalize_mock.assert_awaited_once()
         assert finalize_mock.call_args.kwargs.get('merged_branch_tip') == branch_head_sha
-
-    async def test_speculative_item_has_merged_branch_tip(self) -> None:
-        """RealMergeItem can carry merged_branch_tip (default None).
-
-        merged_branch_tip is a RealMergeItem-only field (task ο); a DecidedItem
-        has no such field at all, so this is exercised on the REAL variant.
-        """
-        item = RealMergeItem(
-            request=MagicMock(),
-            merge_result=MagicMock(),
-            merge_wt=MagicMock(),
-            base_sha='base',
-            speculative=False,
-        )
-        assert hasattr(item, 'merged_branch_tip')
-        assert item.merged_branch_tip is None
-        # Can be set explicitly
-        item2 = RealMergeItem(
-            request=MagicMock(),
-            merge_result=MagicMock(),
-            merge_wt=MagicMock(),
-            base_sha='base',
-            speculative=False,
-            merged_branch_tip='T1',
-        )
-        assert item2.merged_branch_tip == 'T1'
 
     async def test_verify_and_advance_passes_the_merged_branch_tip(
         self, tmp_path: Path, config: OrchestratorConfig,

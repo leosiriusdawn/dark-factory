@@ -1,0 +1,12 @@
+{
+  "task_id": "8359",
+  "reason": "Move, not growth (task 8359): merge_lane/types.py's verify-host health and pipeline-item units moved verbatim to merge_lane/host_health.py and merge_lane/pipeline_items.py, and five LeaseRow helpers moved from worker.py to host_health.py. total:cognitive +2 is one module-level 'if TYPE_CHECKING:' import guard per new module; no function's score changed.",
+  "measures": [
+    {
+      "measure": "total:cognitive",
+      "key": "<cluster>",
+      "baseline": 7269,
+      "current": 7271
+    }
+  ]
+}

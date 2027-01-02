@@ -58,8 +58,9 @@ from orchestrator.merge_lane.gates import (
     POST_MERGE_PYRIGHT_BROKEN_REASON_PREFIX,
 )
 from orchestrator.merge_lane.intake import enqueue_merge_request
+from orchestrator.merge_lane.pipeline_items import RealMergeItem
 from orchestrator.merge_lane.screen import Bounce
-from orchestrator.merge_lane.types import MergeOutcome, OutcomeKind, RealMergeItem
+from orchestrator.merge_lane.types import MergeOutcome, OutcomeKind
 from orchestrator.narrow_gate_config import NarrowMergeGateConfig
 from orchestrator.verify import VerifyResult
 

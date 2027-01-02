@@ -27,6 +27,7 @@ from orchestrator.merge_lane.intake import (
     normalize_lane,
     notify_merge_finalized,
 )
+from orchestrator.merge_lane.pipeline_items import SpeculativeItem
 from orchestrator.merge_lane.pool_order import (
     PoolEntry,
     PoolRanker,
@@ -50,7 +51,6 @@ from orchestrator.merge_lane.types import (
     MergeLaneName,
     MergeOutcome,
     MergeRequest,
-    SpeculativeItem,
 )
 from orchestrator.merge_pool_config import MergePoolConfig
 from orchestrator.merge_pool_facts import PickRecords

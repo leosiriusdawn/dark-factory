@@ -36,7 +36,8 @@ from shared.branch_names import QueuedBranch
 
 from orchestrator.config import GitConfig, OrchestratorConfig
 from orchestrator.git_ops import GitOps
-from orchestrator.merge_lane.types import DecidedItem, MergeOutcome, RealMergeItem
+from orchestrator.merge_lane.pipeline_items import DecidedItem, RealMergeItem
+from orchestrator.merge_lane.types import MergeOutcome
 from orchestrator.merge_lane.worker import MergeRequest
 
 pytestmark = pytest.mark.medium

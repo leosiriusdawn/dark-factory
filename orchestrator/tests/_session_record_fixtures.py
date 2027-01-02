@@ -21,7 +21,7 @@ def make_record(**overrides: object) -> session_records.SessionRecord:
     """
     # Declared as a bare `dict` (not `dict[str, object]`) so pyright treats it
     # as dict[Unknown, Unknown] at the **fields unpack below -- mirrors
-    # test_merge_types_invariants.py's _real_kwargs/_decided_kwargs/_entry_kwargs,
+    # test_merge_lane_pipeline_items.py's _real_kwargs/_decided_kwargs/_entry_kwargs,
     # the established idiom in this suite for a kwargs-builder helper whose
     # result is unpacked into a strictly-typed constructor.
     fields: dict = {

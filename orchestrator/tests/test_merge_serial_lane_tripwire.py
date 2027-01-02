@@ -32,11 +32,8 @@ from test_merge_queue_concurrent_verify import _inject_two_host_allocator
 
 from orchestrator.config import GitConfig, OrchestratorConfig
 from orchestrator.git_ops import GitOps
-from orchestrator.merge_lane.types import (
-    InflightEntry,
-    ItemLifecycleState,
-    RealMergeItem,
-)
+from orchestrator.merge_lane.pipeline_items import InflightEntry, RealMergeItem
+from orchestrator.merge_lane.types import ItemLifecycleState
 from orchestrator.merge_lane.worker import MergeRequest, SpeculativeMergeWorker
 from orchestrator.verify_runner import HostAllocator, HostLease
 

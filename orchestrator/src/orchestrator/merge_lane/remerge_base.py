@@ -14,8 +14,7 @@ import asyncio
 import dataclasses
 from collections.abc import Container, Sequence
 
-from orchestrator.merge_lane.speculation_controller import PermitLedger
-from orchestrator.merge_lane.types import (
+from orchestrator.merge_lane.pipeline_items import (
     InflightEntry,
     InflightVerifyResult,
     RealMergeItem,
@@ -23,6 +22,7 @@ from orchestrator.merge_lane.types import (
     SpecPermit,
     SpeculativeItem,
 )
+from orchestrator.merge_lane.speculation_controller import PermitLedger
 from orchestrator.merge_verify_facts import RemergeReason
 
 

@@ -34,12 +34,9 @@ from orchestrator.merge_lane import wire
 from orchestrator.merge_lane.batch_rule import RulePlan
 from orchestrator.merge_lane.culprit_scan import LEG_OF_CHECK_KIND
 from orchestrator.merge_lane.known_red import MainRedRelease
+from orchestrator.merge_lane.pipeline_items import ChainPlan, ChainResult
 from orchestrator.merge_lane.tested_tree import TestedTree, TestedTreeViolation
-from orchestrator.merge_lane.types import (
-    ChainPlan,
-    ChainResult,
-    MergeOutcome,
-)
+from orchestrator.merge_lane.types import MergeOutcome
 from orchestrator.merge_lane.verify_failure_outcome import infra_red
 from orchestrator.merge_verify_facts import CHAIN_TRUNCATION_REASONS, ChainTruncationReason
 from orchestrator.verify import VerifyResult, failing_ids_not_passed_over

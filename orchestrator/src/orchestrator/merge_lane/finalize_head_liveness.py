@@ -19,7 +19,8 @@ from typing import TYPE_CHECKING, Any, Protocol
 from shared.project_layout import CheckoutRootError, main_checkout_of
 
 from orchestrator.event_store import EventType
-from orchestrator.merge_lane.types import EscalationRecord, InflightEntry
+from orchestrator.merge_lane.pipeline_items import InflightEntry
+from orchestrator.merge_lane.types import EscalationRecord
 
 if TYPE_CHECKING:
     from orchestrator.merge_lane.ports import EscalationPort
@@ -155,7 +156,7 @@ def assess_finalize_head(
 def _advertised_worktrees(entry: InflightEntry) -> tuple[Path, ...]:
     """The entry's merge worktree, then its verify lane — where the finalize
     CAS and a gate re-verify run on the local warm path
-    (``merge_lane/types.py::VerifyWorktreeHandle``)."""
+    (``merge_lane/pipeline_items.py::VerifyWorktreeHandle``)."""
     lane = entry.verify_wt.merge_wt if entry.verify_wt is not None else None
     candidates = (entry.merge_wt, lane if lane != entry.merge_wt else None)
     return tuple(path for path in candidates if path is not None)

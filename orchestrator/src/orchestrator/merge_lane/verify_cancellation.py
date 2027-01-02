@@ -14,7 +14,7 @@ from typing import TYPE_CHECKING
 from orchestrator.merge_lane import wire
 
 if TYPE_CHECKING:
-    from orchestrator.merge_lane.types import InflightEntry
+    from orchestrator.merge_lane.pipeline_items import InflightEntry
     from orchestrator.verify_runner import HostLease
 
 

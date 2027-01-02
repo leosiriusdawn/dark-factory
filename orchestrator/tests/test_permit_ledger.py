@@ -1,16 +1,13 @@
-"""Unit tests for orchestrator.merge_lane.types.SpecPermit and
-orchestrator.merge_lane.speculation_controller.PermitLedger (MQ-refactor zeta /
-task 2159).
+"""Unit tests for orchestrator.merge_lane.speculation_controller.PermitLedger
+(MQ-refactor zeta / task 2159), over both tokens it issues; the tokens and the
+item slots that hold them are test_merge_lane_pipeline_items.py's subject.
 
 Steps covered:
   step-1 RED   — PermitLedger acquire path: SpecPermit identity + slot/live
                  bookkeeping
-  step-2 GREEN — implement SpecPermit (merge_types.py) + PermitLedger.acquire
-                 (merge_speculation_controller.py)
+  step-2 GREEN — implement PermitLedger.acquire
   step-3 RED   — PermitLedger.release: idempotent double-release + live-assert
   step-4 GREEN — implement PermitLedger.release
-  step-7 RED   — permit storage slot on RealMergeItem/DecidedItem/InflightEntry
-  step-8 GREEN — add the permit storage field to the three dataclasses
 
 This module imports orchestrator.merge_lane.speculation_controller LOCALLY inside
 each test — PermitLedger does not exist until step-2 — so a not-yet-implemented
@@ -35,7 +32,7 @@ import pytest
 class TestPermitLedgerAcquire:
     """PermitLedger.acquire() -> SpecPermit (task 2159 step-1).
 
-    RED until step-2 GREEN adds SpecPermit (merge_types.py) and PermitLedger
+    RED until step-2 GREEN adds SpecPermit (pipeline_items.py) and PermitLedger
     (merge_speculation_controller.py).
     """
 
@@ -117,8 +114,8 @@ class TestPermitLedgerRelease:
         assert ledger.slot_available + len(ledger.live) == ledger.depth
 
     async def test_release_of_a_never_acquired_permit_raises(self) -> None:
+        from orchestrator.merge_lane.pipeline_items import SpecPermit
         from orchestrator.merge_lane.speculation_controller import PermitLedger
-        from orchestrator.merge_lane.types import SpecPermit
 
         ledger = PermitLedger(asyncio.Semaphore(1), 1)
         stranger = SpecPermit()
@@ -213,35 +210,8 @@ class TestPermitLedgerTryAcquire:
 # ---------------------------------------------------------------------------
 # step-1 RED / step-2 GREEN (task 2161, merge-queue-reliability PRD scope-3
 # theta -- distinct from the older MQ-refactor theta/task 1993
-# SpeculationController): CapPermit + PermitLedger's token_factory param
+# SpeculationController): PermitLedger's token_factory param
 # ---------------------------------------------------------------------------
-
-
-class TestCapPermit:
-    """CapPermit is a distinct token type, byte-for-byte mirroring SpecPermit's
-    identity semantics (task 2161 step-1).
-
-    RED until step-2 GREEN adds CapPermit to merge_types.py.
-    """
-
-    def test_cap_permit_released_defaults_false(self) -> None:
-        from orchestrator.merge_lane.types import CapPermit
-
-        p = CapPermit()
-
-        assert p.released is False
-
-    def test_two_cap_permits_compare_unequal(self) -> None:
-        """eq=False -> identity, not field-value, comparison (mirrors
-        SpecPermit): a PermitLedger's ``live`` set must treat every acquired
-        CapPermit as a distinct member."""
-        from orchestrator.merge_lane.types import CapPermit
-
-        p1 = CapPermit()
-        p2 = CapPermit()
-
-        assert p1 != p2
-        assert p1 == p1
 
 
 @pytest.mark.asyncio
@@ -260,8 +230,8 @@ class TestPermitLedgerTokenFactory:
     async def test_acquire_returns_a_fresh_unreleased_cap_permit_registered_live(
         self, depth: int,
     ) -> None:
+        from orchestrator.merge_lane.pipeline_items import CapPermit
         from orchestrator.merge_lane.speculation_controller import PermitLedger
-        from orchestrator.merge_lane.types import CapPermit
 
         ledger = PermitLedger(asyncio.Semaphore(depth), depth, token_factory=CapPermit)
 
@@ -279,8 +249,8 @@ class TestPermitLedgerTokenFactory:
         assertions, but for a CapPermit-backed ledger -- proves the
         generalization didn't special-case SpecPermit anywhere in the
         acquire/release/conservation path."""
+        from orchestrator.merge_lane.pipeline_items import CapPermit
         from orchestrator.merge_lane.speculation_controller import PermitLedger
-        from orchestrator.merge_lane.types import CapPermit
 
         ledger = PermitLedger(asyncio.Semaphore(depth), depth, token_factory=CapPermit)
 
@@ -307,8 +277,8 @@ class TestPermitLedgerTokenFactory:
         assert ledger.live == frozenset()
 
     async def test_release_is_idempotent_for_cap_permits_too(self) -> None:
+        from orchestrator.merge_lane.pipeline_items import CapPermit
         from orchestrator.merge_lane.speculation_controller import PermitLedger
-        from orchestrator.merge_lane.types import CapPermit
 
         ledger = PermitLedger(asyncio.Semaphore(1), 1, token_factory=CapPermit)
         p = await ledger.acquire()
@@ -322,8 +292,8 @@ class TestPermitLedgerTokenFactory:
         assert ledger.slot_available + len(ledger.live) == ledger.depth
 
     async def test_release_of_a_never_acquired_cap_permit_raises(self) -> None:
+        from orchestrator.merge_lane.pipeline_items import CapPermit
         from orchestrator.merge_lane.speculation_controller import PermitLedger
-        from orchestrator.merge_lane.types import CapPermit
 
         ledger = PermitLedger(asyncio.Semaphore(1), 1, token_factory=CapPermit)
         stranger = CapPermit()
@@ -336,8 +306,8 @@ class TestPermitLedgerTokenFactory:
         must keep issuing SpecPermit unchanged -- the default factory is
         additive, not a behaviour change for the existing
         ``_speculation_ledger`` construction."""
+        from orchestrator.merge_lane.pipeline_items import SpecPermit
         from orchestrator.merge_lane.speculation_controller import PermitLedger
-        from orchestrator.merge_lane.types import SpecPermit
 
         ledger = PermitLedger(asyncio.Semaphore(1), 1)
 
@@ -398,8 +368,8 @@ class TestPermitLedgerReleaseForShutdown:
         assert ledger.live == frozenset()
 
     async def test_works_for_a_cap_permit_ledger_too(self) -> None:
+        from orchestrator.merge_lane.pipeline_items import CapPermit
         from orchestrator.merge_lane.speculation_controller import PermitLedger
-        from orchestrator.merge_lane.types import CapPermit
 
         depth = 2
         ledger = PermitLedger(asyncio.Semaphore(depth), depth, token_factory=CapPermit)
@@ -412,207 +382,3 @@ class TestPermitLedgerReleaseForShutdown:
         assert ledger.slot_available == before + (depth + 1)
         assert ledger.live == live_before
         assert p1 in ledger.live
-
-
-# ---------------------------------------------------------------------------
-# step-7 RED / step-8 GREEN: permit storage slot on RealMergeItem / DecidedItem
-# / InflightEntry
-# ---------------------------------------------------------------------------
-
-
-class TestPermitStorageSlot:
-    """RealMergeItem, DecidedItem, and InflightEntry each accept an optional
-    ``permit`` keyword (a :class:`SpecPermit` or ``None``) (task 2159 step-7).
-
-    RED until step-8 GREEN adds ``permit: SpecPermit | None = None`` as the
-    trailing field of all three dataclasses. eta populates/reads this slot;
-    zeta only establishes the storage contract, exercised here via minimal,
-    git-free construction (mirrors test_merge_types_invariants.py's
-    _real_kwargs/_decided_kwargs convention).
-    """
-
-    def test_real_merge_item_carries_a_permit(self) -> None:
-        from pathlib import Path
-        from unittest.mock import MagicMock
-
-        from orchestrator.git_ops import MergeResult
-        from orchestrator.merge_lane.types import RealMergeItem, SpecPermit
-
-        p = SpecPermit()
-        item = RealMergeItem(
-            request=MagicMock(),
-            merge_result=MergeResult(success=True, merge_commit='deadbeef'),
-            merge_wt=Path('/fake/merge-wt'),
-            base_sha='aabbccdd',
-            speculative=False,
-            permit=p,
-        )
-
-        assert item.permit is p
-
-    def test_real_merge_item_permit_defaults_to_none(self) -> None:
-        from pathlib import Path
-        from unittest.mock import MagicMock
-
-        from orchestrator.git_ops import MergeResult
-        from orchestrator.merge_lane.types import RealMergeItem
-
-        item = RealMergeItem(
-            request=MagicMock(),
-            merge_result=MergeResult(success=True, merge_commit='deadbeef'),
-            merge_wt=Path('/fake/merge-wt'),
-            base_sha='aabbccdd',
-            speculative=False,
-        )
-
-        assert item.permit is None
-
-    def test_decided_item_carries_a_permit(self) -> None:
-        from unittest.mock import MagicMock
-
-        from orchestrator.merge_lane.types import DecidedItem, MergeOutcome, SpecPermit
-
-        p = SpecPermit()
-        item = DecidedItem(
-            request=MagicMock(),
-            base_sha='aabbccdd',
-            speculative=False,
-            immediate_outcome=MergeOutcome('blocked', reason='test'),
-            permit=p,
-        )
-
-        assert item.permit is p
-
-    def test_decided_item_permit_defaults_to_none(self) -> None:
-        from unittest.mock import MagicMock
-
-        from orchestrator.merge_lane.types import DecidedItem, MergeOutcome
-
-        item = DecidedItem(
-            request=MagicMock(),
-            base_sha='aabbccdd',
-            speculative=False,
-            immediate_outcome=MergeOutcome('blocked', reason='test'),
-        )
-
-        assert item.permit is None
-
-    def test_inflight_entry_carries_a_permit(self) -> None:
-        from unittest.mock import MagicMock
-
-        from orchestrator.merge_lane.types import (
-            DecidedItem,
-            InflightEntry,
-            MergeOutcome,
-            SpecPermit,
-        )
-
-        p = SpecPermit()
-        decided_item = DecidedItem(
-            request=MagicMock(),
-            base_sha='aabbccdd',
-            speculative=False,
-            immediate_outcome=MergeOutcome('blocked', reason='test'),
-        )
-        entry = InflightEntry(
-            item=decided_item,
-            lease=None,
-            verify_task=None,
-            merge_wt=None,
-            was_speculative=False,
-            permit=p,
-        )
-
-        assert entry.permit is p
-
-    def test_inflight_entry_permit_defaults_to_none(self) -> None:
-        from unittest.mock import MagicMock
-
-        from orchestrator.merge_lane.types import DecidedItem, InflightEntry, MergeOutcome
-
-        decided_item = DecidedItem(
-            request=MagicMock(),
-            base_sha='aabbccdd',
-            speculative=False,
-            immediate_outcome=MergeOutcome('blocked', reason='test'),
-        )
-        entry = InflightEntry(
-            item=decided_item,
-            lease=None,
-            verify_task=None,
-            merge_wt=None,
-            was_speculative=False,
-        )
-
-        assert entry.permit is None
-
-
-# ---------------------------------------------------------------------------
-# step-5 RED / step-6 GREEN (task 2161): cap_permit storage slot on
-# RealMergeItem (replaces counts_against_cap: bool)
-# ---------------------------------------------------------------------------
-
-
-class TestCapPermitStorageSlot:
-    """RealMergeItem carries an optional ``cap_permit`` (a :class:`CapPermit`
-    or ``None``) REPLACING the old ``counts_against_cap: bool`` field --
-    permit PRESENCE is now the counts-against-cap signal, mirroring how
-    ``permit: SpecPermit | None`` already tracks speculation-slot ownership
-    (task 2161 step-5).
-
-    RED until step-6 GREEN renames ``RealMergeItem.counts_against_cap: bool``
-    to ``cap_permit: CapPermit | None = None``.
-    """
-
-    def test_real_merge_item_carries_a_cap_permit(self) -> None:
-        from pathlib import Path
-        from unittest.mock import MagicMock
-
-        from orchestrator.git_ops import MergeResult
-        from orchestrator.merge_lane.types import CapPermit, RealMergeItem
-
-        p = CapPermit()
-        item = RealMergeItem(
-            request=MagicMock(),
-            merge_result=MergeResult(success=True, merge_commit='deadbeef'),
-            merge_wt=Path('/fake/merge-wt'),
-            base_sha='aabbccdd',
-            speculative=False,
-            cap_permit=p,
-        )
-
-        assert item.cap_permit is p
-
-    def test_real_merge_item_cap_permit_defaults_to_none(self) -> None:
-        from pathlib import Path
-        from unittest.mock import MagicMock
-
-        from orchestrator.git_ops import MergeResult
-        from orchestrator.merge_lane.types import RealMergeItem
-
-        item = RealMergeItem(
-            request=MagicMock(),
-            merge_result=MergeResult(success=True, merge_commit='deadbeef'),
-            merge_wt=Path('/fake/merge-wt'),
-            base_sha='aabbccdd',
-            speculative=False,
-        )
-
-        assert item.cap_permit is None
-
-    def test_real_merge_item_no_longer_has_counts_against_cap(self) -> None:
-        from pathlib import Path
-        from unittest.mock import MagicMock
-
-        from orchestrator.git_ops import MergeResult
-        from orchestrator.merge_lane.types import RealMergeItem
-
-        item = RealMergeItem(
-            request=MagicMock(),
-            merge_result=MergeResult(success=True, merge_commit='deadbeef'),
-            merge_wt=Path('/fake/merge-wt'),
-            base_sha='aabbccdd',
-            speculative=False,
-        )
-
-        assert not hasattr(item, 'counts_against_cap')

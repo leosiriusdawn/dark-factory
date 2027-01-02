@@ -14,7 +14,7 @@ class OutcomeKind(StrEnum):
     """The ``_emit_merge_attempt`` outcome vocabulary (task 2165).
 
     A single str-compatible Enum (mirrors
-    ``orchestrator/src/orchestrator/merge_lane/types.py::InflightStatus`` and
+    ``orchestrator/src/orchestrator/merge_lane/pipeline_items.py::InflightStatus`` and
     ``shared/src/shared/run_events.py::EventType``) enumerating every
     ``data['outcome']`` value passed to
     ``orchestrator/src/orchestrator/merge_lane/gates.py::_emit_merge_attempt``. Members

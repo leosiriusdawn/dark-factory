@@ -2,14 +2,12 @@
 
 A head whose gate re-verify became a dispatch is rebuilt as an item carrying
 its rebased commit, and the lane recognises work re-anchored on that commit
-(plans/merge-lane-policy-prd.md D3).  When such a head is re-merged, the
-replacement keeps the CAS retries its request spent (types.py::carry_cas_retries).
+(plans/merge-lane-policy-prd.md D3).
 """
 
 from __future__ import annotations
 
 import asyncio
-import dataclasses
 from pathlib import Path
 
 import pytest
@@ -20,24 +18,22 @@ from orchestrator.config import GitConfig, OrchestratorConfig
 from orchestrator.git_ops import MergeResult
 from orchestrator.merge_lane.cas_cursor import CasCursor
 from orchestrator.merge_lane.dead_base_ledger import DeadBaseKiller, DeadBaseSite
+from orchestrator.merge_lane.pipeline_items import (
+    CapPermit,
+    DecidedItem,
+    InflightEntry,
+    LandingCandidate,
+    RealMergeItem,
+    RemergeBase,
+    SpecPermit,
+)
 from orchestrator.merge_lane.rebased_head import (
     is_gate_reanchor,
     rebased_head_commits,
     rebased_head_item,
 )
-from orchestrator.merge_lane.types import (
-    CapPermit,
-    DecidedItem,
-    InflightEntry,
-    LandingCandidate,
-    MergeOutcome,
-    MergeRequest,
-    RealMergeItem,
-    RemergeBase,
-    RemergeReason,
-    SpecPermit,
-    carry_cas_retries,
-)
+from orchestrator.merge_lane.types import MergeOutcome, MergeRequest
+from orchestrator.merge_verify_facts import RemergeReason
 
 _MAIN = 'sha-main'
 _REBASED = 'sha-a-rebased'
@@ -176,65 +172,6 @@ class TestRebasedHeadItem:
         assert (item.merge_result.merge_commit, item.base_sha, item.gate_rebase_of) == (
             'sha-a', 'sha-tip', None,
         )
-
-
-
-def _head_that_spent(config: OrchestratorConfig, spent: int) -> RealMergeItem:
-    return rebased_head_item(
-        _candidate(_speculative_item(config, 'a', 'sha-a'), 'sha-a', spent=spent),
-        rebased_sha=_REBASED, rebased_onto=_ONTO, merge_wt=_NEW_WT, cap_permit=None,
-    )
-
-
-@pytest.mark.asyncio
-class TestCarryCasRetries:
-    async def test_a_remerged_head_keeps_the_retries_its_request_spent(
-        self, config: OrchestratorConfig,
-    ) -> None:
-        prior = _head_that_spent(config, 3)
-        replacement = _speculative_item(config, 'a', 'sha-a-remerged')
-
-        carried = carry_cas_retries(replacement, prior=prior)
-
-        assert isinstance(carried, RealMergeItem)
-        assert carried.cas_retries == 3
-        assert carried == dataclasses.replace(replacement, cas_retries=3)
-        assert replacement.cas_retries == 0
-
-    async def test_the_superseded_commit_does_not_travel(
-        self, config: OrchestratorConfig,
-    ) -> None:
-        prior = _head_that_spent(config, 3)
-        replacement = _speculative_item(config, 'a', 'sha-a-remerged')
-
-        carried = carry_cas_retries(replacement, prior=prior)
-
-        assert isinstance(carried, RealMergeItem)
-        assert carried.gate_rebase_of is None
-
-    async def test_a_decided_replacement_is_returned_as_is(
-        self, config: OrchestratorConfig,
-    ) -> None:
-        replacement = DecidedItem(
-            request=_request(config, 'a'), base_sha=_MAIN, speculative=False,
-            immediate_outcome=MergeOutcome('blocked', reason='conflict'),
-        )
-
-        assert carry_cas_retries(replacement, prior=_head_that_spent(config, 3)) is replacement
-
-    async def test_a_decided_prior_carries_no_budget(
-        self, config: OrchestratorConfig,
-    ) -> None:
-        prior = DecidedItem(
-            request=_request(config, 'a'), base_sha=_MAIN, speculative=False,
-            immediate_outcome=MergeOutcome('blocked', reason='conflict'),
-        )
-        replacement = _speculative_item(config, 'a', 'sha-a-remerged')
-
-        carried = carry_cas_retries(replacement, prior=prior)
-
-        assert carried is replacement
-        assert replacement.cas_retries == 0
 
 
 @pytest.mark.asyncio

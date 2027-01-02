@@ -41,7 +41,7 @@ from _scan_scene import T, event_rows, holding, scan_rows, scan_runner, scanning
 from orchestrator.event_store import EventType
 from orchestrator.merge_known_red_config import MergeKnownRedConfig
 from orchestrator.merge_lane.known_red import ArmSource
-from orchestrator.merge_lane.types import InflightStatus, InflightVerifyResult
+from orchestrator.merge_lane.pipeline_items import InflightStatus, InflightVerifyResult
 
 
 def _status_writes(scheduler: MagicMock) -> list[Any]:

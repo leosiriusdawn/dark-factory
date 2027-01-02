@@ -31,7 +31,8 @@ from orchestrator.task_priority import (
 )
 
 if TYPE_CHECKING:
-    from orchestrator.merge_lane.types import ChainResult, MergeRequest
+    from orchestrator.merge_lane.pipeline_items import ChainResult
+    from orchestrator.merge_lane.types import MergeRequest
     from orchestrator.suffix_graph import SuffixConflictGraph
 
 logger = logging.getLogger('orchestrator.merge_lane')

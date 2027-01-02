@@ -44,13 +44,9 @@ from orchestrator.merge_lane.observation import (
     skipped_facts,
     verdict_facts,
 )
+from orchestrator.merge_lane.pipeline_items import ChainPlan, ChainResult
 from orchestrator.merge_lane.rule_rates import start_rates
-from orchestrator.merge_lane.types import (
-    ChainPlan,
-    ChainResult,
-    MergeOutcome,
-    MergeRequest,
-)
+from orchestrator.merge_lane.types import MergeOutcome, MergeRequest
 from orchestrator.merge_verify_facts import ChainTruncationReason
 from orchestrator.narrow_gate_class import MergeGateResolution
 from orchestrator.verify import VerifyResult, confirm_merge_verify_flake_suppressible

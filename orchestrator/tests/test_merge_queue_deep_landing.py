@@ -146,21 +146,17 @@ from _verify_result_doubles import real_verify_result
 
 from orchestrator.config import GitConfig, OrchestratorConfig, VerifyRunnerConfig
 from orchestrator.event_store import EventStore, EventType
-from orchestrator.git_ops import PERSISTENT_MERGE_WORKTREE_NAME, GitOps
+from orchestrator.git_ops import PERSISTENT_MERGE_WORKTREE_NAME, GitOps, MergeResult
 from orchestrator.merge_evidence_config import MergeEvidenceConfig
 from orchestrator.merge_lane import MergeLane
 from orchestrator.merge_lane import worker as merge_queue
 from orchestrator.merge_lane.drift_state import DriftCheckState, DriftStateStore
 from orchestrator.merge_lane.intake import enqueue_merge_request
 from orchestrator.merge_lane.landed_outbox import LandedOutbox
+from orchestrator.merge_lane.pipeline_items import NO_DEEP_PLACEMENT, RealMergeItem
 from orchestrator.merge_lane.queue_store import MergeQueueStore, recover_pending_merges
 from orchestrator.merge_lane.tip_relation import select_recovery_winner
-from orchestrator.merge_lane.types import (
-    NO_DEEP_PLACEMENT,
-    MergeOutcome,
-    MergeResult,
-    RealMergeItem,
-)
+from orchestrator.merge_lane.types import MergeOutcome
 from orchestrator.merge_lane.vouching_verdict import Vouch, VouchingVerdict
 from orchestrator.merge_lane.worker import MergeRequest, SpeculativeMergeWorker
 
@@ -731,7 +727,7 @@ class TestTipPassAdoptionSignal:
         signature on every retry.  What changed since γ (task 10617): every
         member's next dispatch verifies its own tree, so none is chained again.
         """
-        from orchestrator.merge_lane.types import InflightStatus
+        from orchestrator.merge_lane.pipeline_items import InflightStatus
 
         _g, worker, item, _chain, res, store, queued, releases = await self._scene(
             git_repo, monkeypatch, verdict=_red_tip(),
@@ -760,7 +756,7 @@ class TestTipPassAdoptionSignal:
         so the exception arm keeps γ's recipe: send the owner alone (it next
         verifies un-chained), requeue, land nothing.
         """
-        from orchestrator.merge_lane.types import InflightStatus
+        from orchestrator.merge_lane.pipeline_items import InflightStatus
 
         _g, worker, item, _chain, res, store, queued, releases = await self._scene(
             git_repo, monkeypatch,
@@ -850,7 +846,7 @@ async def _prefix_scene_upto_finalize(
     """
     from orchestrator.event_store import EventStore
     from orchestrator.merge_lane.intake import enqueue_merge_request
-    from orchestrator.merge_lane.types import InflightEntry
+    from orchestrator.merge_lane.pipeline_items import InflightEntry
 
     git_ops = _make_git_ops(git_repo, size=2)
     config = _make_config(git_repo, chain_cap=6)
@@ -2052,7 +2048,8 @@ def _delivered_terminal_task(reason: str):
     scene builder does not hand the factory its request), which is what
     :func:`_deliver_terminal_blocked` does.
     """
-    from orchestrator.merge_lane.types import InflightVerifyResult, MergeOutcome
+    from orchestrator.merge_lane.pipeline_items import InflightVerifyResult
+    from orchestrator.merge_lane.types import MergeOutcome
 
     def _factory(_git_ops):
         async def _body():
@@ -2311,7 +2308,8 @@ class TestHeadCancelOnAdoption:
         prefix behind it.  So the red verdict resolves NO
         MergeOutcome('blocked') and the full prefix still lands.
         """
-        from orchestrator.merge_lane.types import InflightVerifyResult, MergeOutcome
+        from orchestrator.merge_lane.pipeline_items import InflightVerifyResult
+        from orchestrator.merge_lane.types import MergeOutcome
 
         def _red_task(_git_ops):
             async def _body():
@@ -2515,13 +2513,13 @@ class TestHeadCancelOnAdoption:
         """
         import dataclasses
 
-        from orchestrator.merge_lane.tested_tree import TreeMember, resolve_tested_tree
-        from orchestrator.merge_lane.types import (
+        from orchestrator.merge_lane.pipeline_items import (
             InflightEntry,
             InflightEntrySlot,
             InflightStatus,
             InflightVerifyResult,
         )
+        from orchestrator.merge_lane.tested_tree import TreeMember, resolve_tested_tree
 
         def _requeued_verify(_git_ops) -> asyncio.Future:
             done = asyncio.get_running_loop().create_future()
@@ -3596,7 +3594,8 @@ class _DeltaScene:
         Returns the recorded ``_run_inflight_verify`` kwargs plus the round's
         own facts (``'advanced'``, ``'main_before'``, ``'head_mc'``).
         """
-        from orchestrator.merge_lane.types import MergeResult, RealMergeItem
+        from orchestrator.git_ops import MergeResult
+        from orchestrator.merge_lane.pipeline_items import RealMergeItem
 
         self._round_no += 1
         worker = self.worker
@@ -3842,7 +3841,7 @@ class TestDeepLandingEndToEnd:
             git_repo, tmp_path, monkeypatch,
             chain_cap=4, script=[False, True], db_name='delta-e2e-fail.db',
         )
-        from orchestrator.merge_lane.types import InflightStatus
+        from orchestrator.merge_lane.pipeline_items import InflightStatus
 
         main_before = await _rev_parse(git_repo, 'main')
 

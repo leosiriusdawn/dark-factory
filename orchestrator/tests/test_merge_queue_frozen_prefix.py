@@ -73,14 +73,13 @@ from _merge_lane_fakes import verifies as verifies
 
 from orchestrator.config import OrchestratorConfig
 from orchestrator.git_ops import GitOps
-from orchestrator.merge_lane.remerge_base import RemergeClaim
-from orchestrator.merge_lane.types import (
+from orchestrator.merge_lane.pipeline_items import (
     InflightStatus,
     RemergeBase,
-    RemergeReason,
     SpecPermit,
     VerifyBaseDivergence,
 )
+from orchestrator.merge_lane.remerge_base import RemergeClaim
 from orchestrator.merge_lane.worker import (
     DecidedItem,
     InflightEntry,
@@ -89,6 +88,7 @@ from orchestrator.merge_lane.worker import (
     SpeculativeItem,
     SpeculativeMergeWorker,
 )
+from orchestrator.merge_verify_facts import RemergeReason
 
 pytestmark = pytest.mark.medium
 

@@ -25,21 +25,20 @@ from orchestrator.config import GitConfig, OrchestratorConfig
 from orchestrator.evals.reviewer_trial.mining import mine_fn_candidates
 from orchestrator.event_store import EventStore, EventType
 from orchestrator.git_ops import MergeResult
-from orchestrator.merge_lane.types import (
+from orchestrator.merge_lane.pipeline_items import (
     DecidedItem,
-    MergeOutcome,
-    MergeRequest,
     RealMergeItem,
     RemergeBase,
-    RemergeReason,
     VerifyBaseDivergence,
     VerifyBaseDivergenceKind,
 )
+from orchestrator.merge_lane.types import MergeOutcome, MergeRequest
 from orchestrator.merge_lane.verify_base_detector import (
     VERIFY_BASE_DIVERGENCE_SENTINEL,
     alarm_verify_base_divergence,
     detect_verify_base_divergence,
 )
+from orchestrator.merge_verify_facts import RemergeReason
 
 _WIRE_KEYS = {
     'request_id', 'task_id', 'base_sha', 'expected_tip', 'verify_depth', 'observed_at',

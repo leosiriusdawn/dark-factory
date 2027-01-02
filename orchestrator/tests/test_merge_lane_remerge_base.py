@@ -29,6 +29,19 @@ from orchestrator.merge_lane.dead_base_ledger import (
     DeadBaseLedger,
     DeadBaseSite,
 )
+from orchestrator.merge_lane.pipeline_items import (
+    ChainPlan,
+    ChainResult,
+    DecidedItem,
+    InflightEntry,
+    InflightStatus,
+    InflightVerifyResult,
+    LandingCandidate,
+    PendingGate,
+    RealMergeItem,
+    RemergeBase,
+    SpecPermit,
+)
 from orchestrator.merge_lane.remerge_base import (
     DispatchAnchor,
     RemergeClaim,
@@ -42,23 +55,9 @@ from orchestrator.merge_lane.remerge_base import (
     tree_contains,
 )
 from orchestrator.merge_lane.speculation_controller import PermitLedger
-from orchestrator.merge_lane.types import (
-    ChainPlan,
-    ChainResult,
-    DecidedItem,
-    InflightEntry,
-    InflightStatus,
-    InflightVerifyResult,
-    LandingCandidate,
-    MergeOutcome,
-    MergeRequest,
-    PendingGate,
-    RealMergeItem,
-    RemergeBase,
-    RemergeReason,
-    SpecPermit,
-)
+from orchestrator.merge_lane.types import MergeOutcome, MergeRequest
 from orchestrator.merge_lane.vouching_verdict import Vouch, VouchingVerdict
+from orchestrator.merge_verify_facts import RemergeReason
 
 _MAIN = 'sha-main'
 
@@ -149,30 +148,6 @@ def _choose(
     permit_available: bool = True,
 ) -> RemergeBase:
     return choose_remerge_base(_MAIN, dead, frontier, permit_available=permit_available)
-
-
-class TestRemergeBaseInvariant:
-    """A tip is set exactly when the decision is LIVE_TIP."""
-
-    def test_live_tip_without_a_tip_is_refused(self) -> None:
-        with pytest.raises(ValueError, match=r'live_tip.*None|None.*live_tip'):
-            RemergeBase(tip=None, reason=RemergeReason.LIVE_TIP)
-
-    def test_a_tip_on_a_fall_to_main_reason_is_refused(self) -> None:
-        with pytest.raises(ValueError, match=r"no_tip.*'t'|'t'.*no_tip"):
-            RemergeBase(tip='t', reason=RemergeReason.NO_TIP)
-
-    def test_speculative_iff_a_tip_is_set(self) -> None:
-        assert RemergeBase(tip='t', reason=RemergeReason.LIVE_TIP).speculative is True
-        assert RemergeBase(tip=None, reason=RemergeReason.TIP_DEAD).speculative is False
-
-    def test_wire_names_the_reason_and_the_anchor(self) -> None:
-        assert RemergeBase(tip='t', reason=RemergeReason.LIVE_TIP).to_wire() == {
-            'anchor_reason': 'live_tip', 'anchor_base': 't',
-        }
-        assert RemergeBase(tip=None, reason=RemergeReason.NO_PERMIT).to_wire() == {
-            'anchor_reason': 'no_permit', 'anchor_base': None,
-        }
 
 
 @pytest.mark.asyncio

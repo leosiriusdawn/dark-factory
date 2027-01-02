@@ -74,13 +74,15 @@ from orchestrator.config import GitConfig, OrchestratorConfig
 from orchestrator.git_ops import GitOps
 from orchestrator.merge_lane.intake import MERGE_LANES
 from orchestrator.merge_lane.liveness import newest_content_mtime
+from orchestrator.merge_lane.pipeline_items import InflightEntry
 from orchestrator.merge_lane.ports import ProductionClock
-from orchestrator.merge_lane.types import InflightEntry, MergeOutcome, MergeRequest
+from orchestrator.merge_lane.types import MergeOutcome, MergeRequest
 from orchestrator.narrow_gate_config import NarrowMergeGateConfig
 
 if TYPE_CHECKING:
     from orchestrator.merge_lane import MergeLane
-    from orchestrator.merge_lane.types import DiskGuardOutcome, RealMergeItem
+    from orchestrator.merge_lane.pipeline_items import RealMergeItem
+    from orchestrator.merge_lane.types import DiskGuardOutcome
     from orchestrator.verify import VerifyResult
     from orchestrator.verify_runner import HostLease
 

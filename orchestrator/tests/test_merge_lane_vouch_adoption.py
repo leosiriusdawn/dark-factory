@@ -62,15 +62,15 @@ from orchestrator.config import OrchestratorConfig
 from orchestrator.event_store import EventStore, EventType
 from orchestrator.git_ops import GitOps
 from orchestrator.merge_lane import MergeLane
-from orchestrator.merge_lane.types import (
+from orchestrator.merge_lane.pipeline_items import (
     ChainResult,
     InflightEntry,
     InflightEntrySlot,
     InflightStatus,
     InflightVerifyResult,
-    MergeOutcome,
     RealMergeItem,
 )
+from orchestrator.merge_lane.types import MergeOutcome
 from orchestrator.merge_lane.vouching_verdict import VouchingVerdict
 from orchestrator.merge_lane.worker import SpeculativeMergeWorker
 from orchestrator.narrow_gate_class import MergeGateResolution

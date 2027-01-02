@@ -71,24 +71,22 @@ from shared.git_async import GitRunner, run_git
 
 from orchestrator.config import GitConfig, MergeDeepConfig, OrchestratorConfig
 from orchestrator.event_store import EventStore, EventType
-from orchestrator.git_ops import GitOps
+from orchestrator.git_ops import GitOps, MergeResult
 from orchestrator.merge_lane import MergeLane
 from orchestrator.merge_lane import worker as _mq
 from orchestrator.merge_lane.intake import enqueue_merge_request
-from orchestrator.merge_lane.tested_tree import TestedTree, TreeMember, resolve_tested_tree
-from orchestrator.merge_lane.types import (
+from orchestrator.merge_lane.pipeline_items import (
     CapPermit,
     ChainResult,
     DeepPlacement,
-    GroupMergeRequest,
     InflightEntry,
     InflightEntrySlot,
-    ItemLifecycleState,
-    MergeResult,
     RealMergeItem,
     SpecPermit,
     VerifyWorktreeHandle,
 )
+from orchestrator.merge_lane.tested_tree import TestedTree, TreeMember, resolve_tested_tree
+from orchestrator.merge_lane.types import GroupMergeRequest, ItemLifecycleState
 from orchestrator.merge_lane.verify_cancellation import VerifyCancelCause
 from orchestrator.merge_lane.worker import MergeRequest, SpeculativeMergeWorker
 from orchestrator.merge_verify_facts import ChainDepthReason, MergeVerifyDispatchFacts

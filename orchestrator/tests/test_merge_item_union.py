@@ -35,7 +35,7 @@ from shared.branch_names import QueuedBranch
 
 from orchestrator.config import GitConfig, OrchestratorConfig
 from orchestrator.git_ops import GitOps
-from orchestrator.merge_lane.types import InflightEntry
+from orchestrator.merge_lane.pipeline_items import InflightEntry
 from orchestrator.merge_lane.worker import (
     DecidedItem,
     GroupMergeRequest,

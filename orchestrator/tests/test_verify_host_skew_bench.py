@@ -30,7 +30,7 @@ from escalation.queue import EscalationQueue
 
 from orchestrator.config import OrchestratorConfig
 from orchestrator.event_store import EventStore, EventType
-from orchestrator.merge_lane.types import RecoveryEvidence
+from orchestrator.merge_lane.host_health import RecoveryEvidence
 from orchestrator.merge_lane.worker import SpeculativeMergeWorker
 from orchestrator.remote_gate import GateIdentity, GateIdentityPair, RunnerUnavailableKind
 from orchestrator.verify import WORKER_DEATH_SUMMARY_MARKER, VerifyResult

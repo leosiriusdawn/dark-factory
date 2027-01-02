@@ -19,7 +19,7 @@ from typing import TYPE_CHECKING, Literal, Protocol
 
 from orchestrator.git_run import run_in_worktree_triple
 from orchestrator.merge_lane.liveness import release_chain_build_lane
-from orchestrator.merge_lane.types import ChainResult
+from orchestrator.merge_lane.pipeline_items import ChainResult
 from orchestrator.teardown import complete_despite_cancellation
 
 if TYPE_CHECKING:

@@ -167,6 +167,16 @@ from orchestrator.merge_lane.gates import (
 )
 from orchestrator.merge_lane.git_read import base_landed_or_none, second_parents
 from orchestrator.merge_lane.halt import AdmissionHalt, HaltKind, HaltState, OperatorHalt
+from orchestrator.merge_lane.host_health import (
+    LeaseActivity,
+    LeaseRow,
+    VerifyInFlight,
+    VerifyInFlightKind,
+    lease_activity,
+    leased_by_host,
+    occupancy_suffix,
+    verifying_by_host,
+)
 from orchestrator.merge_lane.host_quarantine import HostQuarantine
 from orchestrator.merge_lane.inline_host import lease_inline_host
 from orchestrator.merge_lane.intake import (
@@ -231,6 +241,40 @@ from orchestrator.merge_lane.main_health_probe import (
 )
 from orchestrator.merge_lane.member_redrive import MemberRedriveOutcome, MemberRedriver
 from orchestrator.merge_lane.outcome_facts import ConflictBase, ConflictEvidence
+from orchestrator.merge_lane.pipeline_items import (
+    NO_DEEP_PLACEMENT,
+    AnchorPending,
+    CapPermit,
+    ChainPlan,
+    ChainResult,
+    Decided,
+    DecidedItem,
+    DeepPlacement,
+    HeldWorktree,
+    InflightEntry,
+    InflightEntrySlot,
+    InflightStatus,
+    InflightVerifyResult,
+    LandingCandidate,
+    MergedOk,
+    NoHost,
+    ParkedDispatch,
+    PendingGate,
+    RealMergeItem,
+    RemergeBase,
+    SoloVerifyResult,
+    SpecPermit,
+    SpeculativeItem,
+    VerifyBaseDivergence,
+    VerifyWorktreeHandle,
+    carry_cas_retries,
+    chain_links_vouch,
+    fell_to_main,
+    item_merge_wt,
+    landing_typecheck_coverage,
+    own_verify_passed,
+    rests_on_base,
+)
 from orchestrator.merge_lane.ports import (
     NULL_FINALIZED_SINK,
     NULL_UNAWAITED_LANDING_SINK,
@@ -309,61 +353,24 @@ from orchestrator.merge_lane.train_cancel import (
 )
 from orchestrator.merge_lane.typecheck_coverage import TypecheckCoverage
 from orchestrator.merge_lane.types import (
-    NO_DEEP_PLACEMENT,
-    AnchorPending,
-    CapPermit,
-    ChainPlan,
-    ChainResult,
-    Decided,
-    DecidedItem,
-    DeepPlacement,
     EscalationRecord,
     GroupMergeRequest,
-    HeldWorktree,
-    InflightEntry,
-    InflightEntrySlot,
     InFlightMergeRegistry,
-    InflightStatus,
-    InflightVerifyResult,
     ItemLifecycleState,
-    LandingCandidate,
     LaneTimingBudgets,
-    LeaseActivity,
-    LeaseRow,
     MainHealthAutoHealRegistry,
     MergeBounceRegistry,
     MergeCancelRefusal,
     MergeCancelVerdict,
-    MergedOk,
     MergeLaneName,
     MergeOutcome,
     MergeRequest,
-    NoHost,
     OperatorMergeCancel,
     OutcomeKind,
-    ParkedDispatch,
-    PendingGate,
-    RealMergeItem,
     RelaneOutcome,
-    RemergeBase,
-    SoloVerifyResult,
-    SpecPermit,
-    SpeculativeItem,
     SubmitterLane,
     TrainCallbackFactory,
-    VerifyBaseDivergence,
-    VerifyInFlight,
-    VerifyInFlightKind,
-    VerifyWorktreeHandle,
-    carry_cas_retries,
-    chain_links_vouch,
-    fell_to_main,
-    item_merge_wt,
-    landing_typecheck_coverage,
-    lease_activity,
-    own_verify_passed,
     package_default_lane_timing,
-    rests_on_base,
 )
 from orchestrator.merge_lane.verify_base_detector import (
     alarm_verify_base_divergence,
@@ -1072,47 +1079,6 @@ def _first_copy_per_request(entries: list[dict]) -> tuple[list[dict], list[str]]
         seen.add(rid)
         kept.append({**entry, 'position': len(kept)})
     return kept, dropped
-
-
-def _task_ids_by_host(rows: Iterable[LeaseRow]) -> dict[str, list[str]]:
-    """``{host: [task_id, ...]}`` over *rows*, in row order."""
-    by_host: dict[str, list[str]] = {}
-    for row in rows:
-        by_host.setdefault(row.host, []).append(row.task_id)
-    return by_host
-
-
-def _verifying_by_host(rows: Iterable[LeaseRow]) -> dict[str, list[str]]:
-    """``occupancy.verifying_by_host``: :func:`_task_ids_by_host` of the rows that count verifying."""
-    return _task_ids_by_host(row for row in rows if row.counts_verifying)
-
-
-def _leased_by_host(rows: Iterable[LeaseRow]) -> dict[str, list[str]]:
-    """``occupancy.inflight_by_host``: :func:`_task_ids_by_host` of the rows that hold a lease."""
-    return _task_ids_by_host(row for row in rows if row.holds_lease)
-
-
-def _lease_part(row: LeaseRow) -> str:
-    """``host=task_id``, annotated ``(activity[,quarantined])`` unless it counts verifying."""
-    occupant = f'{row.host}={row.task_id}'
-    if row.counts_verifying:
-        return occupant
-    flags = (row.activity.value, 'quarantined') if row.host_quarantined else (row.activity.value,)
-    return f'{occupant}({",".join(flags)})'
-
-
-def _occupancy_suffix(rows: Sequence[LeaseRow], *, hosts_total: int) -> str:
-    """The heartbeat's `` | verifying N/M hosts: ...`` segment; '' with no row.
-
-    N counts the hosts of :func:`_verifying_by_host`, and every row is named,
-    so a held lease with nothing running on its host reads
-    ``laptop=5300(finished)``, and an entry released at its verdict
-    ``laptop=5300(verified_pending_landing)``.
-    """
-    if not rows:
-        return ''
-    parts = ' '.join(_lease_part(row) for row in rows)
-    return f' | verifying {len(_verifying_by_host(rows))}/{hosts_total} hosts: {parts}'
 
 
 class _DuplicateRenderLog:
@@ -1979,7 +1945,7 @@ async def build_chain(
             :func:`~orchestrator.merge_lane.liveness.acquire_chain_build_lane`.
 
     Returns:
-        A :class:`~orchestrator.merge_lane.types.ChainResult`.  A non-empty result
+        A :class:`~orchestrator.merge_lane.pipeline_items.ChainResult`.  A non-empty result
         HOLDS its lane and the caller MUST release it via
         :func:`~orchestrator.merge_lane.liveness.release_chain_build_lane`; an
         empty result never holds one.
@@ -7780,7 +7746,7 @@ class SpeculativeMergeWorker:
             return None
         if not result.links:
             # A zero-link result NEVER holds a lane -- build_chain already
-            # released it on that path (merge_types.py "Lane ownership") -- so
+            # released it on that path (pipeline_items.py "Lane ownership") -- so
             # do NOT release here: that would return a FREE lane to the pool a
             # second time.
             return None
@@ -8953,7 +8919,7 @@ class SpeculativeMergeWorker:
         and ``leases`` and ``verifying_by_host`` say what each is doing
         (tasks 5290, 8526).
         """
-        inflight_by_host = _leased_by_host(rows)
+        inflight_by_host = leased_by_host(rows)
         return {
             'hosts_total': self._hosts_total(),
             'hosts_busy': len(inflight_by_host),
@@ -8962,7 +8928,7 @@ class SpeculativeMergeWorker:
             'inflight_by_host': inflight_by_host,
             'inflight_total': len(rows),
             'leases': [row.to_wire() for row in rows],
-            'verifying_by_host': _verifying_by_host(rows),
+            'verifying_by_host': verifying_by_host(rows),
         }
 
     def _verify_in_progress(
@@ -9950,7 +9916,7 @@ class SpeculativeMergeWorker:
         }
 
         occ = snap['occupancy']
-        _occ_suffix = _occupancy_suffix(
+        _occ_suffix = occupancy_suffix(
             self._lease_rows(*self._rendered_inflight(), self._held_verifies_on_hosts(now)),
             hosts_total=occ['hosts_total'],
         )
@@ -11475,7 +11441,7 @@ class SpeculativeMergeWorker:
                         # dispatch INV-3 judges only a speculative conflict by
                         # it, re-merging one whose base died; a screen bounce or
                         # drop-guard block depends on it too but is delivered
-                        # (types.py::rests_on_base, task 7250).
+                        # (pipeline_items.py::rests_on_base, task 7250).
                         _decided_item = DecidedItem(
                             request=req,
                             base_sha=base_for_merge, speculative=speculative,
@@ -14647,7 +14613,7 @@ class SpeculativeMergeWorker:
             # immediate_outcome entries (conflict/already_merged/blocked) with no
             # real verify task; deliver in submission order.
             if entry.passthrough_outcome is not None:
-                # InflightEntry's shadow invariant (merge_types.py __post_init__)
+                # InflightEntry's shadow invariant (pipeline_items.py __post_init__)
                 # guarantees a passthrough entry always wraps a DecidedItem (task ο).
                 assert isinstance(item, DecidedItem)
                 if not item.already_delivered and not req.result.done():
@@ -15370,7 +15336,7 @@ class SpeculativeMergeWorker:
         #
         # `entry.chain` is read HERE for the first time — γ wrote
         # the field (in `VerifyDispatcher.dispatch`) and left it write-only
-        # precisely for this consumer (`types.py::InflightEntry`).
+        # precisely for this consumer (`pipeline_items.py::InflightEntry`).
         last_landed, links_landed = await self._land_chain_prefix(
             entry, advanced_sha or merge_commit, candidate.chain_vouch,
             tip_coverage=candidate.typecheck_coverage,

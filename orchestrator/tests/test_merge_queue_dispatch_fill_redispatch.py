@@ -88,7 +88,7 @@ from orchestrator.config import MergeDeepConfig, OrchestratorConfig
 from orchestrator.event_store import EventStore, EventType
 from orchestrator.git_ops import GitOps
 from orchestrator.merge_lane import MERGE_WORKER_SHUTDOWN_REASON, MergeLane, MergeRequest
-from orchestrator.merge_lane.types import RecoveryEvidence
+from orchestrator.merge_lane.host_health import RecoveryEvidence
 from orchestrator.remote_gate import RunnerUnavailableKind
 from orchestrator.verify import VerifyResult
 from orchestrator.verify_host_policy import MergeHostPolicy

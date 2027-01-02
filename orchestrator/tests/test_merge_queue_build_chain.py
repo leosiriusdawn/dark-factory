@@ -1,7 +1,6 @@
 """Real-git tests for the deep merge-ahead chain builder (PRD β, task 3184).
 
 Covers:
-  step-01 RED  — ChainResult dataclass contract (fields, defaults, .depth)
   step-03 RED  — GitOps.merge_branch_into_worktree: caller-supplied worktree
   step-05 RED  — merge_branch_into_worktree conflict arm: abort + clean tip
   step-07 RED  — acquire_chain_build_lane / release_chain_build_lane seam
@@ -95,72 +94,6 @@ def _registry_states(worker: SpeculativeMergeWorker) -> dict[str, ItemLifecycleS
 def _make_worker(git_ops: GitOps) -> SpeculativeMergeWorker:
     """Build a bare SpeculativeMergeWorker for unit tests (no harness wiring)."""
     return SpeculativeMergeWorker(git_ops, asyncio.Queue())
-
-
-# ═══════════════════════════════════════════════════════════════════════════
-# step-01: RED — ChainResult contract
-# ═══════════════════════════════════════════════════════════════════════════
-
-
-class TestChainResultContract:
-    """ChainResult carries the PRD β contract shape.
-
-    Plain sync class (no @pytest.mark.asyncio) — none of these need a loop,
-    and a sync test inside a marked class is an ERROR under this file's
-    filterwarnings config.
-    """
-
-    def test_chain_result_reexported_from_merge_queue(self):
-        """ChainResult is reachable as orchestrator.merge_lane.worker.ChainResult.
-
-        merge_queue is the module the PRD names and it already re-exports the
-        merge_types names through its shim; a missing entry would break the
-        `from orchestrator.merge_lane.worker import X` convention every consumer uses.
-
-        This also covers ChainResult's residence in merge_types: it imports the
-        name from BOTH modules and asserts identity, so a move out of
-        merge_types fails here.
-        """
-        from orchestrator.merge_lane.types import ChainResult as MTChainResult
-        from orchestrator.merge_lane.worker import ChainResult as MQChainResult
-
-        assert MQChainResult is MTChainResult
-
-    def test_links_and_tip_are_the_only_required_fields(self):
-        """ChainResult(links=[], tip='abc123') constructs with no other args."""
-        from orchestrator.merge_lane.types import ChainResult
-
-        res = ChainResult(links=[], tip='abc123')
-        assert res.links == []
-        assert res.tip == 'abc123'
-
-    def test_links_round_trip_task_id_sha_pairs(self):
-        """links is a list[tuple[task_id, merge_commit]] in land order."""
-        from orchestrator.merge_lane.types import ChainResult
-
-        pairs = [('101', 'sha1'), ('102', 'sha2')]
-        res = ChainResult(links=list(pairs), tip='sha2')
-        assert res.links == pairs
-
-    def test_optional_field_defaults(self):
-        """truncated_at/truncated_reason/lane default None; lane_warm defaults False."""
-        from orchestrator.merge_lane.types import ChainResult
-
-        res = ChainResult(links=[], tip='abc123')
-        assert res.truncated_at is None
-        assert res.truncated_reason is None
-        assert res.lane is None
-        assert res.lane_warm is False
-        assert res.link_tips == ()
-
-    def test_depth_is_link_count(self):
-        """.depth == len(links) — the value γ will emit as chain_items."""
-        from orchestrator.merge_lane.types import ChainResult
-
-        assert ChainResult(links=[], tip='x').depth == 0
-        assert ChainResult(
-            links=[('101', 'a'), ('102', 'b')], tip='b',
-        ).depth == 2
 
 
 # ═══════════════════════════════════════════════════════════════════════════

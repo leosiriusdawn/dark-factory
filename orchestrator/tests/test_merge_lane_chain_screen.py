@@ -37,7 +37,7 @@ from orchestrator.merge_lane.chain_screen import (
     search_chain,
 )
 from orchestrator.merge_lane.liveness import acquire_chain_build_lane
-from orchestrator.merge_lane.types import ChainResult
+from orchestrator.merge_lane.pipeline_items import ChainResult
 
 pytestmark = [pytest.mark.timeout(VERIFY_CLI_PER_TEST_TIMEOUT), pytest.mark.medium]
 

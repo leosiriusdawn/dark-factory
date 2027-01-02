@@ -67,8 +67,8 @@ from orchestrator.git_ops import (
     WarmSeedUnavailable,
 )
 from orchestrator.merge_lane.drift_state import DriftCheckState, DriftSample, DriftStateStore
+from orchestrator.merge_lane.host_health import LeaseActivity, LeaseRow
 from orchestrator.merge_lane.liveness import drift_check_lane
-from orchestrator.merge_lane.types import LeaseActivity, LeaseRow
 from orchestrator.merge_lane.vouching_verdict import VouchingVerdict
 from orchestrator.merge_verify_facts import RunnerReason
 from orchestrator.verify import VerifyResult, merge_verify_command_budget_secs

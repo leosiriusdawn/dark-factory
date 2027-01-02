@@ -51,19 +51,17 @@ from orchestrator.config import GitConfig, OrchestratorConfig
 from orchestrator.event_store import EventStore, EventType
 from orchestrator.git_ops import GitOps
 from orchestrator.merge_lane.dead_base_ledger import DeadBaseKiller, DeadBaseSite
-from orchestrator.merge_lane.remerge_base import RemergeClaim
-from orchestrator.merge_lane.speculation_controller import PermitLedger, SpeculationController
-from orchestrator.merge_lane.types import (
+from orchestrator.merge_lane.pipeline_items import (
     CapPermit,
     InflightStatus,
-    ItemLifecycleState,
-    MergeRequest,
     NoHost,
     ParkedDispatch,
     RemergeBase,
-    RemergeReason,
     SpecPermit,
 )
+from orchestrator.merge_lane.remerge_base import RemergeClaim
+from orchestrator.merge_lane.speculation_controller import PermitLedger, SpeculationController
+from orchestrator.merge_lane.types import ItemLifecycleState, MergeRequest
 from orchestrator.merge_lane.worker import (
     DecidedItem,
     InflightEntry,
@@ -73,6 +71,7 @@ from orchestrator.merge_lane.worker import (
     SpeculativeItem,
     SpeculativeMergeWorker,
 )
+from orchestrator.merge_verify_facts import RemergeReason
 from orchestrator.verify_runner import HostLease
 
 pytestmark = pytest.mark.medium

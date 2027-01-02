@@ -15,11 +15,8 @@ from _merge_worker_drive import make_merge_request
 from _verify_result_doubles import real_verify_result
 
 from orchestrator.config import GitConfig, OrchestratorConfig, VerifyRunnerConfig
-from orchestrator.merge_lane.types import (
-    InflightVerifyResult,
-    MergeRequest,
-    RealMergeItem,
-)
+from orchestrator.merge_lane.pipeline_items import InflightVerifyResult, RealMergeItem
+from orchestrator.merge_lane.types import MergeRequest
 from orchestrator.merge_lane.worker import SpeculativeMergeWorker
 from orchestrator.remote_gate import EnsureReport, local_gate_identity
 from orchestrator.verify import VerifyResult

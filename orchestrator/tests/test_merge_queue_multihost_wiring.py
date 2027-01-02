@@ -4,7 +4,7 @@ Covers:
   - _build_remote_runners helper (step-5 RED / step-6 GREEN)
   - run_post_merge_verify pool wiring + dispatching-host scope derivation
     + cold-shadow guard (step-7 RED / step-8 GREEN)
-  - InflightVerifyResult.reason field + RUNNER_UNAVAILABLE reason capture
+  - RUNNER_UNAVAILABLE reason capture into InflightVerifyResult.reason
     (1795/step-3 RED / 1795/step-4 GREEN)
 """
 
@@ -38,8 +38,8 @@ from orchestrator.config import GitConfig, OrchestratorConfig, VerifyRunnerConfi
 from orchestrator.deployed_sha import DeployedSha
 from orchestrator.event_store import EventStore
 from orchestrator.merge_halt_escalation import MERGE_HALT_CATEGORIES
+from orchestrator.merge_lane.host_health import RecoveryEvidence
 from orchestrator.merge_lane.host_quarantine import HostQuarantine
-from orchestrator.merge_lane.types import RecoveryEvidence
 from orchestrator.merge_lane.worker import PRODUCTION_VERIFIER, SpeculativeMergeWorker
 from orchestrator.remote_gate import RunnerUnavailableKind
 from orchestrator.verify import VerifyResult
@@ -1082,41 +1082,8 @@ class TestColdShadowVerifyLocalOnly:
 
 
 # ---------------------------------------------------------------------------
-# 1795/step-3 RED: InflightVerifyResult.reason field + RUNNER_UNAVAILABLE capture
+# 1795/step-3 RED: RUNNER_UNAVAILABLE reason capture into InflightVerifyResult.reason
 # ---------------------------------------------------------------------------
-
-
-class TestInflightVerifyResultReasonField:
-    """InflightVerifyResult has a reason: str | None = None field (task 1795 step-3).
-
-    RED until step-4 GREEN adds the field to the dataclass.
-    """
-
-    def test_reason_field_defaults_to_none(self):
-        """InflightVerifyResult() has reason attribute defaulting to None."""
-        from orchestrator.merge_lane.worker import InflightVerifyResult
-        ivr = InflightVerifyResult(outcome=None, merge_wt=None)
-        # RED: AttributeError until the field is added
-        assert ivr.reason is None
-
-    def test_reason_field_accepts_string(self):
-        """InflightVerifyResult(reason='...') stores the value."""
-        from orchestrator.merge_lane.worker import InflightVerifyResult
-        ivr = InflightVerifyResult(outcome=None, merge_wt=None, reason='ssh timeout')
-        assert ivr.reason == 'ssh timeout'
-
-    def test_reason_field_in_runner_unavailable_sentinel(self):
-        """InflightVerifyResult with status='RUNNER_UNAVAILABLE' can carry reason."""
-        from orchestrator.merge_lane.worker import InflightStatus, InflightVerifyResult
-        ivr = InflightVerifyResult(
-            outcome=None,
-            merge_wt=None,
-            status=InflightStatus.RUNNER_UNAVAILABLE,
-            reason='ssh: Could not resolve hostname leo-laptop',
-        )
-        assert ivr.status == 'RUNNER_UNAVAILABLE'
-        assert ivr.reason is not None
-        assert 'Could not resolve hostname' in ivr.reason
 
 
 @pytest.mark.asyncio
@@ -2621,8 +2588,8 @@ class TestClearVerifyHostUnreachable:
     """
 
     def _call(self, eq, es, host, *, downtime_s: float = 300.0, evidence=None):
+        from orchestrator.merge_lane.host_health import RecoveryEvidence
         from orchestrator.merge_lane.liveness import _clear_verify_host_unreachable
-        from orchestrator.merge_lane.types import RecoveryEvidence
         _clear_verify_host_unreachable(
             eq, es, host, downtime_s=downtime_s,
             evidence=RecoveryEvidence.SSH_HEALTH_PROBE if evidence is None else evidence,
@@ -2712,8 +2679,8 @@ class TestClearVerifyHostUnreachable:
         ('OPERATOR_CLEAR', 'operator_clear', 'automatically via SSH'),
     ])
     def test_resolution_names_the_evidence(self, evidence, named, absent):
+        from orchestrator.merge_lane.host_health import RecoveryEvidence
         from orchestrator.merge_lane.liveness import _verify_host_unreachable_sentinel
-        from orchestrator.merge_lane.types import RecoveryEvidence
         eq = _FakeEscalationQueueWithResolution()
         eq.seed_pending_l1(_verify_host_unreachable_sentinel('laptop'))
         self._call(eq, None, 'laptop', evidence=RecoveryEvidence[evidence])
@@ -2752,11 +2719,11 @@ class TestClearVerifyHostSkewAgreesOnLevel:
     """The skew clear shares the unreachable clear's one-read guard (task 5290, #4440-2)."""
 
     def test_a_level_2_skew_record_is_resolved_and_reported(self):
+        from orchestrator.merge_lane.host_health import RecoveryEvidence
         from orchestrator.merge_lane.liveness import (
             _clear_verify_host_skew,
             _verify_host_skew_sentinel,
         )
-        from orchestrator.merge_lane.types import RecoveryEvidence
         sentinel = _verify_host_skew_sentinel('laptop')
         eq = _FakeEscalationQueueWithResolution()
         eq.seed_pending(sentinel, 'esc-skew-l2', level=2)
@@ -2975,46 +2942,6 @@ class TestRecoveryInfoEscalationsAreBounded:
         assert len(alarms) == flaps
         assert {(a.status, a.level) for a in alarms} == {('resolved', 1)}
         assert queue.get_by_task('__verify_host_recovered__laptop') == []
-
-
-class TestHostAlarmDue:
-    """_HostUnavailability.alarm_due: whether a bench episode warrants an open alarm (task 5290).
-
-    The immediate escalation policy, OR the streak ladder, OR the time gate
-    when it is enabled; the bench site and the reprobe sweep both ask it.
-    """
-
-    @staticmethod
-    def _entry(
-        *, streak: int = 1, downtime: float = 0.0,
-        kind: RunnerUnavailableKind = 'transport', sticky: bool = False,
-    ):
-        from orchestrator.merge_lane.types import _HostUnavailability
-        return _HostUnavailability(
-            streak=streak, first_unavailable_at=1000.0 - downtime,
-            reason='ssh: connect timed out', kind=kind, sticky=sticky,
-        )
-
-    @staticmethod
-    def _due(entry, *, after_n: int = 3, after_secs: float = 600.0) -> bool:
-        return entry.alarm_due(1000.0, after_n=after_n, after_secs=after_secs)
-
-    @pytest.mark.parametrize('downtime', [0.0, 30.0, 1e6])
-    def test_a_streak_at_the_threshold_is_due_whatever_the_downtime(self, downtime):
-        assert self._due(self._entry(streak=3, downtime=downtime))
-
-    def test_downtime_past_the_time_gate_is_due_below_the_streak(self):
-        assert self._due(self._entry(streak=1, downtime=600.0))
-
-    def test_zero_secs_disables_the_time_arm(self):
-        assert not self._due(self._entry(streak=1, downtime=1e6), after_secs=0.0)
-
-    def test_both_below_is_not_due(self):
-        assert not self._due(self._entry(streak=2, downtime=599.0))
-
-    @pytest.mark.parametrize(('kind', 'sticky'), [('wire_shape', False), ('gate', True)])
-    def test_an_immediate_policy_bench_is_due_at_once(self, kind, sticky):
-        assert self._due(self._entry(streak=1, downtime=0.0, kind=kind, sticky=sticky))
 
 
 @pytest.mark.asyncio

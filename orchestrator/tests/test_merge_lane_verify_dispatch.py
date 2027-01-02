@@ -71,11 +71,7 @@ from orchestrator.merge_lane.known_red import MainRedRelease
 from orchestrator.merge_lane.known_red_arm import KnownRedHandles
 from orchestrator.merge_lane.main_health_probe import MainHealthProbeHandles
 from orchestrator.merge_lane.observation import skipped_facts
-from orchestrator.merge_lane.remerge_base import DispatchAnchor, RemergeClaim
-from orchestrator.merge_lane.reverify_gate_decision import DecidedGate
-from orchestrator.merge_lane.speculation_controller import PermitLedger
-from orchestrator.merge_lane.typecheck_coverage import TypecheckCoverage
-from orchestrator.merge_lane.types import (
+from orchestrator.merge_lane.pipeline_items import (
     NO_DEEP_PLACEMENT,
     AnchorPending,
     CapPermit,
@@ -83,26 +79,36 @@ from orchestrator.merge_lane.types import (
     ChainResult,
     DecidedItem,
     DeepPlacement,
-    GroupMergeRequest,
     InflightEntry,
     InflightEntrySlot,
     InflightStatus,
     InflightVerifyResult,
-    ItemLifecycleState,
-    MergeOutcome,
-    MergeRequest,
     NoHost,
     ParkedDispatch,
     RealMergeItem,
     RemergeBase,
-    RemergeReason,
     SpecPermit,
     SpeculativeItem,
+)
+from orchestrator.merge_lane.remerge_base import DispatchAnchor, RemergeClaim
+from orchestrator.merge_lane.reverify_gate_decision import DecidedGate
+from orchestrator.merge_lane.speculation_controller import PermitLedger
+from orchestrator.merge_lane.typecheck_coverage import TypecheckCoverage
+from orchestrator.merge_lane.types import (
+    GroupMergeRequest,
+    ItemLifecycleState,
+    MergeOutcome,
+    MergeRequest,
 )
 from orchestrator.merge_lane.verify_dispatch import VerifyDispatcher
 from orchestrator.merge_lane.verify_failure_outcome import DryRunInvestigationHandles
 from orchestrator.merge_lane.vouching_verdict import VouchingVerdict
-from orchestrator.merge_verify_facts import BaseRelation, MergeVerifyDispatchFacts, RunnerReason
+from orchestrator.merge_verify_facts import (
+    BaseRelation,
+    MergeVerifyDispatchFacts,
+    RemergeReason,
+    RunnerReason,
+)
 from orchestrator.verify_cache import tree_objects
 from orchestrator.verify_runner import HostLease, RunnerUnavailable
 
@@ -2419,15 +2425,6 @@ class TestAPlannedChainBuildsInTheVerifyTask:
         for named in (item.request.task_id, chain.tip, refused.tip):
             assert repr(named) in str(raised.value)
         assert entry.chain is chain
-
-    async def test_a_chain_plan_needs_a_link_and_a_base(self, scene: _Scene) -> None:
-        link = (await scene.merged_item('link')).request
-
-        with pytest.raises(ValueError, match='at least one link and a base'):
-            ChainPlan(links=(), base='b' * 40, verify_is_local=True)
-        with pytest.raises(ValueError, match='at least one link and a base'):
-            ChainPlan(links=(link,), base='', verify_is_local=True)
-        assert ChainPlan(links=(link,), base='b' * 40, verify_is_local=True).depth == 2
 
     async def test_a_planned_entrys_tree_base_is_resolved_at_dispatch(
         self, scene: _Scene,

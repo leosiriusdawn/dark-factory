@@ -40,7 +40,8 @@ from shared.run_events import EventType
 
 from orchestrator.merge_lane.batch_rule import RulePlan
 from orchestrator.merge_lane.observation import ChainBuild
-from orchestrator.merge_lane.types import ChainPlan, ChainResult, MergeRequest
+from orchestrator.merge_lane.pipeline_items import ChainPlan, ChainResult
+from orchestrator.merge_lane.types import MergeRequest
 from orchestrator.merge_lane.verify_cancellation import VerifyCancelCause
 from orchestrator.merge_lane.vouching_verdict import VouchingVerdict
 from orchestrator.verify import merge_verify_command_budget_secs

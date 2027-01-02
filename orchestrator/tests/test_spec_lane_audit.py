@@ -22,17 +22,16 @@ from shared.branch_names import QueuedBranch
 from orchestrator.config import GitConfig, OrchestratorConfig
 from orchestrator.git_ops import MergeResult
 from orchestrator.merge_lane.cas_cursor import CasCursor
-from orchestrator.merge_lane.spec_lane_audit import spec_lane_leak_violations
-from orchestrator.merge_lane.types import (
+from orchestrator.merge_lane.pipeline_items import (
     ChainResult,
     InflightEntry,
     LandingCandidate,
-    MergeOutcome,
-    MergeRequest,
     PendingGate,
     RealMergeItem,
     VerifyWorktreeHandle,
 )
+from orchestrator.merge_lane.spec_lane_audit import spec_lane_leak_violations
+from orchestrator.merge_lane.types import MergeOutcome, MergeRequest
 from orchestrator.warm_lane_pool import WarmLanePool
 
 pytestmark = pytest.mark.medium

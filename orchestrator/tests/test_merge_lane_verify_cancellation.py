@@ -17,7 +17,7 @@ from shared.merge_evidence import MergeEvidenceDecodeError
 from orchestrator.config import GitConfig
 from orchestrator.git_ops import MergeResult
 from orchestrator.merge_lane import tested_tree
-from orchestrator.merge_lane.types import InflightEntry, RealMergeItem
+from orchestrator.merge_lane.pipeline_items import InflightEntry, RealMergeItem
 from orchestrator.merge_lane.verify_cancellation import (
     RecordedDispatches,
     VerifyCancel,

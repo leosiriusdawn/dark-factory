@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Iterable, Iterator
 from pathlib import Path
 
-from orchestrator.merge_lane.types import InflightEntry
+from orchestrator.merge_lane.pipeline_items import InflightEntry
 from orchestrator.warm_lane_pool import WarmLanePool
 
 

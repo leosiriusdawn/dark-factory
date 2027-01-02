@@ -12,7 +12,7 @@ from collections.abc import Iterator
 from enum import StrEnum
 from typing import Any
 
-from orchestrator.merge_lane.types import RemergeBase
+from orchestrator.merge_lane.pipeline_items import RemergeBase
 
 
 class DeadBaseSite(StrEnum):
