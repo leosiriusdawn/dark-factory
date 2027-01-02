@@ -7,23 +7,54 @@ WINDOW_DAYS days. A day on which a toolchain or host change made more than half 
 recordings miss is left out, and with fewer than DAYS_WANTED others the week is not judged, which
 is neither "pays" nor "does not pay". A day no verify reported a unit of the class on is no day.
 
+changed_misses tells such a change from a change of the code, which is the class's ordinary cost, by
+what first kept a unit's recording from holding: something outside the checkout, or a processor
+count, affinity or limit of its process; or its program, when that was built with tools no earlier
+build of it was. A variable that differs is neither, and nor is a place tests write for each other.
+
 Everything here is a pure function; economics_rows.py keeps the days, and state.py is what a verdict
 does to the class.
 """
 from __future__ import annotations
 
+import functools
+import hashlib
 import math
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from datetime import date, timedelta
 from enum import StrEnum
 from typing import Final
+
+from orchestrator.verify_cache.units import shared_paths
+from orchestrator.verify_cache.units.documents import (
+    CommandPart,
+    SessionReport,
+    TestUnitClass,
+    TestUnitReport,
+    rust_unit_program,
+)
+from orchestrator.verify_cache.units.fields import canonical_json
+from orchestrator.verify_cache.units.parts import ObservationKind
+from orchestrator.verify_cache.units.verify_record import TestUnitsRecord
 
 #: How many days a class is judged over, today the last of them, and how many of them must be left.
 WINDOW_DAYS: Final = 7
 DAYS_WANTED: Final = 4
 #: A day is left out when a change made more than this share of the class's recordings miss.
 CHANGED_SHARE: Final = 0.5
+
+#: The parts of a command that the host decides.
+_OF_THE_HOST: Final = frozenset({CommandPart.PROCESSORS, CommandPart.AFFINITY, CommandPart.LIMITS})
+#: The facts of a build that say what one cargo command selected (A8.4 Features). Every other fact, a
+#: compiler, its flags or a library, is of the tools it was built with.
+_OF_THE_SELECTION: Final = frozenset({'packages', 'features'})
+
+#: The facts of each build recording of a program made before the verify in question, most recent first.
+BuiltBefore = Callable[[str], Iterable[Mapping[str, str]]]
+
+
+# --- a week --------------------------------------------------------------------------------------
 
 
 @dataclass(frozen=True)
@@ -101,3 +132,85 @@ def week(days: Iterable[ClassDay], today: date) -> Week:
     """Those of *days* that lie in the window that ends *today*."""
     in_window = (day for day in days if first_day(today) <= day.day <= today)
     return Week(tuple(sorted(in_window, key=lambda day: day.day)))
+
+
+# --- what one verify adds to a day ---------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class Spent:
+    """What one verify cost and saved a class, in seconds of CPU."""
+
+    cost_cpu_seconds: float
+    saved_cpu_seconds: float
+
+
+def spent(verify: TestUnitsRecord, unit_class: TestUnitClass) -> Spent | None:
+    """What *verify* spent on *unit_class*; None when no report of it names a unit of the class."""
+    units = [unit for report in verify.reports for unit in report.units if unit.unit_class is unit_class]
+    if not units:
+        return None
+    return Spent(
+        math.fsum(unit.tracer_cpu_seconds for unit in units if unit.tracer_cpu_seconds is not None),
+        math.fsum(unit.saved_cpu_seconds for unit in units),
+    )
+
+
+@dataclass(frozen=True)
+class ChangedMiss:
+    """A unit whose recording missed on *host* for *cause*: the path, the part of the command or the tools
+    that a toolchain or host change changed. Two misses are for one change only when their causes are equal."""
+
+    test_unit: str
+    host: str
+    cause: str
+
+
+def changed_misses(
+    verify: TestUnitsRecord, unit_class: TestUnitClass, built_before: BuiltBefore,
+) -> tuple[ChangedMiss, ...]:
+    """The units of *unit_class* in *verify* whose recordings missed for a toolchain or host change, as far
+    as its reports and the builds *built_before* it show."""
+    found = []
+    for report in verify.reports:
+        new_tools = _new_tools(report, built_before)
+        for unit in report.units:
+            cause = _changed(unit, new_tools) if unit.unit_class is unit_class else None
+            if cause is not None:
+                found.append(ChangedMiss(unit.test_unit, report.host, cause))
+    return tuple(found)
+
+
+def _changed(unit: TestUnitReport, new_tools: Callable[[str], str | None]) -> str | None:
+    """What of the toolchain or the host kept *unit*'s recording from holding; None when nothing of them
+    did, or nothing shows it."""
+    missed = unit.unheld
+    if missed is None:
+        return next((part.value for part in unit.differing if part in _OF_THE_HOST), None)
+    if missed.kind is ObservationKind.PROGRAM:
+        return new_tools(rust_unit_program(unit.test_unit)) if unit.unit_class is TestUnitClass.RUST else None
+    of_the_host = missed.path.startswith('/') and not shared_paths.beneath_tmp(missed.path)
+    return missed.path if of_the_host else None
+
+
+def _new_tools(report: SessionReport, built_before: BuiltBefore) -> Callable[[str], str | None]:
+    """For a program, a name of the tools *report* says it was built with, when it was built before and
+    never with these; else None."""
+    now = {build.program: _tools(build.facts) for build in report.builds}
+
+    @functools.cache
+    def named(program: str) -> str | None:
+        if program not in now:
+            return None
+        was_built = False
+        for facts in built_before(program):
+            if _tools(facts) == now[program]:
+                return None
+            was_built = True
+        return hashlib.sha256(canonical_json(now[program]).encode()).hexdigest() if was_built else None
+
+    return named
+
+
+def _tools(facts: Mapping[str, str]) -> Mapping[str, str]:
+    return {name: value for name, value in facts.items() if name not in _OF_THE_SELECTION}

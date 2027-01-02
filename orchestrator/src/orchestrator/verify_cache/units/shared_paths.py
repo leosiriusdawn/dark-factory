@@ -44,7 +44,12 @@ def is_shared(observation: Observation, places: SharedPlaces) -> bool:
     path = observation.path
     if not path.startswith('/'):
         return observation.kind is not ObservationKind.TRACKED
-    return _beneath(path, TMP) or _beneath(path, places.units_temp_base)
+    return beneath_tmp(path) or _beneath(path, places.units_temp_base)
+
+
+def beneath_tmp(path: str) -> bool:
+    """Whether the absolute *path* is /tmp, which every test shares, or lies under it."""
+    return _beneath(path, TMP)
 
 
 def thresholds_ns(records: Iterable[journal.Record]) -> Mapping[str, int]:

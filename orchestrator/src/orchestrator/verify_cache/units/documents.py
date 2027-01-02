@@ -865,6 +865,12 @@ class TestUnitReport:
             self.reason in RUN_AND_COMPARED and self.cites is not None)
         return compared and self.ended in _CHECKING_ENDINGS
 
+    @property
+    def saved_cpu_seconds(self) -> float:
+        """What its held recording saves: the CPU of that recording's run when it replayed, or in log would
+        have; nothing when it ran for any other reason."""
+        return self.cited_cpu_seconds or 0.0 if self.decision in _HOLDING else 0.0
+
     def to_wire(self) -> dict[str, Any]:
         return {
             'test_unit': self.test_unit, 'class': self.unit_class.value, 'decision': self.decision.value,
@@ -1034,9 +1040,8 @@ class SessionReport:
 
     @property
     def saved_cpu_seconds(self) -> float:
-        """The CPU of the cited recordings of every unit whose recording held: what replaying saves."""
-        return math.fsum(unit.cited_cpu_seconds for unit in self.units
-                         if unit.decision in _HOLDING and unit.cited_cpu_seconds is not None)
+        """What the held recordings of its units save."""
+        return math.fsum(unit.saved_cpu_seconds for unit in self.units)
 
     def to_wire(self) -> dict[str, Any]:
         parts = PartsWriter()
