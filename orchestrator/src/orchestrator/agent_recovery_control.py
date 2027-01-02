@@ -106,12 +106,10 @@ def _recovery_of_a_stopped_project(config: OrchestratorConfig, cost_store: CostS
 
 def _ask(request: RecoveryRequest, escalation: EscalationConfig, locked: ProjectLocked) -> RecoveryReport:
     identity = {'request_id': str(request.ref.request_id), 'generation': request.ref.generation}
-    arguments: dict[str, object]
     match request:
         case RecoverRequest(operator=operator, reason=reason, effects=effects):
-            tool, arguments = 'recover_agent_attempt', {'operator': operator, 'reason': reason}
-            if effects:
-                arguments['effects'] = effect_arguments(effects)
+            told = {'effects': effect_arguments(effects)} if effects else {}
+            tool, arguments = 'recover_agent_attempt', {'operator': operator, 'reason': reason, **told}
         case AbandonRequest(order=order):
             tool, arguments = 'abandon_agent_attempt', abandon_arguments(order)
     answer = ask_owner(escalation, locked, tool, {**identity, **arguments}, timeout_secs=_ANSWER_TIMEOUT_SECS)

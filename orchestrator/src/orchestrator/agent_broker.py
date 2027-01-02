@@ -20,10 +20,11 @@ import asyncio
 import hashlib
 import json
 import logging
+import re
 import uuid
 from collections.abc import Callable, Collection, Mapping
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Final
 
 from shared.mcp_tool_catalogue import McpServer
 
@@ -46,6 +47,9 @@ from orchestrator.agent_tool_upstream import Answered, AnswerLost, CentralServer
 __all__ = ['AgentToolBroker']
 
 logger = logging.getLogger(__name__)
+
+_CALL_ID: Final = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]{0,99}', re.ASCII)
+"""An agent can choose its call ids, and an operator may have to type one (``agent_recovery_escalations.py``)."""
 
 
 class _Refused(Exception):
@@ -81,7 +85,7 @@ class AgentToolBroker:
         try:
             answer = await self._answer(call)
         except _Refused as refused:
-            logger.warning('tool call %s to %s was refused: %s', call.call_id, _target(call), refused)
+            logger.warning('tool call %r to %s was refused: %s', call.call_id, _target(call), refused)
             return ToolAnswer(str(refused), is_error=True)
         logger.info(
             'tool call %s to %s was answered%s', call.call_id, _target(call), ' with an error' if answer.is_error else '')
@@ -93,6 +97,8 @@ class AgentToolBroker:
             await asyncio.wait([effect.answer for effect in self._running.values()])
 
     async def _answer(self, call: ToolCall) -> ToolAnswer:
+        if not _CALL_ID.fullmatch(call.call_id):
+            raise _Refused('the call id is not up to 100 letters, digits, dots, dashes and underscores')
         server = next((server for server in self.relayed if server.value == call.server), None)
         if server is None:
             raise _Refused(f'{call.server} is not granted to this role on a worker')

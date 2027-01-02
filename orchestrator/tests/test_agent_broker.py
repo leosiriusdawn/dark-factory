@@ -153,6 +153,15 @@ async def test_a_server_the_role_has_no_tools_of_is_refused(scene: ToolScene) ->
     assert scene.asked == 0
 
 
+@pytest.mark.parametrize('call_id', ['one two', 'a\nb', '$(reboot)', '-x', 'x' * 101, 'ü'])
+async def test_a_call_id_that_no_operator_could_safely_be_shown_is_refused(scene: ToolScene, call_id: str) -> None:
+    answer = await scene.broker().answer(scene.call('submit_task', {'title': 't'}, call_id=call_id))
+
+    assert 'call id' in text_of(answer)
+    assert scene.asked == 0
+    assert (await scene.record()).effects == ()
+
+
 async def _expire(scene: ToolScene) -> None:
     scene.clock.advance(scene.policy.transport.lease_secs)
 
