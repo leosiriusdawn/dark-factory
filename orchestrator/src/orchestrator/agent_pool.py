@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import os
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
@@ -137,6 +137,11 @@ class HostPlacement(Protocol):
     @property
     def has_hosts(self) -> bool:
         """Whether there is any host to ask about; while there is none, every attempt runs here."""
+        ...
+
+    @property
+    def revoked_hosts(self) -> Collection[str]:
+        """The hosts the operator no longer trusts now."""
         ...
 
     async def place(self, *, role: str, task_id: str, dirty: bool) -> AgentHostTarget | NotPlaced: ...

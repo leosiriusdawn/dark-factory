@@ -2874,7 +2874,7 @@ class Harness:
         self.agent_dispatch = AgentDispatch(
             ledger=ledger, hosts=self.agent_pool, transport=transport, publisher=publisher,
             factory_sha=None if self._deployed_sha is None else self._deployed_sha.sha,
-            emit=self._emit_attempt_event)
+            emit=self._emit_attempt_event, project_root=root)
         self.agent_recovery = AgentRecovery(
             ledger=ledger, transport=transport, publisher=publisher,
             live_claimants=lambda: {

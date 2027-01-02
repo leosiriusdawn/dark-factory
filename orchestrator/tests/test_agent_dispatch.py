@@ -14,6 +14,7 @@ from _agent_dispatch_scene import CentralTools, DispatchScene, central_tools, di
 from _agent_frame_relay import Fate, FrameFault
 from _agent_recovery_rig import LOST_SEAL, scene
 from _agent_review_scene import reviews
+from _agent_roster_fakes import FULL_TRUST
 from _agent_transport_rig import CREDENTIAL, VERDICT, WORKER_IDENTITY, rig, worker_host
 from _central_server_fake import tool_result
 from shared.cli_result import AgentResult, RemoteAttempt
@@ -315,9 +316,11 @@ class TestAnAgentWithCentralTools:
         release = central_tools.memory.tool('submit_task').hold()
         dispatching.rig.worker.tool_calls = [('fused-memory', 'submit_task', {'title': 't'})]
         dispatching.rig.worker.calls_at_once = True
+        dispatching.rig.worker.finishes.clear()
 
         launching = asyncio.create_task(central_tools.launch())
         await central_tools.memory.has_applied('submit_task')
+        dispatching.rig.worker.finishes.set()
         waiting = await dispatching.rig.journaled(lambda record: record.state is S.STAGED)
         undelivered = dispatching.reviews.artifacts.read_verdict(ROLE)
         release.set()
@@ -353,8 +356,10 @@ class TestAnAgentWithCentralTools:
     ) -> None:
         pool = dispatching.pool()
 
+        revoked = dispatching.roster(enabled=False, trust={**FULL_TRUST, 'prompts': False})
+
         def revoke(arguments: Any) -> dict[str, Any]:
-            pool.hosts = dispatching.roster(trust={})
+            pool.hosts = revoked
             return tool_result({'results': []})
 
         central_tools.memory.tool('search').answer = revoke
