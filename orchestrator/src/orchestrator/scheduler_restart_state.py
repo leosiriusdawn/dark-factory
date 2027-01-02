@@ -38,8 +38,8 @@ from orchestrator.restart_register import (
 ORCHESTRATOR = 'orchestrator/src/orchestrator/'
 
 PIN_PHASE = NotSchedulingState('held by one pin phase and dropped with it; no decision across phases reads it')
-HELD_KEY_INDEX = NotSchedulingState(
-    'a lookup view of ModuleLockTable._held, rewritten by the same call that writes it, so what a restart rebuilds there it rebuilds here')
+LOOKUP_VIEW = NotSchedulingState(
+    "a lookup view of a component's own state, rewritten by the same call that writes that state, so what a restart rebuilds there it rebuilds here")
 LAST_TICK_ANSWER = NotSchedulingState("the last tick's answer, which every tick resets before the run loop reads it")
 LAST_PASS_ROWS = NotSchedulingState(
     "compared with this pass's rows only to release parks this process installed, and a restarted process has installed none")
@@ -128,20 +128,22 @@ ENTRIES: Entries = (
         ELIGIBILITY, 'TestSeed::test_a_restarted_clock_reads_the_marker_and_the_seeded_stamps'))),
     *_held('eligibility_clock.py', 'EligibilityClockStore', ('db_path',), WIRED),
     *_held('eligibility_clock.py', 'FirstEligibleAlreadySeeded', ('project_root', 'seeded_at'), VALUE),
-    *_held('held_key_index.py', 'HeldKeyIndex', ('_at', '_below'), HELD_KEY_INDEX),
     *_held('hold_history.py', 'HoldHistory', ('_min_samples_source', '_stale_open_secs', '_window'), WIRED),
     *_held('hold_history.py', 'HoldHistory', ('_open', '_samples', '_seeded'), Rebuilt('lock acquire and release events in runs.db', RestartTest(
         SCENES, 'test_a_restarted_scheduler_predicts_holds_from_the_previous_run_s_lock_events'))),
     *_held('hold_report.py', 'HoldReportLimiter', ('_last',), OBSERVED),
+    *_held('lock_key_index.py', 'LockKeyIndex', ('_at', '_below'), LOOKUP_VIEW),
     *_held('lock_table.py', 'ModuleLockTable', ('_attempts', '_config', '_depends_on', '_on_held_change', '_wall_time_source'), WIRED),
     *_held('lock_table.py', 'ModuleLockTable', ('_limits',), CACHE),
     *_held('lock_table.py', 'ModuleLockTable', ('_held',), HELD_LOCKS),
-    *_held('lock_table.py', 'ModuleLockTable', ('_held_index',), COMPONENT),
+    *_held('lock_table.py', 'ModuleLockTable', ('_held_index', '_parks'), COMPONENT),
     *_held('lock_table.py', 'ModuleLockTable', ('_edges',), Restored("the stack-base ledger, at the task's next start", RestartTest(
         STARTS_ON_QUEUED_WORK, 'TestRow34RestartWhileWorking::test_a_lock_edge_is_rebuilt_on_the_holders_new_attempt'))),
-    *_held('lock_table.py', 'ModuleLockTable', ('_parked',), PARKS),
     *_held('lock_table.py', 'ModuleLockTable', ('_park_install_at',), PARK_AGE),
     *_held('park_refusal.py', 'ParkRefusalEpisodes', ('_episodes',), OBSERVED),
+    *_held('park_stacks.py', 'ParkStacks', ('_stacks',), PARKS),
+    *_held('park_stacks.py', 'ParkStacks', ('_arrivals', '_next_arrival', '_ranks'), LOOKUP_VIEW),
+    *_held('park_stacks.py', 'ParkStacks', ('_key_index',), COMPONENT),
     *_held('passed_over.py', 'PassedOverCounter', ('_counts',), PASSED_OVER),
     *_held('pin_journal.py', 'PinJournalProjector', ('_batch_limit', '_clock', '_prune_interval', '_retention'), WIRED),
     *_held('pin_journal.py', 'PinJournalProjector', ('_checkpoint_due', '_failures', '_last_prune', '_resolve_due'), OBSERVED),

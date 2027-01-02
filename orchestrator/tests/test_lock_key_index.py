@@ -1,4 +1,4 @@
-"""HeldKeyIndex finds exactly the tasks whose held keys conflict, by ``shared.locking.modules_conflict``."""
+"""LockKeyIndex finds exactly the members whose keys conflict, by ``shared.locking.modules_conflict``."""
 
 from __future__ import annotations
 
@@ -7,7 +7,7 @@ import random
 import pytest
 from shared.locking import modules_conflict
 
-from orchestrator.held_key_index import HeldKeyIndex
+from orchestrator.lock_key_index import LockKeyIndex
 
 NOTHING: frozenset[str] = frozenset()
 
@@ -36,7 +36,7 @@ def _next_keys(rng: random.Random, current: frozenset[str]) -> frozenset[str]:
 @pytest.mark.parametrize('seed', range(40))
 def test_the_index_agrees_with_modules_conflict_after_every_rewrite(seed: int) -> None:
     rng = random.Random(seed)
-    index = HeldKeyIndex()
+    index = LockKeyIndex()
     held: dict[str, frozenset[str]] = dict.fromkeys(_WALK_TASKS, NOTHING)
 
     for step in range(_WALK_STEPS):
@@ -50,7 +50,7 @@ def test_the_index_agrees_with_modules_conflict_after_every_rewrite(seed: int) -
             expected = {
                 holder for holder, keys in held.items() if any(modules_conflict(key, probe) for key in keys)
             }
-            assert index.holders_conflicting_with(probe) == expected, (
+            assert index.members_conflicting_with(probe) == expected, (
                 f'seed {seed} step {step} probe {probe!r}: held {held}'
             )
 
@@ -67,38 +67,38 @@ def test_the_index_agrees_with_modules_conflict_after_every_rewrite(seed: int) -
     pytest.param('a/b', 'a/c', False, id='siblings'),
 ])
 def test_a_named_pair(held_key: str, probe: str, conflicts: bool) -> None:
-    index = HeldKeyIndex()
+    index = LockKeyIndex()
     index.rewrite('holder', before=NOTHING, after=frozenset({held_key}))
 
-    assert index.holders_conflicting_with(probe) == ({'holder'} if conflicts else set())
+    assert index.members_conflicting_with(probe) == ({'holder'} if conflicts else set())
 
 
 def test_a_task_is_found_at_a_directory_until_it_drops_its_last_key_below_it() -> None:
     both, one = frozenset({'a/b/x.py', 'a/b/y.py'}), frozenset({'a/b/y.py'})
-    index = HeldKeyIndex()
+    index = LockKeyIndex()
     index.rewrite('holder', before=NOTHING, after=both)
 
     index.rewrite('holder', before=both, after=one)
-    assert index.holders_conflicting_with('a/b') == {'holder'}
+    assert index.members_conflicting_with('a/b') == {'holder'}
 
     index.rewrite('holder', before=one, after=NOTHING)
-    assert index.holders_conflicting_with('a/b') == set()
+    assert index.members_conflicting_with('a/b') == set()
 
 
 def test_one_of_two_holders_of_a_key_dropping_it_leaves_the_other() -> None:
     key = frozenset({'a/b'})
-    index = HeldKeyIndex()
+    index = LockKeyIndex()
     index.rewrite('leaver', before=NOTHING, after=key)
     index.rewrite('stayer', before=NOTHING, after=key)
 
     index.rewrite('leaver', before=key, after=NOTHING)
 
-    assert index.holders_conflicting_with('a/b') == {'stayer'}
-    assert index.holders_conflicting_with('a') == {'stayer'}
+    assert index.members_conflicting_with('a/b') == {'stayer'}
+    assert index.members_conflicting_with('a') == {'stayer'}
 
 
 def test_dropping_a_key_the_index_lacks_for_that_task_names_both() -> None:
-    index = HeldKeyIndex()
+    index = LockKeyIndex()
     index.rewrite('other', before=NOTHING, after=frozenset({'a/b'}))
 
     with pytest.raises(ValueError, match=r"'holder'.*'a/b'"):
@@ -111,11 +111,11 @@ _BOTH_DROPPED = frozenset({'a/b', 'x/y'})
 
 @pytest.mark.parametrize('held_key', sorted(_BOTH_DROPPED))
 def test_a_refused_rewrite_changes_nothing(held_key: str) -> None:
-    index = HeldKeyIndex()
+    index = LockKeyIndex()
     index.rewrite('holder', before=NOTHING, after=frozenset({held_key}))
 
     with pytest.raises(ValueError):
         index.rewrite('holder', before=_BOTH_DROPPED, after=frozenset({'z'}))
 
-    assert index.holders_conflicting_with(held_key) == {'holder'}
-    assert index.holders_conflicting_with('z') == set()
+    assert index.members_conflicting_with(held_key) == {'holder'}
+    assert index.members_conflicting_with('z') == set()

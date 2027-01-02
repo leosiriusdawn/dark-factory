@@ -7,7 +7,7 @@ Tests here cover:
   - prune_owners(predicate) owner-state GC
   - the pin reservation rank band (task 6040)
 
-Existing ModuleLockTable / hierarchical locking / conflicts tests remain in
+Existing ModuleLockTable / hierarchical locking tests remain in
 test_scheduler.py alongside TestModuleLockTable / TestHierarchicalLocking.
 """
 
@@ -24,10 +24,12 @@ from df_pytest_child_env import workspace_child_env
 from shared.locking import modules_conflict
 
 from orchestrator.config import PRIORITY_RANK, OrchestratorConfig
+from orchestrator.id_tie_break import id_tie_break
 from orchestrator.lock_table import AdditionalAcquisition, ModuleLockTable
 from orchestrator.pin_reservation import (
     Blocker,
     BlockerKind,
+    ParkPriority,
     PinOrder,
     ReservationSource,
     park_rank,
@@ -525,10 +527,10 @@ class TestHierarchicalPreemptionInvariants:
         strictly increase from the top (index -1) downward to the bottom
         (index 0).
         """
-        for m, stack in lt._parked.items():
+        for m, stack in lt.snapshot_park_stacks().items():
             for i in range(len(stack) - 1, 0, -1):
-                top_rank = stack[i][1]
-                below_rank = stack[i - 1][1]
+                top_rank = stack[i]['rank']
+                below_rank = stack[i - 1]['rank']
                 assert top_rank < below_rank, (
                     f"INV-3 violated on key {m!r}: "
                     f"entry[{i}] rank={top_rank} must be strictly less than "
@@ -609,13 +611,10 @@ class TestHierarchicalPreemptionInvariants:
         assert installed == ['backend']
 
         # 'backend/api' stack must be UNTOUCHED: Y still active top, X buried.
-        assert 'backend/api' in lt._parked, (
-            "'backend/api' key must still exist in _parked after hierarchical preempt"
-        )
-        assert lt._parked['backend/api'][-1][0] == 'Y', (
-            f"Y must remain the active top of 'backend/api'; "
-            f"got {lt._parked['backend/api'][-1][0]!r}. "
-            f"Exposing X as the active top is the re-key bug."
+        owners = [entry['owner'] for entry in lt.snapshot_park_stacks()['backend/api']]
+        assert owners == ['X', 'Y'], (
+            "Y must remain the active top of 'backend/api' with X beneath it; "
+            'exposing X as the active top is the re-key bug.'
         )
 
         # H can acquire 'backend' freely; Y (shadowed) cannot acquire 'backend/api'.
@@ -1039,6 +1038,117 @@ class TestConflictingHoldersFollowTheRule:
                 ) == walk.refused_by_the_rule(requester), (
                     f'seed {seed} step {step} requester {requester}: {walk.lt.snapshot_held_by_task()}'
                 )
+
+
+_PARK_OWNERS = ('1', '2', '3', '10', 'x')
+_PARK_PRIORITIES: tuple[ParkPriority, ...] = (*PRIORITY_RANK, PinOrder(1), PinOrder(2))
+
+#: ``snapshot_park_stacks()`` as ``{key: [(owner, rank), ...]}``, bottom to top.
+Stacks = dict[str, list[tuple[str, int]]]
+
+
+def _precedence(owner: str, rank: int) -> tuple[int, tuple[float, str]]:
+    return rank, id_tie_break(owner)
+
+
+def _foreign_tops(stacks: Stacks, requester: str, key: str) -> list[tuple[str, str, int]]:
+    """``(parked key, owner, rank)`` of each other owner's active park whose key conflicts with *key*."""
+    return [
+        (parked, *stack[-1]) for parked, stack in stacks.items()
+        if stack[-1][0] != requester and modules_conflict(parked, key)
+    ]
+
+
+def _ranks(stacks: Stacks, owner: str) -> dict[str, list[int]]:
+    """``{key: the owner's ranks there}`` for every stack holding *owner* at any level."""
+    found = {key: [rank for holder, rank in stack if holder == owner] for key, stack in stacks.items()}
+    return {key: ranks for key, ranks in found.items() if ranks}
+
+
+class _ParkWalk:
+    """A seeded random walk over every public operation that changes the park stacks.
+
+    The limit is 1 everywhere and nothing is held, so every park that
+    precedence names blocks.
+    """
+
+    def __init__(self, seed: int) -> None:
+        self.rng = random.Random(seed)
+        self.lt = ModuleLockTable(OrchestratorConfig(max_per_module=1, lock_depth=4))
+
+    def stacks(self) -> Stacks:
+        return {
+            key: [(entry['owner'], entry['rank']) for entry in stack]
+            for key, stack in self.lt.snapshot_park_stacks().items()
+        }
+
+    def remove_an_owner(self) -> None:
+        owner = self.rng.choice(_PARK_OWNERS)
+        source = self.rng.choice((None, ReservationSource.PIN, ReservationSource.FAIRNESS))
+        self.rng.choice((
+            lambda: self.lt.clear_parks_for(owner),
+            lambda: self.lt.force_clear(owner),
+            lambda: self.lt.prune_owners(lambda parked: parked == owner, source=source),
+        ))()
+
+    @staticmethod
+    def install_by_the_rule(
+        stacks: Stacks, owner: str, key: str, priority: ParkPriority,
+    ) -> tuple[list[str], list[tuple[str, list[str]]]]:
+        """What ``install_parks(owner, [key], priority)`` must answer on *stacks*."""
+        rank = park_rank(priority)
+        if min(_ranks(stacks, owner).get(key, [rank + 1])) <= rank:
+            return [], []
+        tops = _foreign_tops(stacks, owner, key)
+        if any(_precedence(top, top_rank) < _precedence(owner, rank) for _parked, top, top_rank in tops):
+            return [], []
+        shadowed: dict[str, list[str]] = {}
+        for parked, top, _rank in tops:
+            shadowed.setdefault(top, []).append(parked)
+        return [key], [(victim, sorted(keys)) for victim, keys in shadowed.items()]
+
+    @staticmethod
+    def blocking_by_the_rule(stacks: Stacks, requester: str, key: str) -> list[str]:
+        """What ``park_owners_blocking(requester, [key])`` must answer on *stacks*."""
+        own = [rank for ranks in _ranks(stacks, requester).values() for rank in ranks]
+        return sorted({
+            owner for _parked, owner, rank in _foreign_tops(stacks, requester, key)
+            if not own or _precedence(owner, rank) < _precedence(requester, min(own))
+        })
+
+
+class TestParksFollowTheRule:
+    """Parks block, shadow and count by ``modules_conflict`` and the park order, however the table finds them."""
+
+    @pytest.mark.parametrize('seed', range(20))
+    def test_every_answer_matches_the_stacks_after_every_operation(self, seed: int):
+        walk = _ParkWalk(seed)
+        for step in range(_RULE_STEPS):
+            before = walk.stacks()
+            where = f'seed {seed} step {step}'
+            if walk.rng.random() < 0.75:
+                owner, key = walk.rng.choice(_PARK_OWNERS), walk.rng.choice(_RULE_KEYS)
+                priority = walk.rng.choice(_PARK_PRIORITIES)
+                assert walk.lt.install_parks(owner, [key], priority) == walk.install_by_the_rule(
+                    before, owner, key, priority,
+                ), f'{where} install {owner} on {key} at {priority}: {before}'
+            else:
+                walk.remove_an_owner()
+
+            stacks = walk.stacks()
+            for owner in (*_PARK_OWNERS, 'never-parks'):
+                where_owner = f'{where} owner {owner}: {stacks}'
+                owned = _ranks(stacks, owner)
+                topped = [stack[-1][1] for stack in stacks.values() if stack[-1][0] == owner]
+                assert walk.lt.has_parks(owner) == bool(owned), where_owner
+                assert walk.lt.unparked_modules(owner, list(_RULE_KEYS)) == sorted(
+                    set(_RULE_KEYS) - owned.keys()
+                ), where_owner
+                assert walk.lt.top_park_rank(owner) == min(topped, default=None), where_owner
+                for key in _RULE_KEYS:
+                    assert walk.lt.park_owners_blocking(owner, [key]) == walk.blocking_by_the_rule(
+                        stacks, owner, key,
+                    ), f'{where_owner} key {key}'
 
 
 class TestTryAcquireAdmittedParks:
