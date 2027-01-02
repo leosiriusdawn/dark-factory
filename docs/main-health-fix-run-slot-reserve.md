@@ -184,7 +184,7 @@ What is written, and by whom:
   it has just filed, a half-filed one that reads back pending once its commit
   is re-run, or an adopted owner that is pending.
 - It never grants an in-progress, blocked, merge-deferred or hand-carried
-  owner. On those, `reserve_now` would be refused and consumed at once.
+  owner. On those, `reserve_now` would be refused and its flag cleared at once.
 - The grant goes through
   `orchestrator/src/orchestrator/scheduler.py::Scheduler.grant_main_health_fix_precedence`
   to `shared/src/shared/scheduler_overrides.py::OverrideStore.pin_main_health_fix`.
@@ -195,8 +195,12 @@ What is written, and by whom:
 Head insert: the fix takes pin_order `min(1, lowest other order)`, and every
 other pin of the project moves back one place, keeping its relative order.
 Among several fixes the newest is first. A fix already pinned keeps its place,
-and a re-grant only re-arms `reserve_now`, so the many adoptions a red main
-produces never churn the queue.
+so the many adoptions a red main produces never churn the queue.
+
+The `reserve_now` flag stays armed until the fix starts or may no longer hold
+parks, so its reservation survives an orchestrator restart (task 15761). A
+re-grant of a fix that is still armed changes nothing. Otherwise it arms the
+flag again.
 
 Ownership rules:
 
@@ -204,10 +208,10 @@ Ownership rules:
 - An operator's unpin of the fix stands. The owner's unpinned row is left as it
   is. Only `clear_task_priority_override(field='pinned')` leaves that row. The
   tool's default whole-row clear deletes it, so the next adoption of a
-  still-pending fix pins it at the head again. In the same way, an operator's
-  `field='reserve_now'` clear is re-armed at the next grant: the store cannot
-  tell it from the scheduler consuming the flag. To keep a fix off the head,
-  clear `pinned`.
+  still-pending fix pins it at the head again. An operator's
+  `field='reserve_now'` clear ends the reservation on the next pass, and the
+  next grant arms it again: the store cannot tell that clear from the
+  scheduler's own. To keep a fix off the head, clear `pinned`.
 - A starvation-watchdog row is taken over and its TTL dropped, so
   `clear_expired` cannot later remove the fix's pin.
 - A row of any other source raises `ValueError` and writes nothing. A new

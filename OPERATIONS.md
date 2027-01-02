@@ -2725,7 +2725,13 @@ is free.
 
 No skip earns a park (task 12326, Leo's ruling on gate task 10128): tier-ranked
 parks now come only from `reserve_now`, including a main-health fix's
-`reserve_now` pin, and those can produce this event.
+`reserve_now` pin, and those can produce this event. A `reserve_now`
+reservation survives an orchestrator restart (task 15761): its override row
+reads `reserve_now: true` for as long as it holds, and the first pass after the
+restart installs the parks again. It ends when the owner starts or may no
+longer hold parks. To end it yourself, call
+`clear_task_priority_override(project_root, task_id, field='reserve_now')`; the
+next pass releases the parks. An override TTL that passes does the same.
 
 ### Merging: the submit → poll protocol
 

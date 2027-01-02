@@ -1815,8 +1815,9 @@ class Scheduler:
         )
         # Public alias for shutdown-path callers (harness checkpoint) — read-only.
         self.override_store: OverrideStore | None = override_store
-        # Snapshot from the previous tick, used to diff-detect override changes
-        # and emit the priority_override_* / reserve_now_armed events. Pin
+        # Snapshot from the previous tick, used to diff-detect override changes:
+        # to emit the priority_override_* / reserve_now_armed events, and to
+        # release the parks of a withdrawn reserve_now row. Pin
         # events come from orchestrator/src/orchestrator/pin_journal.py::PinJournalProjector.
         self._prev_overrides_snapshot: dict[str, OverrideRow] = {}
         # Whether the snapshot has been seeded from the store on the first tick.
@@ -4221,7 +4222,10 @@ class Scheduler:
         )
 
     async def _settle_dispatch_pin(self, task_id: str) -> None:
-        """Record *task_id*'s dispatch cohort and release its watchdog pin; never raises."""
+        """Record *task_id*'s dispatch cohort, release its watchdog pin and end its armed reserve_now.
+
+        Never raises.
+        """
         store = self._override_store
         if store is None:
             return
@@ -4475,9 +4479,10 @@ class Scheduler:
         eligibility anchor and every watchdog fact: a later return to ``pending``
         starts a fresh eligibility age.  Releases its watchdog pin whether or
         not this process escalated it, so a pin a previous process left is
-        released too, and records the pin the task held as its dispatch cohort
-        (``OverrideStore.settle_dispatch``).  Called at BOTH dispatch sites, each
-        of which wraps it so a failure can NEVER abort a dispatch (PROPERTY 1).
+        released too, records the pin the task held as its dispatch cohort, and
+        ends its armed ``reserve_now`` (``OverrideStore.settle_dispatch``).
+        Called at BOTH dispatch sites, each of which wraps it so a failure can
+        NEVER abort a dispatch (PROPERTY 1).
         """
         self._eligibility.forget([task_id])
         self._watchdog_state.forget([task_id])
@@ -5730,8 +5735,7 @@ class Scheduler:
                         data={'previous_boost_tier': prev_boost},
                     )
 
-            # False→True only; True→False is reported as reserve_now_consumed /
-            # reserve_now_refused at the short-circuit.
+            # False→True only: a reservation's end is reported where it ends.
             prev_rn = prev_row.reserve_now if prev_row else False
             cur_rn = cur_row.reserve_now if cur_row else False
             if not prev_rn and cur_rn:
@@ -5756,7 +5760,8 @@ class Scheduler:
 
         For each drained task_id (dead owner):
           - force_clear + pop _skip_count
-          - emit reservation_force_evicted when modules is non-empty
+          - emit reservation_force_evicted and clear the owner's armed
+            reserve_now flag when modules is non-empty
           - emit reservation_restored for each newly-exposed shadow
         """
         if not self._park_eviction_store:
@@ -5790,6 +5795,7 @@ class Scheduler:
                     {'owner': task_id, 'modules': modules},
                     source=source,
                 )
+                self._disarm_reserve_now(task_id)
             self._emit_reservations_restored(restored)
 
     def _note_fm_read_failure(self) -> None:
@@ -6349,8 +6355,9 @@ class Scheduler:
         """Hygiene: drain queued operator force-evict requests.
 
         Reads: the same ctx fields as ``park_gc``, through the park-hold
-        predicate. Writes: none on ctx (mutates the park-eviction store +
-        lock table directly via ``_drain_park_eviction_requests``). Runs
+        predicate. Writes: none on ctx (mutates the park-eviction store,
+        the lock table and an evicted owner's stored ``reserve_now`` flag
+        via ``_drain_park_eviction_requests``). Runs
         immediately ahead of ``park_gc``, so an operator eviction emits
         reservation_force_evicted rather than being pre-empted by
         reservation_expired for the same owner. Always continues.
@@ -6364,11 +6371,12 @@ class Scheduler:
         Reads: ``ctx.status_map``, ``ctx.tasks_by_id``, ``ctx.external_cache``,
         ``ctx.external_resolver_failed``, ``ctx.delivered_check_cache``,
         ``ctx.terminal_dep_records``. Writes: none on ctx (mutates
-        ``self.lock_table``/``self._skip_count`` and emits
-        reservation_expired/reservation_restored events). Replaces the
+        ``self.lock_table``/``self._skip_count`` and the override store, and
+        emits reservation_expired/reservation_restored events). Replaces the
         wall-clock lease mechanic: every park whose owner fails the
         park-hold predicate (:meth:`_park_hold_refusal`) is expired now, and
-        the owner's skip count goes with it. Runs after
+        the owner's skip count and armed ``reserve_now`` flag go with it, so
+        ``override_snapshot_gc`` loads the row disarmed. Runs after
         ``external_dep_policy`` and ``delivered_check_gate``, so the
         dependency arm sees this tick's caches, and before ``reserve_now``
         and the dispatch loops, so none builds on a dead park. Always
@@ -6376,6 +6384,7 @@ class Scheduler:
         """
         for owner in self._expire_parks(partial(self._park_hold_refusal, ctx)):
             self._skip_count.pop(owner, None)
+            self._disarm_reserve_now(owner)
         return _CONTINUE
 
     def _park_hold_refusal(self, ctx: TickContext, owner: str) -> str | None:
@@ -7314,95 +7323,103 @@ class Scheduler:
             )
 
     async def _phase_reserve_now(self, ctx: TickContext) -> object:
-        """Snapshot pre-short-circuit overrides, then reserve-now.
+        """Install the parks of every armed ``reserve_now`` row, and release those of a withdrawn one.
+
+        The armed row is the reservation and its parks are derived from it, so
+        every pass installs them again: ``install_parks`` is idempotent per
+        owner, and the first pass after a restart rebuilds what the previous
+        process held.  The flag is cleared where the reservation ends: at
+        dispatch (``OverrideStore.settle_dispatch``), in :meth:`_phase_park_gc`,
+        in :meth:`_drain_park_eviction_requests`, and on a refusal below.  A
+        flag cleared by any other hand ends the reservation too
+        (:meth:`_release_withdrawn_reservations`).
 
         Reads: ``ctx.overrides``, the ctx fields the park-hold predicate
         (:meth:`_park_hold_refusal`) reads, and ``ctx.effective_priorities``
         (parks install at, or an owner's lower-tier park is raised to, the
-        effective tier).  Writes: ``ctx.overrides_for_diff`` (snapshot
-        BEFORE the short-circuit below), then mutates ``ctx.overrides`` in
-        place via the reserve-now short-circuit: every armed flag is
-        consumed this tick.  reserve_now installs parks only for an owner
-        the park-hold predicate accepts; any other owner is refused with
-        ``reserve_now_refused`` {reason} and nothing installs (esc-6040-7
-        D6, restoring task 1229's stated intent).  The parks then live as
-        long as that predicate holds.  Always continues.
+        effective tier).  Writes: ``ctx.overrides_for_diff`` (this pass's rows
+        before any refusal below), and a refused owner's row in
+        ``ctx.overrides``.  An owner that predicate refuses gets no parks: its
+        flag is cleared and ``reserve_now_refused`` {reason} says why
+        (esc-6040-7 D6).  A dispatched owner still read as pending gets no
+        parks, and is refused like any other owner once a pass reads its real
+        status.  Always continues.
         """
         ctx.overrides_for_diff = dict(ctx.overrides)
-        store = self._override_store
-        if store is None:
+        if self._override_store is None:
             return _CONTINUE
 
-        for rid, rrow in list(ctx.overrides.items()):
-            if not rrow.reserve_now:
+        self._release_withdrawn_reservations(ctx)
+        for rid, row in ctx.overrides_for_diff.items():
+            if not row.reserve_now:
                 continue
             refusal = self._park_hold_refusal(ctx, rid)
-            if refusal is not None:
-                self._consume_reserve_now(store, ctx, rid)
+            if refusal is None:
+                if rid not in self._dispatched:
+                    self._install_reserve_now_parks(ctx, rid)
+            elif self._disarm_reserve_now(rid):
+                ctx.overrides[rid] = replace(row, reserve_now=False)
                 if self.event_store:
                     self.event_store.emit(
                         EventType.reserve_now_refused,
                         task_id=rid,
                         data={'reason': refusal},
                     )
-                continue
-            r_task = ctx.tasks_by_id[rid]
-            r_modules = self._get_modules(r_task)
-            r_tier = ctx.tier_of(rid, r_task)
-            # Consume the flag BEFORE installing parks.  The opposite order
-            # risks a duplicate reserve_now_consumed event if the clear
-            # fails after a successful install, whereas a re-run install
-            # is harmless: ModuleLockTable.install_parks is idempotent per
-            # owner.
-            #
-            # In-process exceptions from install_parks are handled separately:
-            # the flag is restored via set_override so the next tick retries.
-            self._consume_reserve_now(store, ctx, rid)
-            try:
-                installed, _evicted = self.lock_table.install_parks(
-                    rid, r_modules, r_tier
-                )
-                if self.event_store and installed:
-                    self.event_store.emit(
-                        EventType.reserve_now_consumed,
-                        task_id=rid,
-                        data={'modules': installed, 'priority': r_tier},
-                    )
-            except Exception:
-                logger.warning(
-                    'reserve_now: install_parks failed for task %s; restoring reserve_now flag',
-                    rid,
-                    exc_info=True,
-                )
-                try:
-                    store.set_override(
-                        self._project_root, rid, reserve_now=True,
-                        actor=PinActor.ORCHESTRATOR,
-                    )
-                except Exception:
-                    # Restore failed — the store still holds the consumed
-                    # flag, and so does ctx.overrides, so the diff-layer
-                    # does not fabricate a spurious priority_override_cleared
-                    # event next tick.
-                    logger.warning(
-                        'reserve_now: failed to restore reserve_now flag for task %s',
-                        rid,
-                        exc_info=True,
-                    )
-                else:
-                    ctx.overrides[rid] = rrow
         return _CONTINUE
 
-    def _consume_reserve_now(self, store: OverrideStore, ctx: TickContext, rid: str) -> None:
-        """Clear *rid*'s stored reserve_now flag and mirror it in ``ctx.overrides``.
+    def _release_withdrawn_reservations(self, ctx: TickContext) -> None:
+        """Release the parks of each owner whose row was armed when the last pass ended and no longer is.
 
-        The in-memory mirror keeps this tick's diff-detection from re-emitting
-        for the consumed flag.
+        An operator cleared the flag or the row, or its TTL passed.  Only tier
+        parks go, so a pinned owner keeps its pin reservation.  An owner that
+        was dispatched or expired since has no parks left to release.
         """
-        store.clear_override(
-            self._project_root, rid, field='reserve_now', actor=PinActor.ORCHESTRATOR,
-        )
-        ctx.overrides[rid] = replace(ctx.overrides[rid], reserve_now=False)
+        withdrawn = {
+            tid for tid, row in self._prev_overrides_snapshot.items()
+            if row.reserve_now and not (tid in ctx.overrides and ctx.overrides[tid].reserve_now)
+        }
+        if withdrawn:
+            self._expire_parks(
+                lambda owner: 'reserve_now_withdrawn' if owner in withdrawn else None,
+                source=ReservationSource.FAIRNESS,
+            )
+
+    def _install_reserve_now_parks(self, ctx: TickContext, rid: str) -> None:
+        """Park all of *rid*'s modules at its effective tier; never raises.
+
+        A failed install needs no repair: the row still holds the reservation,
+        so the next pass tries again.
+        """
+        task = ctx.tasks_by_id[rid]
+        tier = ctx.tier_of(rid, task)
+        try:
+            installed, _shadowed = self.lock_table.install_parks(rid, self._get_modules(task), tier)
+        except Exception:
+            logger.warning(
+                'reserve_now: install_parks failed for task %s; the next pass retries', rid, exc_info=True,
+            )
+            return
+        if self.event_store and installed:
+            self.event_store.emit(
+                EventType.reserve_now_consumed,
+                task_id=rid,
+                data={'modules': installed, 'priority': tier},
+            )
+
+    def _disarm_reserve_now(self, task_id: str) -> bool:
+        """Clear *task_id*'s stored ``reserve_now`` flag, keeping the rest of its row; never raises.
+
+        Returns whether a row was there to clear.
+        """
+        if self._override_store is None:
+            return False
+        try:
+            return self._override_store.clear_override(
+                self._project_root, task_id, field='reserve_now', actor=PinActor.ORCHESTRATOR,
+            )
+        except Exception:
+            logger.warning('reserve_now: disarming %s raised', task_id, exc_info=True)
+            return False
 
     async def _phase_override_diff(self, ctx: TickContext) -> object:
         """Diff-detect boost and reserve-now override changes and emit events.
@@ -7410,10 +7427,9 @@ class Scheduler:
         Pin transitions are projected from the journal instead
         (:meth:`_project_pin_journal`).  Reads: ``ctx.overrides_for_diff``, ``ctx.overrides``. Writes: none
         on ctx (mutates ``self._prev_overrides_snapshot`` /
-        ``self._overrides_initialized``). Uses the pre-short-circuit
-        override snapshot (``ctx.overrides_for_diff``) so reserve_now
-        False→True transitions are visible even though the short-circuit
-        already cleared the flag in ``ctx.overrides``. Skips the diff on
+        ``self._overrides_initialized``). Uses the
+        snapshot ``reserve_now`` took first (``ctx.overrides_for_diff``), so an
+        arming it refused in this same pass is still reported. Skips the diff on
         the first tick after a scheduler restart (empty snapshot would
         emit spurious events for every pre-existing override) and seeds
         the snapshot so subsequent ticks diff correctly. Always continues.

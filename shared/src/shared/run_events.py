@@ -1065,7 +1065,8 @@ class EventType(StrEnum):
     reservation_installed = 'reservation_installed'
     reservation_install_blocked = 'reservation_install_blocked'
     # reservation_expired reasons: owner-state ones on scheduler.py::Scheduler._park_hold_refusal,
-    # pin-phase ones on pin_reservation.py::PinReleaseReason.
+    # pin-phase ones on pin_reservation.py::PinReleaseReason, and 'reserve_now_withdrawn'
+    # from scheduler.py::Scheduler._release_withdrawn_reservations.
     reservation_expired = 'reservation_expired'
     reservation_evicted = 'reservation_evicted'
     reservation_shadowed = 'reservation_shadowed'
@@ -1283,9 +1284,10 @@ class EventType(StrEnum):
     # cap-exhaustion event by Scheduler.trigger_retry_cap_exhausted.
     retry_cap_exhausted = 'retry_cap_exhausted'
 
-    # Reserve-now lifecycle — emitted when a reserve_now flag transitions
-    # False→True (armed) or when parks are installed for a reserve_now task
-    # and the flag is cleared (consumed).
+    # Reserve-now lifecycle.  reserve_now_armed: the flag went False→True.
+    # reserve_now_consumed: parks were newly installed for an armed row.  The
+    # flag stays set until the reservation ends (task 15761), so one arming can
+    # report it more than once, as on the reinstall after a restart.
     #
     # BREAKING RENAME (task 1230, commits 4d45eecd9b / deb8f426ab):
     # reserve_now_consumed replaced the former reserve-now short-circuit form
@@ -1302,7 +1304,7 @@ class EventType(StrEnum):
     # Downstream consumers outside this repo must migrate; see CHANGELOG.md.
     # reserve_now_refused (task 6518): producer
     # scheduler.py::Scheduler._phase_reserve_now, when the owner fails the
-    # park-hold predicate; the flag is consumed and nothing installs.  Data
+    # park-hold predicate; the flag is cleared and nothing installs.  Data
     # {reason}, in the owner-state reservation_expired vocabulary documented
     # on scheduler.py::Scheduler._park_hold_refusal.
     reserve_now_armed = 'reserve_now_armed'

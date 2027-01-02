@@ -506,7 +506,7 @@ class TestPolicySelectionPrepPhases:
         assert 'tasks_read_at is unset' in str(exc_info[1])
 
     @pytest.mark.asyncio
-    async def test_phase_reserve_now_installs_parks_and_clears_flag(self, schedulers: Schedulers, tmp_path):
+    async def test_phase_reserve_now_installs_parks_and_keeps_flag(self, schedulers: Schedulers, tmp_path):
         config = OrchestratorConfig(max_per_module=1)
         store = OverrideStore(tmp_path / 'o.db')
         scheduler = schedulers.own(Scheduler(config, override_store=store))
@@ -532,14 +532,10 @@ class TestPolicySelectionPrepPhases:
         result = await scheduler._phase_reserve_now(ctx)
 
         assert result is _CONTINUE
-        # ctx.overrides_for_diff is snapshotted BEFORE the short-circuit, so it
-        # still shows the pre-consumption reserve_now=True (needed so
-        # _phase_override_diff can still see the False→True transition).
         assert ctx.overrides_for_diff['A'].reserve_now is True
-        # ctx.overrides is rewritten in place once the flag is consumed.
-        assert ctx.overrides['A'].reserve_now is False
-        # The durable store's flag is cleared too.
-        assert store.get_overrides('/proj')['A'].reserve_now is False
+        # The armed row is the reservation, so it outlives the install.
+        assert ctx.overrides['A'].reserve_now is True
+        assert store.get_overrides('/proj')['A'].reserve_now is True
         # Parks were eagerly installed on A's modules.
         assert scheduler.lock_table.has_parks('A')
 

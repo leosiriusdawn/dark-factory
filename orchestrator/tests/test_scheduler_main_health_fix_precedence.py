@@ -93,7 +93,7 @@ async def test_reserve_now_parks_the_fix_on_its_first_tick(schedulers: Scheduler
     assert [d['modules'] for d in event_data_for(w.store, 'reserve_now_consumed', 'F')] == [
         ['f.py'],
     ]
-    assert w.overrides.get_overrides(w.root)['F'].reserve_now is False
+    assert w.overrides.get_overrides(w.root)['F'].reserve_now is True
 
 
 @pytest.mark.asyncio
