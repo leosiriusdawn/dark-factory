@@ -31,7 +31,7 @@ from orchestrator.verify_cache.units.filing import (
 )
 from orchestrator.verify_cache.units.store import TestUnitStore
 
-pytestmark = [pytest.mark.medium, pytest.mark.asyncio]
+pytestmark = [pytest.mark.medium, pytest.mark.asyncio, pytest.mark.usefixtures('loop_clock_held')]
 
 K = docs.DivergenceKind
 _UNIT = rust_unit('beam::cantilever')
