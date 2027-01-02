@@ -8911,8 +8911,29 @@ per verify role. Each is its own green-tier reload leaf, so
 The `units_*` keys belong to the test-unit cache
 ([`plans/verify-result-cache-prd-a8-recorded-runs.md`](plans/verify-result-cache-prd-a8-recorded-runs.md)),
 one switch per class of test unit: `auto` lets the registry's class state decide
-how far that class acts, whatever the role modes say, and `off` forbids it. The
-last two keys do nothing until later A8 leaves act on them. The role modes mean:
+how far that class acts, whatever the role modes say, and `off` forbids it.
+`units_spot_check_share` does nothing until a later A8 leaf acts on it.
+
+`units_offline_recording` lists the classes that are too expensive to trace in a
+verify. Their units run untraced in every verify, and are recorded by an
+offline-lane command instead, which the project adds to
+`git.offline_lane_commands`:
+
+```yaml
+- name: verify-units-record-infra
+  command: 'PROJECT_ROOT="$PWD" uv run --project orchestrator orchestrator verify-cache units record --class infra --config dark-factory-orchestrator.yaml -- <the command that runs the infra units>'
+  names_tests: false
+```
+
+Do not set `DF_VERIFY_CACHE=off` on it, as the audit's entry does: it would then
+record nothing. It exits 0 when it recorded, also when a unit failed; 77 (no
+verdict) when there was nothing to do, because the class is off or not listed or
+the cache is off by rule; and 1 when it was to record and could not, which its
+printed lines explain. The project command's own output is in
+`data/orchestrator/verify_units/offline-<class>.log` of the main checkout,
+replaced at each run.
+
+The role modes mean:
 
 - `off`: no decision, no recording.
 - `log`: every unit still runs and its green is recorded; a unit whose key
