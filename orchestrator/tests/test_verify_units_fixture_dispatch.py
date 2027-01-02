@@ -1,9 +1,10 @@
 """The test-unit cache end to end in a local verify (A8 D1, the user-observable signal): the dispatcher
 builds the real client from this checkout, hands the fixture project's verify a session through
 run_scoped_verification, counts the session on the workflow_verify row, and admits its recordings
-citing that row. A second verify of the unchanged tree would replay every unit it recorded; with the
-class on, a third leaves every program out and replays every unit, and its leg rests on the replays,
-so no module or tree green follows (A8.8 row 30). Each verify is a new attempt of one task, as the
+citing that row. A second verify of the unchanged tree would replay every unit it recorded, and compares
+every program it built with its recording; with the class on, a third leaves every program out, its row
+names them (A8 G, the user-observable signal), and its leg rests on the replays, so no module or tree
+green follows (A8.8 row 30). Each verify is a new attempt of one task, as the
 task workflow runs them, and gives its leg command fresh PYTEST_DEBUG_TEMPROOT,
 REIFY_VERIFY_EVENT_LOG and DF_VERIFY_TEST_COUNTS values, so these pass only while no unit's command
 or launch compares them.
@@ -12,6 +13,9 @@ A test whose input the tracer cannot see is run again when it fails, called a mi
 verify's row, evicted and pinned, and `verify-cache units status` shows the pin (A8 E1, the
 user-observable signal). One task is filed for it, into dark-factory, and the pin holds it (A8 E2, the
 user-observable signal).
+
+A program whose content changes by something its inputs do not name is a wrong build: pinned, and filed
+with the project (A8 G).
 
 The first verify also runs the host's canary. A merge verify that meets the last conditions turns the
 class on, and Leo gets one record of it (A8 E3, the user-observable signal). `units status` prints what the
@@ -92,7 +96,7 @@ class _Dispatcher:
         self._attempts = 0
         temp = base / 'tmp'
         temp.mkdir()
-        self._verify_env = {'TMPDIR': str(temp), 'CARGO_TARGET_DIR': str(base / 'target')}
+        self.verify_env = {'TMPDIR': str(temp), 'CARGO_TARGET_DIR': str(base / 'target')}
         self.project_root = base / 'dispatcher'
         self.project_root.mkdir()
         self.access = CacheAccess.on_dispatcher(
@@ -110,7 +114,7 @@ class _Dispatcher:
         config = OrchestratorConfig(
             project_root=self.checkout, verify_cold_preprovision_command='', verify_cache=_RUST_AUTO,
             test_command='python3 verify.py', lint_command='', type_check_command='',
-            verify_env=self._verify_env, verify_command_timeout_secs=VERIFY_TIMEOUT_SECONDS,
+            verify_env=self.verify_env, verify_command_timeout_secs=VERIFY_TIMEOUT_SECONDS,
             verify_cold_command_timeout_secs=VERIFY_TIMEOUT_SECONDS,
         )
         return await run_scoped_verification(
@@ -170,6 +174,7 @@ async def test_a_local_verify_records_the_fixture_then_would_replay_it_then_repl
     assert fields['would_replay'] == len(_RUST_UNITS), fields
     assert fields['would_replay'] + sum(fields['ran_because'].values()) == len(_RUST_UNITS), fields
     assert fields['deployed_sha'] == DEPLOYED.sha
+    assert (fields['contents_checked'], fields['programs_left_out']) == (len(FIXTURE_TESTS), []), fields
 
     await dispatcher.units.store.write_class_record(class_record(docs.TestUnitClass.RUST, docs.ClassState.ON))
     third = await dispatcher.verify()
@@ -177,6 +182,8 @@ async def test_a_local_verify_records_the_fixture_then_would_replay_it_then_repl
     third_id, fields = await dispatcher.recorded(third)
     assert fields['replayed'] == len(_RUST_UNITS), fields
     assert sorted(entry.program for entry in _begin_answer(third).left_out) == sorted(FIXTURE_TESTS)
+    assert fields['programs_left_out'] == sorted(FIXTURE_TESTS), fields
+    assert (fields['programs_built'], fields['contents_checked']) == (0, 0), fields
     assert fields['no_verdict'] is None, fields
     assert third.cache_record is not None, 'the verify did not join the A7 cache'
     legs = {leg_run.unit_id: leg_run.leg for leg_run in third.cache_record.legs}
@@ -269,6 +276,58 @@ async def _a_missed_input_is_filed_once(dispatcher: _Dispatcher, tasks: FakeTask
     _, fields = await dispatcher.recorded(third)
     assert fields['ran_because'] == {docs.DecisionReason.PINNED.value: 1}, fields
     assert fields['divergences'] == {}, fields
+    assert len(tasks.created_tasks()) == 1
+
+
+_STAMPED_PROGRAM = 'fixture-core::stamped@debug'
+_STAMP = 'DF_FIXTURE_STAMP'
+#: A test program that holds the value a variable had when it was built, which its inputs do not name.
+_STAMPED = MappingProxyType({
+    'crates/core/tests/stamped.rs': f"""#[test]
+fn says_its_stamp() {{
+    println!("{{:?}}", option_env!("{_STAMP}"));
+}}
+""",
+})
+
+
+@pytest.mark.host
+@pytest.mark.asyncio
+async def test_a_wrong_build_is_counted_on_the_row_pinned_filed_once_with_the_project_and_checked_from_then_on(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv(KNOWN_PROJECT_ROOTS_ENV, str(tmp_path / 'dark-factory'))
+    tasks = FakeTaskServer()
+    with tasks.serve() as server:
+        await _a_wrong_build_is_filed_once(_Dispatcher(tmp_path, _STAMPED, server.url), tasks)
+
+
+async def _a_wrong_build_is_filed_once(dispatcher: _Dispatcher, tasks: FakeTaskServer) -> None:
+    first = await dispatcher.verify()
+    assert first.passed, first.summary
+    _, fields = await dispatcher.recorded(first)
+    assert (fields['builds'], fields['contents_checked']) == (len(FIXTURE_TESTS) + 1, 0), fields
+    dispatcher.verify_env[_STAMP] = 'another build'
+
+    second = await dispatcher.verify()
+    assert second.passed, second.summary
+    _, fields = await dispatcher.recorded(second)
+    assert fields['divergences'] == {docs.DivergenceKind.WRONG_BUILD.value: 1}, fields
+    assert (fields['contents_checked'], fields['no_verdict']) == (len(FIXTURE_TESTS) + 1, None), fields
+
+    [task] = tasks.created_tasks()
+    assert _STAMPED_PROGRAM in task['description'] and 'came out as' in task['description'], task
+    shown = await _units(dispatcher, 'status')
+    pinned = f'pin program {_STAMPED_PROGRAM}: wrong_build, task dispatcher#{task["id"]}'
+    assert any(line.startswith(pinned) for line in shown), shown
+
+    third = await dispatcher.verify()
+    assert third.passed, third.summary
+    _, fields = await dispatcher.recorded(third)
+    assert (fields['divergences'], fields['contents_checked']) == ({}, len(FIXTURE_TESTS) + 1), fields
+    assert fields['ran_because'] == {docs.DecisionReason.PINNED.value: 1}, fields
+    [pin] = await dispatcher.units.store.pins()
+    assert pin.history.held_at is not None, pin
     assert len(tasks.created_tasks()) == 1
 
 
