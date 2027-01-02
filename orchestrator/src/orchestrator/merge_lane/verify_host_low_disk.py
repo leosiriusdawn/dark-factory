@@ -3,7 +3,7 @@
 A remote verify host whose verify worktree volume reads below its runner's
 floor (``min_free_disk_gib``) is benched in design D6's 'disk' class by
 ``merge_lane/host_quarantine.py::HostQuarantine``.  The bench decides when
-this alarm is due (``types.py::escalation_policy`` gives it 'timed': only
+this alarm is due (``host_health.py::escalation_policy`` gives it 'timed': only
 after ``verify_host_low_disk_escalate_after_secs`` below the floor; or
 'immediate' for a sticky bench, one benched again after a floor-0 readmission); this
 module files it, at most one open L1 per host, and resolves it when the host
@@ -20,13 +20,13 @@ from typing import TYPE_CHECKING, Any
 from escalation.categories import EscalationCategory
 from escalation.models import Escalation
 
+from orchestrator.merge_lane.host_health import HostUnavailability, RecoveryEvidence
 from orchestrator.merge_lane.liveness import (
     _close_bench_alarm,
     _duration_text,
     _first_line,
     _resolve_pending_alarm,
 )
-from orchestrator.merge_lane.types import RecoveryEvidence, _HostUnavailability
 
 if TYPE_CHECKING:
     from orchestrator.verify_runner import SshHealthProbe
@@ -50,7 +50,7 @@ def _ssh_target_text(host: str, probe: SshHealthProbe | None) -> str:
     return probe.ssh_target
 
 
-def _summary(host: str, entry: _HostUnavailability, duration: str) -> str:
+def _summary(host: str, entry: HostUnavailability, duration: str) -> str:
     if entry.sticky:
         return (
             f'Remote verify host {host!r} benched for disk again after a floor-0 '
@@ -62,7 +62,7 @@ def _summary(host: str, entry: _HostUnavailability, duration: str) -> str:
     )
 
 
-def _recovery_text(host: str, entry: _HostUnavailability) -> str:
+def _recovery_text(host: str, entry: HostUnavailability) -> str:
     if entry.sticky:
         return (
             f'STICKY: {host!r} was re-admitted on a disk reading against a floor of 0, '
@@ -80,7 +80,7 @@ def _recovery_text(host: str, entry: _HostUnavailability) -> str:
     )
 
 
-def _unreached_text(entry: _HostUnavailability) -> str:
+def _unreached_text(entry: HostUnavailability) -> str:
     if entry.unreached_since is None:
         return ''
     return (
@@ -90,7 +90,7 @@ def _unreached_text(entry: _HostUnavailability) -> str:
     )
 
 
-def _suggested_action(host: str, entry: _HostUnavailability) -> str:
+def _suggested_action(host: str, entry: HostUnavailability) -> str:
     if entry.sticky:
         return (
             f"Free space on {host!r}'s verify worktree volume, and give its runner a "
@@ -107,7 +107,7 @@ def _suggested_action(host: str, entry: _HostUnavailability) -> str:
 def alarm_verify_host_low_disk(
     escalation_queue: Any,
     host: str,
-    entry: _HostUnavailability,
+    entry: HostUnavailability,
     *,
     probe: SshHealthProbe | None,
     duration_s: float,

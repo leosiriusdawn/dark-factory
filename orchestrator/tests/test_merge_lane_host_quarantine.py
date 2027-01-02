@@ -31,8 +31,8 @@ from orchestrator.config import OrchestratorConfig, VerifyRunnerConfig
 from orchestrator.env_probe_seam import EnvProbeSeam
 from orchestrator.event_store import EventStore, EventType
 from orchestrator.host_disk import HostDiskReading
+from orchestrator.merge_lane.host_health import BenchKind, RecoveryEvidence
 from orchestrator.merge_lane.host_quarantine import HostQuarantine
-from orchestrator.merge_lane.types import BenchKind, RecoveryEvidence
 from orchestrator.merge_verify_facts import RunnerReason
 from orchestrator.remote_gate import ReapStamp, RunnerUnavailableKind
 from orchestrator.verify_host_policy import LocalLastResort

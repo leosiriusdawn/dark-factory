@@ -42,6 +42,7 @@ from orchestrator.merge_lane.dispatch_ports import (
     VerifyRetryBudgets,
 )
 from orchestrator.merge_lane.halt import HaltState
+from orchestrator.merge_lane.host_health import remote_dispatch_live
 from orchestrator.merge_lane.known_red import MainRedRelease
 from orchestrator.merge_lane.known_red_pass import KnownRedVerdict
 from orchestrator.merge_lane.known_red_pass import verdict_of as known_red_verdict_of
@@ -71,7 +72,6 @@ from orchestrator.merge_lane.types import (
     RealMergeItem,
     VerifyBaseFacts,
     VerifyWorktreeHandle,
-    remote_dispatch_live,
 )
 from orchestrator.merge_lane.verify_cancellation import VerifyCancel, VerifyCancelCause
 from orchestrator.merge_lane.vouching_verdict import Vouch, VouchingVerdict

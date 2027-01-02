@@ -41,12 +41,12 @@ from shared.proc_group import cpu_ticks_under_path
 
 from orchestrator.event_store import EventType
 from orchestrator.git_ops import PERSISTENT_MERGE_WORKTREE_NAME, GitOps, WorktreeKind
-from orchestrator.merge_lane.types import (
-    MergeRequest,
+from orchestrator.merge_lane.host_health import (
+    HostUnavailability,
     QuarantineClass,
     RecoveryEvidence,
-    _HostUnavailability,
 )
+from orchestrator.merge_lane.types import MergeRequest
 from orchestrator.remote_gate import SHIM_REMEDY, shim_suspected
 
 if TYPE_CHECKING:
@@ -722,7 +722,7 @@ def _emit_verify_host_unreachable(
 def _alarm_verify_host_not_admitted(
     escalation_queue: Any,
     host: str,
-    entry: _HostUnavailability,
+    entry: HostUnavailability,
     *,
     duration_s: float,
     probe: SshHealthProbe | None,
@@ -829,7 +829,7 @@ def _first_line(text: str, limit: int = 300) -> str:
     return line if len(line) <= limit else f'{line[:limit]}…'
 
 
-def _skew_recovery_text(host: str, entry: _HostUnavailability) -> str:
+def _skew_recovery_text(host: str, entry: HostUnavailability) -> str:
     if entry.sticky:
         return (
             f'STICKY: {host!r} failed a second time on this deployed sha after a '
@@ -848,7 +848,7 @@ def _skew_recovery_text(host: str, entry: _HostUnavailability) -> str:
 def _alarm_verify_host_skew(
     escalation_queue: Any,
     host: str,
-    entry: _HostUnavailability,
+    entry: HostUnavailability,
     *,
     code_sha: str | None,
     duration_s: float,

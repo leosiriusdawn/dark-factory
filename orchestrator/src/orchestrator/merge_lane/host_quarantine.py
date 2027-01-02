@@ -35,6 +35,15 @@ from orchestrator.deployed_sha import DeployedSha, resolve_code_checkout
 from orchestrator.event_store import EventStore, EventType
 from orchestrator.host_disk import HostDiskReading
 from orchestrator.merge_lane.gate_reaper_watch import GateReaperWatch, gate_reaper_stale_sentinel
+from orchestrator.merge_lane.host_health import (
+    UNTRACKED_HOST_WIRE,
+    BenchKind,
+    HostUnavailability,
+    QuarantineClass,
+    RecoveryEvidence,
+    quarantine_class,
+    replaces_bench,
+)
 from orchestrator.merge_lane.liveness import (
     _alarm_verify_host_not_admitted,
     _alarm_verify_host_skew,
@@ -45,15 +54,6 @@ from orchestrator.merge_lane.liveness import (
     resolve_bench_alarms_on_retire,
 )
 from orchestrator.merge_lane.ports import ClockPort
-from orchestrator.merge_lane.types import (
-    UNTRACKED_HOST_WIRE,
-    BenchKind,
-    QuarantineClass,
-    RecoveryEvidence,
-    _HostUnavailability,
-    quarantine_class,
-    replaces_bench,
-)
 from orchestrator.merge_lane.verify_host_low_disk import (
     alarm_verify_host_low_disk,
     clear_verify_host_low_disk,
@@ -102,7 +102,7 @@ class _DivergenceBench:
         """This bench as the heartbeat ``hosts`` block shows it, aged against *now*.
 
         The keys are :data:`UNTRACKED_HOST_WIRE`'s, as
-        ``merge_lane/types.py::_HostUnavailability.to_wire``'s are; a divergence
+        ``merge_lane/host_health.py::HostUnavailability.to_wire``'s are; a divergence
         bench has no streak, kind, stickiness or gate identity.
         """
         return {
@@ -207,7 +207,7 @@ class HostQuarantine:
         # Used by _record_runner_unavailable / _record_runner_recovered to fire
         # a dedup'd escalation and auto-reprobe on recovery.  None-safe at call
         # sites: only populated when remote runners are configured.
-        self._runner_unavailable: dict[str, _HostUnavailability] = {}
+        self._runner_unavailable: dict[str, HostUnavailability] = {}
         # Alarm thresholds (copies of config knobs set by adopt_config;
         # defaults keep bare-worker tests green).
         self._unreachable_escalate_after_n: int = 3
@@ -496,7 +496,7 @@ class HostQuarantine:
         """Every host out of the verify pool, for any reason."""
         return frozenset(self._runner_quarantine)
 
-    def unavailability(self, name: str) -> _HostUnavailability | None:
+    def unavailability(self, name: str) -> HostUnavailability | None:
         """A copy of *name*'s open RunnerUnavailable episode, or None when it has none."""
         entry = self._runner_unavailable.get(name)
         return None if entry is None else copy.copy(entry)
@@ -513,7 +513,7 @@ class HostQuarantine:
     ) -> bool:
         """Record one RunnerUnavailable of *kind* for *host* and return whether to escalate.
 
-        Creates a new ``_HostUnavailability`` entry on the first call, then
+        Creates a new ``HostUnavailability`` entry on the first call, then
         increments ``streak`` on each subsequent call.  ``first_unavailable_at``
         is fixed to the first-call timestamp so duration can be computed later.
 
@@ -524,13 +524,13 @@ class HostQuarantine:
         (:meth:`_open_skew_bench`), and see :meth:`_open_disk_bench`.
 
         Returns whether the caller should alarm (:meth:`_alarm_due`): the entry's
-        :meth:`_HostUnavailability.alarm_due` against this lane's streak and
+        :meth:`HostUnavailability.alarm_due` against this lane's streak and
         time thresholds, the same predicate the reprobe sweep re-asserts
         (task 5290).  The alarm helpers' ``has_open_l1`` dedup prevents
         re-submitting.
         """
         entry = self._runner_unavailable.setdefault(
-            host, _HostUnavailability(streak=0, first_unavailable_at=now, reason=reason),
+            host, HostUnavailability(streak=0, first_unavailable_at=now, reason=reason),
         )
         entry.streak += 1
         if replaces_bench(kind, entry.kind):
@@ -540,14 +540,14 @@ class HostQuarantine:
         return self._alarm_due(entry, now)
 
     def _open_bench_class(
-        self, host: str, entry: _HostUnavailability, bench_class: QuarantineClass,
+        self, host: str, entry: HostUnavailability, bench_class: QuarantineClass,
     ) -> None:
         if bench_class == 'skew':
             self._open_skew_bench(host, entry)
         elif bench_class == 'disk':
             self._open_disk_bench(host, entry)
 
-    def _alarm_due(self, entry: _HostUnavailability, now: float) -> bool:
+    def _alarm_due(self, entry: HostUnavailability, now: float) -> bool:
         """Whether *entry*'s bench warrants an open L1 now, on this lane's thresholds.
 
         The streak ladder is the unreachable one; the time threshold is the
@@ -561,7 +561,7 @@ class HostQuarantine:
             now, after_n=self._unreachable_escalate_after_n, after_secs=after_secs,
         )
 
-    def _open_skew_bench(self, host: str, entry: _HostUnavailability) -> None:
+    def _open_skew_bench(self, host: str, entry: HostUnavailability) -> None:
         """Count a new skew bench of *host* on this deployed sha; the second is sticky.
 
         Every bench after the first follows a passing probe (a readmit is what
@@ -573,7 +573,7 @@ class HostQuarantine:
         self._skew_benches[key] = self._skew_benches.get(key, 0) + 1
         entry.sticky = self._skew_benches[key] >= 2
 
-    def _open_disk_bench(self, host: str, entry: _HostUnavailability) -> None:
+    def _open_disk_bench(self, host: str, entry: HostUnavailability) -> None:
         """Make a new disk bench of *host* sticky if it passed a floor-0 disk probe on this deployed sha.
 
         With no floor the disk reprobe measures nothing and re-admits on its
@@ -729,7 +729,7 @@ class HostQuarantine:
     def _deployed_code_sha(self) -> str | None:
         return self._deployed_sha.sha if self._deployed_sha is not None else None
 
-    def _emit_skew_bench(self, host: str, entry: _HostUnavailability) -> None:
+    def _emit_skew_bench(self, host: str, entry: HostUnavailability) -> None:
         event_store = self._event_store()
         if event_store is None:
             return
@@ -739,7 +739,7 @@ class HostQuarantine:
             'identity': entry.identity.to_wire() if entry.identity is not None else None,
         })
 
-    def _alarm_host(self, host: str, entry: _HostUnavailability, duration_s: float) -> None:
+    def _alarm_host(self, host: str, entry: HostUnavailability, duration_s: float) -> None:
         """File the dedup'd L1 for *host*'s bench, in its quarantine class's category."""
         bench_class = quarantine_class(entry.kind)
         if bench_class == 'admission':
@@ -1078,7 +1078,7 @@ class HostQuarantine:
            :meth:`readmit_host` resets the tracker and resolves the alarms on
            the evidence the probe named.
         3. **On failure** (host still unreachable): re-asserts the alarm while
-           :meth:`_HostUnavailability.alarm_due` holds (dedup'd via
+           :meth:`HostUnavailability.alarm_due` holds (dedup'd via
            ``has_open_l1``), so a resolve issued while the host still fails its
            probe — on an occupancy read, say — is re-opened on the next sweep:
            recovery is a measurement (the probe), never a proxy (task 5290).
@@ -1158,7 +1158,7 @@ class HostQuarantine:
             )
 
     async def _reprobe_host(
-        self, allocator: HostAllocator, name: str, entry: _HostUnavailability, now: float,
+        self, allocator: HostAllocator, name: str, entry: HostUnavailability, now: float,
     ) -> None:
         downtime_s = now - entry.first_unavailable_at
         runner = allocator.remote_runner(name)
@@ -1188,7 +1188,7 @@ class HostQuarantine:
             self._note_host_still_out(name, entry, now)
 
     async def _readmit_if_battery_allows(
-        self, allocator: HostAllocator, name: str, entry: _HostUnavailability, runner: Any,
+        self, allocator: HostAllocator, name: str, entry: HostUnavailability, runner: Any,
         now: float, evidence: RecoveryEvidence,
     ) -> None:
         """Readmit a host whose probe passed, unless its battery has not recharged (task 9050).
@@ -1221,7 +1221,7 @@ class HostQuarantine:
             self.quarantine_unreachable(name, refusal, now, kind='power')
         self._note_host_still_out(name, self._runner_unavailable[name], now)
 
-    def _hold_for_unresolved_cancel(self, name: str, entry: _HostUnavailability, now: float) -> None:
+    def _hold_for_unresolved_cancel(self, name: str, entry: HostUnavailability, now: float) -> None:
         """Keep *name* out in class 'admission', whatever benched it, until its cancelled verify has ended."""
         refusal = _ReadmitRefusal.CANCEL_UNRESOLVED.value
         logger.info('reprobe: host %r stays benched: %s', name, refusal)
@@ -1314,7 +1314,7 @@ class HostQuarantine:
         )
         return None
 
-    def _disk_entry(self, name: str) -> _HostUnavailability | None:
+    def _disk_entry(self, name: str) -> HostUnavailability | None:
         """*name*'s tracker entry if it is still a disk bench after the probe's awaits, else None."""
         entry = self._runner_unavailable.get(name)
         return entry if entry is not None and quarantine_class(entry.kind) == 'disk' else None
@@ -1334,7 +1334,7 @@ class HostQuarantine:
             entry.unreached_since = None
 
     async def _readmit_benched_host(
-        self, allocator: HostAllocator, name: str, entry: _HostUnavailability | None, runner: Any,
+        self, allocator: HostAllocator, name: str, entry: HostUnavailability | None, runner: Any,
         now: float, *, evidence: RecoveryEvidence,
     ) -> _ReadmitRefusal | None:
         """Re-admit *name* on *evidence* unless a verify whose cancel failed may still run there.
@@ -1379,7 +1379,7 @@ class HostQuarantine:
         )
         return False
 
-    def _note_host_still_out(self, name: str, entry: _HostUnavailability, now: float) -> None:
+    def _note_host_still_out(self, name: str, entry: HostUnavailability, now: float) -> None:
         """Log a failed reprobe (rate-limited) and re-assert the alarm while it is due."""
         downtime_s = now - entry.first_unavailable_at
         # Rate-limited (task 3043 amend): this is the one record that repeats
@@ -1596,13 +1596,13 @@ async def _admission_refusal_if_reached(gate: HostPowerGate, name: str, runner: 
         return None
 
 
-def _note_power_read_unreached(entry: _HostUnavailability, exc: RunnerUnavailable, now: float) -> None:
+def _note_power_read_unreached(entry: HostUnavailability, exc: RunnerUnavailable, now: float) -> None:
     """Make a power bench's reason say the host is unreachable, and since when; other kinds keep theirs."""
     if quarantine_class(entry.kind) == 'power':
         _note_probe_unreached(entry, str(exc), now, last='last reading')
 
 
-def _note_probe_unreached(entry: _HostUnavailability, cause: str, now: float, *, last: str) -> None:
+def _note_probe_unreached(entry: HostUnavailability, cause: str, now: float, *, last: str) -> None:
     """Make a bench's reason say the host is unreachable (for *cause*), and since when.
 
     Once per spell: the reason keeps its earlier text after *last*, and

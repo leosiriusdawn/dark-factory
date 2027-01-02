@@ -38,8 +38,8 @@ from orchestrator.config import GitConfig, OrchestratorConfig, VerifyRunnerConfi
 from orchestrator.deployed_sha import DeployedSha
 from orchestrator.event_store import EventStore
 from orchestrator.merge_halt_escalation import MERGE_HALT_CATEGORIES
+from orchestrator.merge_lane.host_health import RecoveryEvidence
 from orchestrator.merge_lane.host_quarantine import HostQuarantine
-from orchestrator.merge_lane.types import RecoveryEvidence
 from orchestrator.merge_lane.worker import PRODUCTION_VERIFIER, SpeculativeMergeWorker
 from orchestrator.remote_gate import RunnerUnavailableKind
 from orchestrator.verify import VerifyResult
@@ -2621,8 +2621,8 @@ class TestClearVerifyHostUnreachable:
     """
 
     def _call(self, eq, es, host, *, downtime_s: float = 300.0, evidence=None):
+        from orchestrator.merge_lane.host_health import RecoveryEvidence
         from orchestrator.merge_lane.liveness import _clear_verify_host_unreachable
-        from orchestrator.merge_lane.types import RecoveryEvidence
         _clear_verify_host_unreachable(
             eq, es, host, downtime_s=downtime_s,
             evidence=RecoveryEvidence.SSH_HEALTH_PROBE if evidence is None else evidence,
@@ -2712,8 +2712,8 @@ class TestClearVerifyHostUnreachable:
         ('OPERATOR_CLEAR', 'operator_clear', 'automatically via SSH'),
     ])
     def test_resolution_names_the_evidence(self, evidence, named, absent):
+        from orchestrator.merge_lane.host_health import RecoveryEvidence
         from orchestrator.merge_lane.liveness import _verify_host_unreachable_sentinel
-        from orchestrator.merge_lane.types import RecoveryEvidence
         eq = _FakeEscalationQueueWithResolution()
         eq.seed_pending_l1(_verify_host_unreachable_sentinel('laptop'))
         self._call(eq, None, 'laptop', evidence=RecoveryEvidence[evidence])
@@ -2752,11 +2752,11 @@ class TestClearVerifyHostSkewAgreesOnLevel:
     """The skew clear shares the unreachable clear's one-read guard (task 5290, #4440-2)."""
 
     def test_a_level_2_skew_record_is_resolved_and_reported(self):
+        from orchestrator.merge_lane.host_health import RecoveryEvidence
         from orchestrator.merge_lane.liveness import (
             _clear_verify_host_skew,
             _verify_host_skew_sentinel,
         )
-        from orchestrator.merge_lane.types import RecoveryEvidence
         sentinel = _verify_host_skew_sentinel('laptop')
         eq = _FakeEscalationQueueWithResolution()
         eq.seed_pending(sentinel, 'esc-skew-l2', level=2)

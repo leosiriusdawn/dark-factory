@@ -321,7 +321,7 @@ async def test_a_reachable_host_with_no_disk_reading_keeps_its_reason(scene: _Sc
 
 
 # ---------------------------------------------------------------------------
-# Design D6's no-downgrade rule (types.py::replaces_bench), driven through bench
+# Design D6's no-downgrade rule (host_health.py::replaces_bench), driven through bench
 # ---------------------------------------------------------------------------
 
 

@@ -50,13 +50,13 @@ from orchestrator.config import GitConfig, OrchestratorConfig, VerifyRunnerConfi
 from orchestrator.event_store import EventStore
 from orchestrator.git_ops import GitOps, MergeResult
 from orchestrator.merge_lane.cas_cursor import CasCursor
+from orchestrator.merge_lane.host_health import RecoveryEvidence
 from orchestrator.merge_lane.ports import ClockPort
 from orchestrator.merge_lane.types import (
     InflightStatus,
     LandingCandidate,
     PendingGate,
     RealMergeItem,
-    RecoveryEvidence,
 )
 from orchestrator.merge_lane.worker import (
     PRODUCTION_CLOCK,

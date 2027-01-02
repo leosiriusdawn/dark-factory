@@ -167,6 +167,13 @@ from orchestrator.merge_lane.gates import (
 )
 from orchestrator.merge_lane.git_read import base_landed_or_none, second_parents
 from orchestrator.merge_lane.halt import AdmissionHalt, HaltKind, HaltState, OperatorHalt
+from orchestrator.merge_lane.host_health import (
+    LeaseActivity,
+    LeaseRow,
+    VerifyInFlight,
+    VerifyInFlightKind,
+    lease_activity,
+)
 from orchestrator.merge_lane.host_quarantine import HostQuarantine
 from orchestrator.merge_lane.inline_host import lease_inline_host
 from orchestrator.merge_lane.intake import (
@@ -328,8 +335,6 @@ from orchestrator.merge_lane.types import (
     ItemLifecycleState,
     LandingCandidate,
     LaneTimingBudgets,
-    LeaseActivity,
-    LeaseRow,
     MainHealthAutoHealRegistry,
     MergeBounceRegistry,
     MergeCancelRefusal,
@@ -352,15 +357,12 @@ from orchestrator.merge_lane.types import (
     SubmitterLane,
     TrainCallbackFactory,
     VerifyBaseDivergence,
-    VerifyInFlight,
-    VerifyInFlightKind,
     VerifyWorktreeHandle,
     carry_cas_retries,
     chain_links_vouch,
     fell_to_main,
     item_merge_wt,
     landing_typecheck_coverage,
-    lease_activity,
     own_verify_passed,
     package_default_lane_timing,
     rests_on_base,

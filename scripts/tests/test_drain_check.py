@@ -115,7 +115,7 @@ def test_classify_reads_the_orchestrators_own_drain_heartbeat():
     producer's own builders rather than against hand-written dicts."""
     from orchestrator.fleet_drain import DrainRefusal, DrainRequest, DrainVerdict
     from orchestrator.fleet_heartbeat import build_heartbeat_payload
-    from orchestrator.merge_lane.types import VerifyInFlight, VerifyInFlightKind
+    from orchestrator.merge_lane.host_health import VerifyInFlight, VerifyInFlightKind
 
     now = 1_791_240_100.0
     requested_ts = 1_791_240_000

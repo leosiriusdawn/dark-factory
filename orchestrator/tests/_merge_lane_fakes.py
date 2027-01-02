@@ -623,7 +623,7 @@ class FakeRemoteRunner:
     its type gate passed on; without one it reports none.
 
     It exposes no ``dispatch_in_flight``, which the lane reads as a live
-    dispatch (``orchestrator/merge_lane/types.py::remote_dispatch_live``), so
+    dispatch (``orchestrator/merge_lane/host_health.py::remote_dispatch_live``), so
     a verify held on it is never no-progress-aborted.
     """
 
