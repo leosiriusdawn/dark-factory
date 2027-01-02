@@ -100,6 +100,10 @@ class _Pass(Scene):
             untraced_reason=None, started_ns=1, pid=1, cwd=str(self.root), unit_temp=f'{self.environ["TMPDIR"]}/df-unit-1',
         ))
 
+    def fell_back(self, test_unit: str) -> None:
+        """Journals that *test_unit*'s `run` met a fault before the test, which it then started itself."""
+        journal.append(self.session_dir, journal.Fault(test_unit, "the unit's directory cannot be made"))
+
     def report(self) -> docs.SessionReport:
         return session_report.build_report(self.session_dir)
 
@@ -322,6 +326,28 @@ class TestAPassAfterOneWhoseOpenFailed:
         assert scene.saved().divergences == ()
         report = scene.report()
         assert (report.left_out, report.void) == ((), False)
+
+    @pytest.mark.defect('review:15454:c618f35548d2')
+    @pytest.mark.parametrize('faulted', [1, 2], ids=['one-of-them', 'them-all'])
+    def test_has_nothing_to_say_of_their_units_that_fell_back_either(self, scene: _Pass, faulted: int) -> None:
+        scene.holding(classes=RUST_ON)
+        scene.pass_of(PROGRAM)
+        scene.begun()
+        with pytest.raises(docs.DocumentError, match='tests'):
+            scene.open({PROGRAM: IDENTITY}, tests='no list')
+        write(scene.root / 'target/debug/deps/libfoo.so', 'built')
+        units = _units(PROGRAM)
+        for unit in units[:faulted]:
+            scene.fell_back(unit)
+        for unit in units[faulted:]:
+            scene.entered(unit)
+        scene.pass_of(OTHER)
+        scene.begun()
+
+        answer = scene.open({OTHER: IDENTITY})
+
+        assert answer == docs.BuildAnswer((OTHER,), (), ())
+        assert scene.saved().divergences == ()
 
 
 class TestABuildWhoseRecordingHeld:
@@ -553,6 +579,24 @@ class TestTheReport:
 
         assert (report.left_out, self._replays(report)) == ((), {})
         assert {unit.reason for unit in report.units} == {docs.DecisionReason.UNDECIDED}
+
+    @pytest.mark.defect('review:15454:c618f35548d2')
+    @pytest.mark.parametrize('faulted', [1, 2], ids=['one-of-them', 'them-all'])
+    def test_counts_a_unit_that_fell_back_as_run(self, scene: _Pass, faulted: int) -> None:
+        scene.holding(classes=RUST_ON)
+        scene.pass_of(PROGRAM)
+        scene.begun()
+        write(scene.root / 'target/debug/deps/libfoo.so', 'built')
+        units = _units(PROGRAM)
+        for unit in units[:faulted]:
+            scene.fell_back(unit)
+        for unit in units[faulted:]:
+            scene.entered(unit)
+
+        report = scene.report()
+
+        assert (report.left_out, self._replays(report), report.void) == ((), {}, False)
+        assert [unit.test_unit for unit in report.units] == units[faulted:]
 
     def test_reports_a_unit_that_was_started_as_it_ran_and_the_rest_of_its_program_as_replays(self, scene: _Pass) -> None:
         scene.holding(classes=RUST_ON)
