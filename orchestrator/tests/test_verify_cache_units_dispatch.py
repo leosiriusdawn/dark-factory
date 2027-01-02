@@ -422,6 +422,116 @@ class TestEachLegCommandOfAnAllowedVerify:
                     pass
 
 
+_RECORDED_OFFLINE = VerifyCacheConfig(
+    units_rust=TestUnitSwitch.AUTO, units_infra=TestUnitSwitch.AUTO, units_offline_recording=(INFRA,),
+    units_spot_check_share=0.25)
+
+
+async def _recording_handed(
+    access: dispatch.TestUnitsAccess, config: VerifyCacheConfig = _RECORDED_OFFLINE, *, environ: Mapping[str, str] | None = None,
+) -> tuple[dispatch.VerifySessions, Mapping[str, str], docs.Session | None]:
+    """What the command of an offline recording of infra is handed, and the session.json it names."""
+    async with (
+        access.prepare_recording(config, unit_class=INFRA, worktree=_WORKTREE, environ=environ or {}) as sessions,
+        sessions.session(None, Leg.TEST, leg_env={}, first_of_leg=True, timeout=_TIMEOUT) as handed,
+    ):
+        named = handed.exports.get(docs.SESSION_VARIABLE)
+        session = None if named is None else docs.load_session((Path(named) / 'session.json').read_bytes())
+        return sessions, dict(handed.exports), session
+
+
+class TestTheSessionOfAnOfflineRecording:
+    @pytest.mark.asyncio
+    async def test_lists_its_class_alone_as_on_and_observes_it_whatever_the_registry_says(self, tmp_path):
+        access = units_access(tmp_path)
+        await access.store.write_class_record(class_record(INFRA, docs.ClassState.LOG))
+
+        _, exports, session = await _recording_handed(access)
+
+        assert session is not None
+        assert session.classes == {INFRA: docs.ClassState.ON}
+        assert session.unobserved_classes == frozenset()
+        assert (session.role, session.retry, session.spot_check.share) == ('background', False, 0)
+        assert exports[docs.ON_VARIABLE] == 'infra'
+        assert (await access.store.class_records())[INFRA].state is docs.ClassState.LOG
+
+    @pytest.mark.asyncio
+    async def test_carries_what_a_verifys_does(self, tmp_path):
+        script = 'scripts/check.sh'
+        access = units_access(
+            tmp_path, read_flake_debt=lambda: _debt('check.sh'), persistent_lane=lambda worktree: worktree == _WORKTREE)
+        await access.store.record_runs([run(script, unit_class=INFRA)], host='ws-1', evidence_event_id=7, run_id='r0')
+        await access.store.write_pin(pins.Pin(
+            pins.PinSubject.TEST_UNIT, script, INFRA, docs.DivergenceKind.MISSED_INPUT, None, NOW))
+
+        _, _, recording = await _recording_handed(access)
+        verify = await _session(access, _RECORDED_OFFLINE)
+
+        assert recording is not None
+        assert recording.pinned_units == verify.pinned_units == {script}
+        assert recording.flake_debt == verify.flake_debt == docs.FlakeDebt(True, frozenset({script}))
+        assert recording.canary is verify.canary is docs.CanaryState.DUE
+        assert recording.warm_base is verify.warm_base is True
+
+    @pytest.mark.asyncio
+    async def test_reads_the_stores_recordings(self, tmp_path):
+        access = units_access(tmp_path)
+        await access.store.record_runs(
+            [run('scripts/check.sh', unit_class=INFRA)], host='ws-1', evidence_event_id=7, run_id='r0')
+
+        async with (
+            access.prepare_recording(_RECORDED_OFFLINE, unit_class=INFRA, worktree=_WORKTREE, environ={}) as sessions,
+            sessions.session(None, Leg.TEST, leg_env={}, first_of_leg=True, timeout=None) as handed,
+        ):
+            assert isinstance(handed.session, Path)
+            session = docs.load_session((handed.session / 'session.json').read_bytes())
+            recordings = docs.load_recordings(Path(session.recordings).read_bytes())
+
+        assert [cited.run.test_unit for cited in recordings.runs] == ['scripts/check.sh']
+
+    @pytest.mark.asyncio
+    async def test_is_none_when_its_class_is_not_allowed(self, tmp_path):
+        config = _RECORDED_OFFLINE.model_copy(update={'units_infra': TestUnitSwitch.OFF})
+
+        sessions, exports, _ = await _recording_handed(units_access(tmp_path), config)
+
+        assert sessions.off == dispatch.Off(OffReason.NO_CLASS_ALLOWED)
+        assert exports == {}
+
+    @pytest.mark.asyncio
+    async def test_is_none_when_the_environment_forces_the_cache_off(self, tmp_path):
+        sessions, _, _ = await _recording_handed(units_access(tmp_path), environ={'DF_VERIFY_CACHE': 'off'})
+
+        assert sessions.off == dispatch.Off(OffReason.FORCED_OFF)
+
+    @pytest.mark.asyncio
+    async def test_is_none_while_the_kill_switch_is_live(self, tmp_path):
+        access = units_access(tmp_path)
+        await access.registry.write_policy_state(PolicyState(
+            disabled_until=NOW + timedelta(hours=1), reason='two leaks', streak=2, leaks=('l1', 'l2')))
+
+        sessions, _, _ = await _recording_handed(access)
+
+        assert sessions.off == dispatch.Off(OffReason.KILL_SWITCH, 'two leaks')
+
+    @pytest.mark.asyncio
+    async def test_is_none_when_the_client_cannot_be_built(self, tmp_path):
+        access = units_access(tmp_path, build_client=ClientBuilds(dispatch.NoClient('no cc')))
+
+        sessions, _, _ = await _recording_handed(access)
+
+        assert sessions.off == dispatch.Off(OffReason.NO_CLIENT, 'no cc')
+
+    @pytest.mark.asyncio
+    async def test_its_record_says_it_is_no_verify_and_names_its_class(self, tmp_path):
+        sessions, _, _ = await _recording_handed(units_access(tmp_path, host='ws-1'))
+
+        record = sessions.record([])
+
+        assert (record.role, record.host, record.classes, record.unobserved) == (
+            'background', 'ws-1', {INFRA}, frozenset())
+
+
 class TestAcrossVerifies:
     @pytest.mark.asyncio
     async def test_config_is_read_at_each_prepare(self, tmp_path):
