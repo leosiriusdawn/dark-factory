@@ -376,7 +376,8 @@ with one batched read (I7).
   escalation proposes `off`. With fewer days nothing is decided and nothing is inhibited. Rust is the main prize;
   infra may well fail this.
   The week is today and the six UTC days before it, and a day on which no verify reported a unit of the class is
-  none of them. The inhibition ends once the last seven days pay; too few days do not end it.
+  none of them. The inhibition ends once the last seven days pay; too few days do not end it. A run that was to be
+  traced and whose tracer's CPU is not known adds nothing to the cost; the figures say how many such runs there were.
 - **Which misses are a toolchain's or a host's.** A day on which the code of a core crate changed costs as much,
   and counts. So the reports have to show the change: the first thing that kept the recording from holding lies
   outside the checkout, `/tmp` excepted, or is the processor count, affinity or a limit; or it is the program, and
@@ -384,8 +385,10 @@ with one batched read (I7).
   recordings has: a unit keeps four recordings (A8.12 item 2). A variable that differs is not counted. A day's
   units are counted once however many verifies it had, and against the units that had a recording that day, so a
   morning in which everything missed is not hidden by an afternoon in which everything held. Something that keeps
-  one unit from holding on one host on two days of the week varies and did not change. It counts on neither, or a
-  class whose recordings never hold for such a reason would never be judged.
+  one unit from holding on one host on two days of the week, the second time in a verify that began after the first
+  was admitted, varies and did not change. It counts on neither, or a class whose recordings never hold for such a
+  reason would never be judged. Two verifies in flight together over midnight met one change, which counts on both
+  days.
 
 ## A8.6 The loop
 

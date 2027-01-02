@@ -176,11 +176,12 @@ def _week_json(week: Week) -> dict[str, Any]:
         'verdict': week.verdict.value,
         'cost_cpu_seconds': week.cost_cpu_seconds,
         'saved_cpu_seconds': week.saved_cpu_seconds,
+        'tracer_cpu_unknown': week.tracer_cpu_unknown,
         'days': [
             {
                 'day': day.day.isoformat(), 'cost_cpu_seconds': day.cost_cpu_seconds,
-                'saved_cpu_seconds': day.saved_cpu_seconds, 'changed_units': day.changed_units,
-                'recorded_units': day.recorded_units, 'left_out': day.left_out,
+                'saved_cpu_seconds': day.saved_cpu_seconds, 'tracer_cpu_unknown': day.tracer_cpu_unknown,
+                'changed_units': day.changed_units, 'recorded_units': day.recorded_units, 'left_out': day.left_out,
             }
             for day in week.days
         ],

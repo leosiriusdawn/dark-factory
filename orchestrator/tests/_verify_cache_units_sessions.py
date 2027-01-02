@@ -33,7 +33,7 @@ def unit_report(
     decision: docs.TestUnitDecision = docs.TestUnitDecision.RUN,
     reason: docs.DecisionReason | None = None, ended: docs.TestUnitEnding | None = None,
     cites: docs.Citation | None = None, of_no_use_to_begin: bool = False, cpu_seconds: float = 0.5,
-    tracer_cpu_seconds: float = 0.25, unheld: docs.Unheld | None = None,
+    tracer_cpu_seconds: float | None = 0.25, unheld: docs.Unheld | None = None,
     differing: tuple[docs.CommandPart, ...] = (),
 ) -> docs.TestUnitReport:
     """One unit of a report, consistent by construction: a replay or would-be replay is held; a

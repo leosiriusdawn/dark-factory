@@ -5,7 +5,8 @@ What a class costs is the tracer's own CPU, and what it saves is the recorded CP
 replayed, or in log would have, both as the session reports give them. week judges the last
 WINDOW_DAYS days. A day on which a toolchain or host change made more than half the class's
 recordings miss is left out, and with fewer than DAYS_WANTED others the week is not judged, which
-is neither "pays" nor "does not pay". A day no verify reported a unit of the class on is no day.
+is neither "pays" nor "does not pay". A day no verify reported a unit of the class on is no day. A run
+whose tracer's CPU is not known, as of a tracer that was killed, adds nothing to the cost and is counted.
 
 changed_misses tells such a change from a change of the code, which is the class's ordinary cost, by
 what first kept a unit's recording from holding: something outside the checkout, or a processor
@@ -22,13 +23,15 @@ import hashlib
 import math
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from enum import StrEnum
 from typing import Final
 
 from orchestrator.verify_cache.units import shared_paths
 from orchestrator.verify_cache.units.documents import (
     CommandPart,
+    DecisionReason,
+    NotRecordedReason,
     SessionReport,
     TestUnitClass,
     TestUnitReport,
@@ -50,6 +53,11 @@ _OF_THE_HOST: Final = frozenset({CommandPart.PROCESSORS, CommandPart.AFFINITY, C
 #: compiler, its flags or a library, is of the tools it was built with.
 _OF_THE_SELECTION: Final = frozenset({'packages', 'features'})
 
+#: The reasons of a unit that ran in a session that traces nothing of its class, on purpose.
+_NOT_TO_TRACE: Final = frozenset({
+    DecisionReason.CLASS_OFF, DecisionReason.RETRY, DecisionReason.LATER_ATTEMPT, DecisionReason.CANARY_FAILED,
+})
+
 #: The facts of each build of a program made before the verify in question that a recording may be of.
 BuiltBefore = Callable[[str], Iterable[Mapping[str, str]]]
 
@@ -59,12 +67,14 @@ BuiltBefore = Callable[[str], Iterable[Mapping[str, str]]]
 
 @dataclass(frozen=True)
 class ClassDay:
-    """What the verifies of one UTC day cost and saved a class, in seconds of CPU; how many of its units
-    had a recording that missed for a toolchain or host change; and how many had a recording."""
+    """What the verifies of one UTC day cost and saved a class, in seconds of CPU; of how many runs the
+    cost is not known; how many of its units had a recording that missed for a toolchain or host change; and
+    how many had a recording."""
 
     day: date
     cost_cpu_seconds: float
     saved_cpu_seconds: float
+    tracer_cpu_unknown: int
     changed_units: int
     recorded_units: int
 
@@ -103,6 +113,11 @@ class Week:
         return math.fsum(day.saved_cpu_seconds for day in self.judged)
 
     @property
+    def tracer_cpu_unknown(self) -> int:
+        """Of how many runs the cost is not known, and so not in it."""
+        return sum(day.tracer_cpu_unknown for day in self.judged)
+
+    @property
     def verdict(self) -> Verdict:
         if len(self.judged) < DAYS_WANTED:
             return Verdict.NOT_ENOUGH_DAYS
@@ -117,6 +132,8 @@ class Week:
             f'cost {self.cost_cpu_seconds:.1f} s and saving {self.saved_cpu_seconds:.1f} s of CPU on '
             f'{len(self.judged)} of the last {WINDOW_DAYS} days, {DAYS_WANTED} wanted'
         )
+        if self.tracer_cpu_unknown:
+            figures += f'; tracer CPU unknown for {self.tracer_cpu_unknown} of its runs, which the cost is without'
         if not self.left_out:
             return figures
         left_out = ', '.join(day.day.isoformat() for day in self.left_out)
@@ -139,10 +156,11 @@ def week(days: Iterable[ClassDay], today: date) -> Week:
 
 @dataclass(frozen=True)
 class Spent:
-    """What one verify cost and saved a class, in seconds of CPU."""
+    """What one verify cost and saved a class, in seconds of CPU, and of how many runs the cost is not known."""
 
     cost_cpu_seconds: float
     saved_cpu_seconds: float
+    tracer_cpu_unknown: int
 
 
 def spent(verify: TestUnitsRecord, unit_class: TestUnitClass) -> Spent | None:
@@ -153,7 +171,25 @@ def spent(verify: TestUnitsRecord, unit_class: TestUnitClass) -> Spent | None:
     return Spent(
         math.fsum(unit.tracer_cpu_seconds for unit in units if unit.tracer_cpu_seconds is not None),
         math.fsum(unit.saved_cpu_seconds for unit in units),
+        sum(_tracer_cpu_unknown(report, unit_class) for report in verify.reports),
     )
+
+
+def _tracer_cpu_unknown(report: SessionReport, unit_class: TestUnitClass) -> int:
+    """How many units of *unit_class* ran with no tracer CPU known though they were to be traced; at least
+    so many, since of the units the policy never traces a report gives only the number, over all classes."""
+    unknown = sum(
+        1 for unit in report.units
+        if unit.unit_class is unit_class and unit.ran and unit.tracer_cpu_seconds is None
+        and unit.reason not in _NOT_TO_TRACE
+    )
+    return max(unknown - report.not_recorded.get(NotRecordedReason.NEVER_TRACE, 0), 0)
+
+
+def began(verify: TestUnitsRecord, admitted_at: datetime) -> datetime:
+    """When the first session of *verify*, admitted at *admitted_at*, was handed over. All its sessions have
+    the recordings there were shortly before: what was admitted after this none of them could hold."""
+    return min((session.started_at for session in verify.sessions if session.started_at is not None), default=admitted_at)
 
 
 @dataclass(frozen=True)

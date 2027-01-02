@@ -284,7 +284,7 @@ class TestStorms:
 def _days(count: int, cost: float, saving: float) -> tuple[economics.ClassDay, ...]:
     """The last *count* days to NOW, each of this cost and saving."""
     return tuple(
-        economics.ClassDay(NOW.date() - timedelta(days=ago), cost, saving, changed_units=0, recorded_units=1)
+        economics.ClassDay(NOW.date() - timedelta(days=ago), cost, saving, tracer_cpu_unknown=0, changed_units=0, recorded_units=1)
         for ago in range(count))
 
 

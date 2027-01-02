@@ -393,6 +393,18 @@ class TestWhatAClassCostAndSaved:
         assert '4 of the last 7 days' in line, line
         assert 'inhibited (economics) since' in _class_line(result.output, 'rust'), result.output
 
+    def test_a_cost_that_was_never_measured_does_not_read_as_a_measured_zero(self, tmp_path):
+        store_path = tmp_path / 'verify_cache.db'
+        asyncio.run(_four_days_of(store_path, NOW, unit_report(_PINNED, tracer_cpu_seconds=None)))
+        summary = asyncio.run(units.TestUnitStore(store_path, clock=lambda: NOW).summary())
+
+        line = self._economics_line(render_units_status(summary, NOW))
+
+        assert 'cost 0.0 s' in line and 'tracer CPU unknown for 4 of its runs' in line, line
+        economics = units_status_json(summary, NOW)['classes']['rust']['economics']
+        assert economics['tracer_cpu_unknown'] == 4
+        assert [day['tracer_cpu_unknown'] for day in economics['days']] == [1, 1, 1, 1]
+
     def test_days_left_out_are_named_and_may_leave_too_few(self, tmp_path):
         missed = unit_report(_PINNED, unheld=self._LIBRARY)
         store_path = tmp_path / 'verify_cache.db'
@@ -424,9 +436,10 @@ class TestWhatAClassCostAndSaved:
         economics = classes['rust']['economics']
         assert (economics['verdict'], economics['cost_cpu_seconds'], economics['saved_cpu_seconds']) == (
             'does_not_pay', 8.0, 0.0)
+        assert economics['tracer_cpu_unknown'] == 0
         assert [day['day'] for day in economics['days']] == [f'2026-12-{day}' for day in (22, 23, 24, 25)]
         assert economics['days'][0] == {
-            'day': '2026-12-22', 'cost_cpu_seconds': 2.0, 'saved_cpu_seconds': 0.0, 'changed_units': 0,
-            'recorded_units': 0, 'left_out': False,
+            'day': '2026-12-22', 'cost_cpu_seconds': 2.0, 'saved_cpu_seconds': 0.0, 'tracer_cpu_unknown': 0,
+            'changed_units': 0, 'recorded_units': 0, 'left_out': False,
         }
         assert classes['infra']['economics'] is None

@@ -477,8 +477,7 @@ class TestUnitStore:
 
     async def summary(self) -> TestUnitSummary:
         """Per class, for an operator; reads only, and never creates a missing file or a table."""
-        cutoff = self._clock() - RECORDING_MAX_AGE
-        return await asyncio.to_thread(self._summary, cutoff)
+        return await asyncio.to_thread(self._summary, self._clock())
 
     async def _call(self, operation: Callable[[sqlite3.Connection], _T]) -> _T:
         return await asyncio.to_thread(in_transaction, self._db_path, self._busy_timeout_ms, _SCHEMA, operation)
@@ -493,10 +492,10 @@ class TestUnitStore:
             return frozenset()
         return read_only(self._db_path, self._busy_timeout_ms, lambda conn: _backed(conn, citations, cutoff))
 
-    def _summary(self, cutoff: datetime) -> TestUnitSummary:
+    def _summary(self, now: datetime) -> TestUnitSummary:
         if not self._db_path.exists():
-            return _summarize(self._db_path, None, cutoff)
-        return read_only(self._db_path, self._busy_timeout_ms, lambda conn: _summarize(self._db_path, conn, cutoff))
+            return _summarize(self._db_path, None, now)
+        return read_only(self._db_path, self._busy_timeout_ms, lambda conn: _summarize(self._db_path, conn, now))
 
 
 # --- content-named parts -------------------------------------------------------------------------
@@ -889,9 +888,10 @@ def _count_verify(
         spent = economics.spent(verify, unit_class)
         if spent is not None:
             economics_rows.add_to_day(
-                conn, unit_class, state.day_of(now), spent, recorded_units=len(recorded.get(unit_class, ())),
+                conn, unit_class, spent, recorded_units=len(recorded.get(unit_class, ())),
                 misses=economics.changed_misses(
                     verify, unit_class, lambda program: _facts_built_before(conn, program, evidence_event_id)),
+                began=economics.began(verify, now), admitted_at=now,
             )
     state_rows.write_sightings(conn, state.seen(verify, host, evidence_event_id, now))
 
@@ -909,7 +909,8 @@ def _facts_built_before(conn: sqlite3.Connection, program: str, evidence_event_i
 def _decide_states(
     conn: sqlite3.Connection, classes: Sequence[TestUnitClass], now: datetime,
 ) -> tuple[state.Notice, ...]:
-    pins, hosts, days = _pins(conn), state_rows.host_records(conn), economics_rows.class_days(conn)
+    pins, hosts = _pins(conn), state_rows.host_records(conn)
+    days = economics_rows.class_days(conn, state.day_of(now))
     recorded = _recorded_units(conn, now - RECORDING_MAX_AGE)
     notices: list[state.Notice] = []
     for unit_class in classes:
@@ -1052,8 +1053,9 @@ def _count_filed(
 # --- the summary ---------------------------------------------------------------------------------
 
 
-def _summarize(path: Path, conn: sqlite3.Connection | None, cutoff: datetime) -> TestUnitSummary:
-    """The summary of the tables *conn* has; a missing file (None) or a missing table has no rows."""
+def _summarize(path: Path, conn: sqlite3.Connection | None, now: datetime) -> TestUnitSummary:
+    """The summary, as of *now*, of the tables *conn* has; a missing file (None) or a missing table has no rows."""
+    cutoff = now - RECORDING_MAX_AGE
     if conn is None:
         return TestUnitSummary(path, False, _class_summaries(_Rows()), ())
     tables = {name for (name,) in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
@@ -1078,7 +1080,7 @@ def _summarize(path: Path, conn: sqlite3.Connection | None, cutoff: datetime) ->
         hosts=read('test_unit_hosts', state_rows.host_records, ()),
         recorded=read('test_unit_recordings', lambda conn: _recorded_units(conn, cutoff), {}),
         sightings=read('test_unit_sightings', state_rows.sightings, ()),
-        days=read('test_unit_days', economics_rows.class_days, {}),
+        days=read('test_unit_days', lambda conn: economics_rows.class_days(conn, state.day_of(now)), {}),
     )
     return TestUnitSummary(path, True, _class_summaries(rows), rows.hosts)
 

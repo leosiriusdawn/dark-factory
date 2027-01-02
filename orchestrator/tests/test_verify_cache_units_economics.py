@@ -4,7 +4,7 @@ plans/verify-result-cache-prd-a8-recorded-runs.md A8.5 "A class must pay for its
 from __future__ import annotations
 
 from collections.abc import Iterable, Mapping
-from datetime import timedelta
+from datetime import UTC, datetime, time, timedelta
 from pathlib import Path
 
 import pytest
@@ -32,9 +32,13 @@ _CITES = docs.Citation(1, 7)
 _LIBC = '/usr/lib/x86_64-linux-gnu/libc.so.6'
 
 
-def _day(ago: int, *, cost: float = 1.0, saving: float = 2.0, changed: int = 0, recorded: int = 10) -> ClassDay:
+def _day(
+    ago: int, *, cost: float = 1.0, saving: float = 2.0, unknown: int = 0, changed: int = 0, recorded: int = 10,
+) -> ClassDay:
     """The day *ago* days before today."""
-    return ClassDay(TODAY - timedelta(days=ago), cost, saving, changed_units=changed, recorded_units=recorded)
+    return ClassDay(
+        TODAY - timedelta(days=ago), cost, saving, tracer_cpu_unknown=unknown, changed_units=changed,
+        recorded_units=recorded)
 
 
 class TestAWeek:
@@ -92,6 +96,14 @@ class TestAWeek:
 
         assert all(said in week.detail for said in ('5.0 s', '10.0 s', '4 of the last 7 days', '2026-12-21'))
 
+    def test_its_detail_says_of_how_many_runs_the_cost_is_not_known_on_the_days_it_is_over(self):
+        days = [*(_day(ago, cost=0.0, saving=0.0, unknown=2) for ago in range(4)), _day(4, unknown=64, changed=10)]
+
+        week = economics.week(days, TODAY)
+
+        assert week.tracer_cpu_unknown == 8 and 'unknown for 8 of its runs' in week.detail
+        assert 'unknown' not in economics.week([_day(ago) for ago in range(4)], TODAY).detail
+
     def test_its_detail_without_a_day_claims_no_figure(self):
         detail = economics.week([], TODAY).detail
 
@@ -116,17 +128,49 @@ class TestWhatAVerifySpentOnAClass:
             )),
         )
 
-        assert economics.spent(verify, RUST) == Spent(cost_cpu_seconds=0.75, saved_cpu_seconds=5.0)
-        assert economics.spent(verify, INFRA) == Spent(cost_cpu_seconds=64.0, saved_cpu_seconds=0.0)
+        assert economics.spent(verify, RUST) == Spent(0.75, 5.0, tracer_cpu_unknown=0)
+        assert economics.spent(verify, INFRA) == Spent(64.0, 0.0, tracer_cpu_unknown=0)
 
     def test_a_held_recording_of_a_unit_that_ran_for_another_reason_saved_nothing(self):
         pinned = unit_report(_UNIT, reason=docs.DecisionReason.PINNED, cites=_CITES, tracer_cpu_seconds=0.25)
 
-        assert economics.spent(_verify(report(units=(pinned,))), RUST) == Spent(0.25, 0.0)
+        assert economics.spent(_verify(report(units=(pinned,))), RUST) == Spent(0.25, 0.0, tracer_cpu_unknown=0)
+
+    def test_counts_the_runs_whose_tracer_cpu_is_not_known(self):
+        verify = _verify(report(units=(
+            unit_report(_UNIT, tracer_cpu_seconds=None),
+            unit_report(_OTHER, ended=docs.TestUnitEnding.UNENDED),
+            unit_report(rust_unit('beam::shell'), decision=docs.TestUnitDecision.REPLAY, cites=_CITES),
+            unit_report(_SCRIPT, unit_class=INFRA, tracer_cpu_seconds=None),
+        )), report(units=(unit_report(_UNIT, tracer_cpu_seconds=None),)))
+
+        assert economics.spent(verify, RUST) == Spent(0.0, 0.5, tracer_cpu_unknown=3)
+
+    @pytest.mark.parametrize('reason', [docs.DecisionReason.RETRY, docs.DecisionReason.CANARY_FAILED])
+    def test_a_unit_of_a_session_that_traces_nothing_has_no_tracer_cpu_to_know(self, reason):
+        untraced = unit_report(_UNIT, reason=reason, tracer_cpu_seconds=None)
+
+        assert economics.spent(_verify(report(units=(untraced,))), RUST) == Spent(0.0, 0.0, tracer_cpu_unknown=0)
+
+    def test_nor_has_one_the_policy_never_traces_which_a_report_only_counts(self):
+        verify = _verify(report(
+            units=(unit_report(_UNIT, tracer_cpu_seconds=None), unit_report(_OTHER, tracer_cpu_seconds=None),
+                   unit_report(_SCRIPT, unit_class=INFRA, tracer_cpu_seconds=None)),
+            not_recorded={docs.NotRecordedReason.NEVER_TRACE: 1}))
+
+        assert economics.spent(verify, RUST) == Spent(0.0, 0.0, tracer_cpu_unknown=1)
+        assert economics.spent(verify, INFRA) == Spent(0.0, 0.0, tracer_cpu_unknown=0)
 
     def test_is_nothing_when_no_report_names_a_unit_of_it(self):
         assert economics.spent(_verify(report(units=(unit_report(_UNIT),))), GUI) is None
         assert economics.spent(_verify(), RUST) is None
+
+
+def test_a_verify_began_when_its_first_session_was_handed_over():
+    sessions = [reported(report(), started_at=NOW - timedelta(minutes=ago)) for ago in (5, 30, 10)]
+
+    assert economics.began(verify_record(*sessions), NOW) == NOW - timedelta(minutes=30)
+    assert economics.began(verify_record(), NOW) == NOW
 
 
 def _missed(path: str, kind: ObservationKind = ObservationKind.FILE) -> docs.TestUnitReport:
@@ -228,13 +272,18 @@ class _Days:
         """A fresh store over the one file, as a restarted dispatcher has."""
         return TestUnitStore(self._path, clock=lambda: self.now)
 
-    async def verify(self, *units: docs.TestUnitReport, host: str = 'runner-1', facts: Mapping[str, str] | None = None) -> None:
-        """Counts a verify of *host* that reported *units*, after admitting the build it made with *facts*."""
+    async def verify(
+        self, *units: docs.TestUnitReport, host: str = 'runner-1', facts: Mapping[str, str] | None = None,
+        took: timedelta = timedelta(minutes=1),
+    ) -> None:
+        """Counts a verify of *host* that *took* this long and reported *units*, after admitting the build
+        it made with *facts*."""
         self._event += 1
         builds = () if facts is None else (build(built_at=self.now, facts=facts),)
         await self.store.record_builds(builds, host=host, evidence_event_id=self._event, run_id='r')
+        session = reported(report(host=host, units=units, builds=builds), started_at=self.now - took)
         await self.store.count_verify(
-            _verify(report(host=host, units=units, builds=builds)), evidence_event_id=self._event)
+            verify_record(session, classes=frozenset(docs.TestUnitClass)), evidence_event_id=self._event)
 
     async def record(self, *test_units: str) -> None:
         await self.store.record_runs(
@@ -263,7 +312,8 @@ def _missing(test_unit: str, path: str = _LIBC) -> docs.TestUnitReport:
     return unit_report(test_unit, unheld=docs.Unheld(ObservationKind.FILE, path))
 
 
-_DAY = timedelta(days=1)
+_DAY, _MINUTE = timedelta(days=1), timedelta(minutes=1)
+_MIDNIGHT = datetime.combine(TODAY + _DAY, time(), UTC)
 
 
 class TestTheDaysOfAClass:
@@ -276,9 +326,17 @@ class TestTheDaysOfAClass:
         await days.verify(unit_report(_UNIT))
 
         assert await days.days() == {
-            1: ClassDay(TODAY, 0.75, 1.0, changed_units=1, recorded_units=2),
-            0: ClassDay(TODAY + _DAY, 0.25, 0.0, changed_units=0, recorded_units=2),
+            1: ClassDay(TODAY, 0.75, 1.0, tracer_cpu_unknown=0, changed_units=1, recorded_units=2),
+            0: ClassDay(TODAY + _DAY, 0.25, 0.0, tracer_cpu_unknown=0, changed_units=0, recorded_units=2),
         }
+
+    @pytest.mark.asyncio
+    async def test_the_runs_of_a_day_whose_tracer_cpu_is_not_known_add_up(self, days):
+        for _ in range(2):
+            await days.verify(unit_report(_UNIT, tracer_cpu_seconds=None), unit_report(_OTHER))
+
+        assert (await days.days())[0] == ClassDay(
+            TODAY, 0.5, 0.0, tracer_cpu_unknown=2, changed_units=0, recorded_units=0)
 
     @pytest.mark.asyncio
     async def test_an_allowed_class_gets_no_day_from_a_verify_without_a_unit_of_it(self, days):
@@ -332,6 +390,45 @@ class TestTheUnitsAChangeMadeMiss:
         await days.verify(_missing(_UNIT))
 
         assert await days.changed() == {2: 0, 0: 0}
+
+    @pytest.mark.asyncio
+    async def test_one_change_met_by_two_verifies_in_flight_over_midnight_counts_on_both_days(self, days):
+        await days.record(_UNIT, _OTHER)
+        days.now = _MIDNIGHT - 10 * _MINUTE
+        await days.verify(_missing(_UNIT), _missing(_OTHER), took=20 * _MINUTE)
+        days.now = _MIDNIGHT + 10 * _MINUTE
+        await days.verify(_missing(_UNIT), _missing(_OTHER), took=30 * _MINUTE)
+
+        assert {ago: (day.changed_units, day.left_out) for ago, day in (await days.days()).items()} == {
+            1: (2, True), 0: (2, True)}
+
+    @pytest.mark.asyncio
+    async def test_and_on_neither_once_a_verify_that_began_after_the_first_misses_too(self, days):
+        days.now = _MIDNIGHT - 10 * _MINUTE
+        await days.verify(_missing(_UNIT), took=20 * _MINUTE)
+        days.now = _MIDNIGHT + 10 * _MINUTE
+        await days.verify(_missing(_UNIT), took=30 * _MINUTE)
+        days.now += _MINUTE
+        await days.verify(_missing(_UNIT), took=15 * _MINUTE)
+        days.now += _MINUTE
+        await days.verify(_missing(_UNIT), took=60 * _MINUTE)
+
+        assert await days.changed() == {1: 0, 0: 0}
+
+    @pytest.mark.asyncio
+    async def test_a_miss_from_before_the_week_does_not_make_one_of_it_vary(self, days):
+        await days.record(_UNIT)
+        await days.verify(_missing(_UNIT))
+        days.now += 3 * _DAY
+        await days.verify(_missing(_UNIT))
+        assert await days.changed() == {3: 0, 0: 0}
+        days.now += 5 * _DAY
+
+        before = await days.days()
+        await days.verify(unit_report(_SCRIPT, unit_class=INFRA))
+
+        assert {ago: (day.changed_units, day.left_out) for ago, day in before.items()} == {5: (1, True)}
+        assert await days.days() == before
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize('second', [
