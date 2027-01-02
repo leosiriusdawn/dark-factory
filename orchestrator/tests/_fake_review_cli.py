@@ -1,9 +1,9 @@
 """A stand-in for the claude CLI that reviews: the real CLI's files, tool servers and exits, without a model.
 
 ``install`` writes an executable that a test points ``CLAUDE_BINARY`` at. Each
-run writes the transcript the CLI would, may submit a review through whatever
-verdict-tools server its ``--mcp-config`` names (over real MCP stdio) and
-prints a result envelope. ``FakeReview`` says how a run behaves.
+run writes the transcript the CLI would, may call the tools of whatever servers
+its ``--mcp-config`` names (over real MCP stdio), its review's verdict-tools
+among them, and prints a result envelope. ``FakeReview`` says how a run behaves.
 """
 
 from __future__ import annotations
@@ -18,7 +18,7 @@ from typing import Any
 
 from _markup_corpus import corpus_specimen
 
-__all__ = ['CLI_VERSION', 'FakeReview', 'cli_runs', 'executable', 'install']
+__all__ = ['CLI_VERSION', 'FakeReview', 'cli_runs', 'executable', 'install', 'tool_log']
 
 #: A measured argument the markup guard cannot repair, so verdict-tools refuses it and spools a record.
 _UNREPAIRABLE_SUMMARY: str = corpus_specimen('toolu_012YjuXbKZAMwNAo9WR4Pvjx')['value']
@@ -37,6 +37,8 @@ class FakeReview:
     """The first runs, this many, refuse their input as the CLI does and write nothing but their log line."""
     caps: int = 0
     """The first runs after the rejected ones, this many, call a tool and then end on a usage cap, submitting nothing."""
+    tool_calls: tuple[tuple[str, str, dict[str, Any]], ...] = ()
+    """The server, tool and arguments of each call made, one after another, before the review is submitted."""
     submits: bool = True
     transcript_dir: str | None = None
     """The encoded-cwd directory of the transcript; None derives it from the run's cwd."""
@@ -88,6 +90,12 @@ def cli_runs(state: Path) -> list[dict[str, Any]]:
     ``--mcp-config`` and its environment without the credential.
     """
     log = state / 'runs.jsonl'
+    return [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
+
+
+def tool_log(state: Path) -> list[dict[str, Any]]:
+    """What the run's tool servers said: of each the names it ``listed``, then the whole ``answer`` to every call."""
+    log = state / 'tools.jsonl'
     return [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
 
 
@@ -153,26 +161,56 @@ def log_run(descendant):
         }) + '\n')
 
 
+class ToolServer:
+    def __init__(self, name):
+        server = json.loads(pathlib.Path(flag('--mcp-config')).read_text())['mcpServers'][name]
+        self.name, self.asked = name, 0
+        self.child = subprocess.Popen(
+            [server['command'], *server['args']], env={**os.environ, **server.get('env', {})},
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+        self.ask('initialize', {
+            'protocolVersion': '2025-03-26', 'capabilities': {}, 'clientInfo': {'name': 'fake', 'version': '1'}})
+        self.tell({'method': 'notifications/initialized'})
+
+    def tell(self, message):
+        self.child.stdin.write(json.dumps({'jsonrpc': '2.0', **message}) + '\n')
+        self.child.stdin.flush()
+
+    def ask(self, method, params):
+        self.asked += 1
+        self.tell({'id': self.asked, 'method': method, 'params': params})
+        for line in self.child.stdout:
+            if (answer := json.loads(line)).get('id') == self.asked:
+                return answer
+        sys.exit('%s closed before answering %s' % (self.name, method))
+
+    def call(self, tool, arguments):
+        return self.ask('tools/call', {'name': tool, 'arguments': arguments})
+
+    def close(self):
+        self.child.stdin.close()
+        self.child.wait()
+
+
 def submit_reviews(*summaries):
-    server = json.loads(pathlib.Path(flag('--mcp-config')).read_text())['mcpServers']['verdict-tools']
-    child = subprocess.Popen(
-        [server['command'], *server['args']], env={**os.environ, **server.get('env', {})},
-        stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+    server = ToolServer('verdict-tools')
+    for summary in summaries:
+        server.call('submit_review_verdict', {
+            'reviewer': 'reviewer_comprehensive', 'verdict': 'PASS', 'issues': [], 'summary': summary})
+    server.close()
 
-    def ask(request, method, params):
-        child.stdin.write(json.dumps({'jsonrpc': '2.0', 'id': request, 'method': method, 'params': params}) + '\n')
-        child.stdin.flush()
-        if not any(json.loads(line).get('id') == request for line in child.stdout):
-            sys.exit('the verdict server closed before answering ' + method)
 
-    ask(1, 'initialize', {
-        'protocolVersion': '2025-03-26', 'capabilities': {}, 'clientInfo': {'name': 'fake', 'version': '1'}})
-    child.stdin.write(json.dumps({'jsonrpc': '2.0', 'method': 'notifications/initialized'}) + '\n')
-    for request, summary in enumerate(summaries, start=2):
-        ask(request, 'tools/call', {'name': 'submit_review_verdict', 'arguments': {
-            'reviewer': 'reviewer_comprehensive', 'verdict': 'PASS', 'issues': [], 'summary': summary}})
-    child.stdin.close()
-    child.wait()
+def call_tools(calls):
+    servers = {name: ToolServer(name) for name in dict.fromkeys(name for name, _, _ in calls)}
+    with (state / 'tools.jsonl').open('a') as log:
+        for name, server in servers.items():
+            listed = server.ask('tools/list', {}).get('result', {}).get('tools', [])
+            log.write(json.dumps({'server': name, 'listed': [tool['name'] for tool in listed]}) + '\n')
+        for name, tool, arguments in calls:
+            log.write(json.dumps({
+                'server': name, 'tool': tool, 'answer': servers[name].call(tool, arguments)}) + '\n')
+    for server in servers.values():
+        server.close()
 
 
 if rejected:
@@ -185,6 +223,8 @@ while behaviour['hangs'] or (behaviour['waits_for'] and not pathlib.Path(behavio
 if behaviour['edits']:
     with open(behaviour['edits'], 'a') as edited:
         edited.write('changed by the reviewer\n')
+if behaviour['tool_calls'] and not capped:
+    call_tools(behaviour['tool_calls'])
 if behaviour['submits'] and not capped:
     submit_reviews(*filter(None, (behaviour['leaked_summary'], behaviour['summary'])))
 while behaviour['lingers']:

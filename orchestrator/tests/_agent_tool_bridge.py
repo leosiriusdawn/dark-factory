@@ -73,6 +73,7 @@ __all__ = [
 
 ROOT: Final = '/srv/dark-factory'
 CALLER: Final = Caller(project_id=PROJECT, project_root=ROOT, task_id=TASK, role='implementer')
+"""The agent of a scene that was given no other spec."""
 IDENTITY_HEADER: Final = 'X-Escalation-Identity'
 
 
@@ -88,6 +89,8 @@ class ToolScene:
     revoked: set[str] = field(default_factory=set)
     """The hosts the operator no longer trusts."""
     spec: AgentAttemptSpec = field(default_factory=attempt_spec)
+    relayed: Mapping[McpServer, Mapping[str, ToolPolicy]] = field(default_factory=lambda: relayed_tools(IMPLEMENTER))
+    """The tools the attempt's role is granted."""
 
     def ledger(self, **overrides: Any) -> AgentLedger:
         """The journal as a controller that has just started opens it."""
@@ -109,6 +112,12 @@ class ToolScene:
     def attempt(self) -> RequestRef:
         return RequestRef.of(self.spec)
 
+    @property
+    def caller(self) -> Caller:
+        identity = self.spec.identity
+        return Caller(
+            project_id=identity.project_id, project_root=ROOT, task_id=identity.task_id, role=identity.role)
+
     async def happened(self, *events: AttemptEvent, by: Owner = Owner.WORKFLOW) -> None:
         await self.ledger().apply_all(self.attempt, [(event, by) for event in events])
 
@@ -117,19 +126,18 @@ class ToolScene:
 
     def broker(
         self, *, ref: RequestRef | None = None, servers: Collection[McpServer] = tuple(McpServer),
-        policies: Mapping[McpServer, Mapping[str, ToolPolicy]] | None = None, ledger: AgentLedger | None = None,
+        ledger: AgentLedger | None = None,
     ) -> AgentToolBroker:
         """The production broker of the attempt, for the *servers* its role is granted."""
-        relayed = relayed_tools(IMPLEMENTER) if policies is None else policies
         entries = {
             McpServer.FUSED_MEMORY: self.memory.entry(),
-            McpServer.ESCALATION: self.escalation.entry(**{IDENTITY_HEADER: CALLER.agent_id}),
+            McpServer.ESCALATION: self.escalation.entry(**{IDENTITY_HEADER: self.caller.agent_id}),
         }
         return AgentToolBroker(
-            ledger=ledger or self.ledger(), ref=ref or self.attempt, caller=CALLER,
-            relayed={server: relayed[server] for server in servers},
+            ledger=ledger or self.ledger(), ref=ref or self.attempt, caller=self.caller,
+            relayed={server: self.relayed[server] for server in servers},
             servers={
-                server: CentralServer.from_entry(entries[server], caller=CALLER, retry_backoffs=(0.0, 0.0))
+                server: CentralServer.from_entry(entries[server], caller=self.caller, retry_backoffs=(0.0, 0.0))
                 for server in servers},
             revoked_hosts=lambda: frozenset(self.revoked))
 
