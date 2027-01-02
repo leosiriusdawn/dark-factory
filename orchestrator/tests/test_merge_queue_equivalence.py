@@ -10,6 +10,7 @@ Covers:
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import sqlite3
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
@@ -105,6 +106,12 @@ def _make_module_config(
 
 
 class TestPostMergePyrightResult:
+    def test_is_frozen(self):
+        """One scripted instance answers every landing, so no landing may edit it."""
+        pytest.raises(
+            dataclasses.FrozenInstanceError, setattr, PostMergePyrightResult(), 'detail', 'edited',
+        )
+
     def test_empty_result_is_not_broken(self):
         result = PostMergePyrightResult()
         assert result.broken is False

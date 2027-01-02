@@ -1,11 +1,11 @@
 """Merge-lane data types and registries (MQ-refactor task α; PRD task ζ1).
 
 The request / outcome / item / entry dataclasses and the registries that
-own them, plus the value types that cross the lane's ports:
-``PostMergePyrightResult``, and ``DiskGuardOutcome`` and ``EscalationRecord``,
-each of which wraps exactly what the collaborator behind a port produces or
-consumes today, frozen so a value handed across a port is never mutated by
-the other side.
+own them, plus the value types that cross the lane's ports
+(``DiskGuardOutcome``, ``PostMergePyrightResult``, ``EscalationRecord``): each
+of those wraps exactly what the collaborator behind a port produces or
+consumes today, frozen so neither side of a port reassigns a field of a value
+handed across it.
 """
 
 from __future__ import annotations
@@ -2898,7 +2898,7 @@ class DiskGuardOutcome:
     reason: str | None
 
 
-@dataclass
+@dataclass(frozen=True)
 class PostMergePyrightResult:
     """Structured return value from
     ``orchestrator/src/orchestrator/merge_lane/gates.py::_check_post_merge_pyright``.
