@@ -127,6 +127,16 @@ def sent_alone(
     return _row(EventType.merge_batch_state, at, None, data)
 
 
+def made_new_again(requests: Sequence[str], at: datetime, *, red_commit: str) -> Row:
+    """The merge_batch_state row that the fallback of *red_commit*'s red batch writes for its cleared members."""
+    data = {
+        'change': RowChange.UNCLEARED.value, 'request_ids': list(requests), 'red_set': observation_id_of(red_commit),
+        'scanning': False,
+    }
+    assert read_change_row(data).change is RowChange.UNCLEARED
+    return _row(EventType.merge_batch_state, at, None, data)
+
+
 def observed(
     requests: Sequence[str], at: datetime, *, merge_commit: str, red: bool = False, plan: RulePlan | None = None,
 ) -> Row:

@@ -19,6 +19,7 @@ from merge_verify_rows import (
     finalized,
     heartbeat,
     lease,
+    made_new_again,
     observed,
     plan_of,
     queued,
@@ -301,9 +302,10 @@ class TestAvailableAndTaken:
         assert '  reached a cap (12 new, 3 in all): 1 of 1 (100.0%)' in out[self.TITLE]
 
     @pytest.mark.parametrize(
-        'text', ['merge_evidence: {max_fresh: [', 'merge_evidence: {max_fresh: 0}\n'], ids=['does not parse', 'refused'],
+        'text', ['merge_evidence: {max_fresh: [', 'merge_evidence: {max_fresh: 0}\n', '- merge_evidence\n'],
+        ids=['does not parse', 'refused', 'not a mapping'],
     )
-    def test_a_config_that_does_not_parse_or_is_refused_exits_2_naming_it(
+    def test_a_config_that_cannot_be_read_as_one_exits_2_naming_it(
         self, make_runs_db, tmp_path, capsys, text,
     ):
         config = self.configure(tmp_path, text)
@@ -372,6 +374,33 @@ class TestFollowUpVerifies:
         assert counted(out[self.TITLE]) == [
             '  1 of 1 red batches took the fallback: 0 follow-up verifies, 0.0s',
             '    2026-12-20T12:00Z  unscannable  members 2  follow-ups 0  0.0s',
+        ]
+
+    def test_a_red_batch_of_cleared_members_only_took_the_fallback_too(self, report):
+        out = report([
+            *red_batch(0, ['mr-1', 'mr-2'], 'red-1'),
+            made_new_again(['mr-1', 'mr-2'], at(0), red_commit='red-1'),
+            verified('t1', ['mr-1'], at(20), 600.0, merge_sha='next-1'),
+        ])
+
+        assert counted(out[self.TITLE]) == [
+            '  1 of 1 red batches took the fallback: 1 follow-up verifies, 600.0s',
+            '    2026-12-20T12:00Z  all members cleared  members 2  follow-ups 1  600.0s',
+        ]
+        assert '    fallback: all members cleared: 1' in out['red batches']
+
+    def test_a_red_batch_of_new_and_cleared_members_is_one_fallback_with_its_alone_rows_reason(self, report):
+        out = report([
+            *red_batch(0, ['mr-1', 'mr-2'], 'red-1'),
+            made_new_again(['mr-2'], at(0), red_commit='red-1'),
+            sent_alone(['mr-1'], at(0), red_commit='red-1'),
+            verified('t1', ['mr-1'], at(20), 600.0, merge_sha='alone-1'),
+            verified('t2', ['mr-2'], at(40), 100.0, merge_sha='next-2'),
+        ])
+
+        assert counted(out[self.TITLE]) == [
+            '  1 of 1 red batches took the fallback: 2 follow-up verifies, 700.0s',
+            '    2026-12-20T12:00Z  unscannable  members 2  follow-ups 2  700.0s',
         ]
 
     def test_a_red_batch_a_scan_took_is_not_counted_on_the_fallback(self, report):

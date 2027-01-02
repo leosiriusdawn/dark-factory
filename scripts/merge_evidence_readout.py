@@ -87,10 +87,13 @@ from orchestrator.merge_test_schedule.leaks import LeakClass, LeakTransition
 from shared.merge_evidence import Check, Evidence, NoEvidence
 from shared.project_layout import runs_db
 from shared.runs_read.events import MalformedEventRow
+from shared.yaml_memo import load_yaml_file
 
 EXIT_FAULT = 2
 #: How long before the window a request that landed in it may have been queued and first verified.
 WAIT_LOOKBACK = timedelta(days=7)
+#: The fallback of a red batch with no new member: the lane sends none of its members alone, so no row names a reason.
+ALL_CLEARED = 'all members cleared'
 SECTION_PREFIX = '-- '
 INDENT = '  '
 
@@ -207,9 +210,9 @@ class EvidenceRows:
         """The newest merge_scan row of *observation_id*."""
         return self._scans_by_id.get(observation_id)
 
-    def alone_reason_of(self, red_set: str) -> str | None:
-        """The fallback the first 'alone' row of the red batch *red_set* names."""
-        return self._alone_reasons.get(red_set)
+    def fallback_of(self, red_set: str) -> str | None:
+        """The fallback the red batch *red_set* took: its 'alone' row's reason, or ALL_CLEARED on an 'uncleared' row only."""
+        return self._fallback_reasons.get(red_set)
 
     @cached_property
     def _observations_by_id(self) -> Mapping[str, MergeObservationRecord]:
@@ -220,12 +223,15 @@ class EvidenceRows:
         return {row.record.observation_id: row.record for row in self.scans}
 
     @cached_property
-    def _alone_reasons(self) -> Mapping[str, str]:
-        reasons: dict[str, str] = {}
+    def _fallback_reasons(self) -> Mapping[str, str]:
+        found: dict[str, str] = {}
         for row in self.changes_of(RowChange.ALONE):
             if row.record.red_set is not None and row.record.alone_reason is not None:
-                reasons.setdefault(row.record.red_set, row.record.alone_reason)
-        return reasons
+                found.setdefault(row.record.red_set, row.record.alone_reason)
+        for row in self.changes_of(RowChange.UNCLEARED):
+            if row.record.red_set is not None:
+                found.setdefault(row.record.red_set, ALL_CLEARED)
+        return found
 
 
 # ---------------------------------------------------------------------------
@@ -453,11 +459,11 @@ def batch_sizes(rows: EvidenceRows) -> list[str]:
 
 
 def red_route(rows: EvidenceRows, observation_id: str) -> str:
-    """Where a red batch went: its scan's end, else the fallback an alone row names, else nowhere recorded."""
+    """Where a red batch went: its scan's end, else the fallback it took, else nowhere recorded."""
     scan = rows.scan_of(observation_id)
     if scan is not None:
         return scan_route(scan)
-    reason = rows.alone_reason_of(observation_id)
+    reason = rows.fallback_of(observation_id)
     return 'no route recorded' if reason is None else f'fallback: {reason}'
 
 
@@ -847,7 +853,7 @@ def available_and_taken(rows: EvidenceRows) -> list[str]:
 
 @dataclass(frozen=True)
 class Fallback:
-    """A red batch whose members were sent to verify alone, and the completed verifies that followed it up."""
+    """A red batch whose members went back to be verified again, and the completed verifies that followed it up."""
 
     red_at: datetime
     reason: str
@@ -856,9 +862,10 @@ class Fallback:
 
 
 RULE_FOLLOW_UPS = (
-    'per red batch no scan took, whose members an alone row sent to verify alone: the completed verifies that ended '
-    "after the red verdict and inside the window, name one of the batch's own members and ran on another commit; each "
-    'counts once, under the earliest red batch that held one of its requests; a cancelled verify is not counted'
+    'per red batch no scan took, whose new members an alone row sent to verify alone or whose cleared members an '
+    'uncleared row made new again: the completed verifies that ended after the red verdict and inside the window, name '
+    "one of the batch's own members and ran on another commit; each counts once, under the earliest red batch that "
+    'held one of its requests; a cancelled verify is not counted'
 )
 
 
@@ -867,7 +874,7 @@ def fallbacks(rows: EvidenceRows) -> list[Fallback]:
     found: list[Fallback] = []
     taken: set[VerifyRun] = set()
     for red in sorted(red_batches_of(rows), key=lambda row: row.at):
-        reason, tree = rows.alone_reason_of(red.record.observation_id), red.record.tree
+        reason, tree = rows.fallback_of(red.record.observation_id), red.record.tree
         if reason is None or tree is None:
             continue
         members = frozenset(member.request_id for member in tree.own_members)
@@ -1298,7 +1305,14 @@ def _fault(message: object) -> int:
 
 
 def project_caps(config_path: Path) -> Caps:
-    """The batch caps *config_path*'s project runs with: the shipped ones under those the file sets."""
+    """The batch caps *config_path*'s project runs with: the shipped ones under those the file sets.
+
+    YamlSettingsSource merges the file as a mapping unchecked, so a file that
+    holds something else is refused here, with a ValueError.
+    """
+    document = load_yaml_file(config_path) if config_path.exists() else {}
+    if not isinstance(document, Mapping):
+        raise ValueError(f'top level is a {type(document).__name__}, expected a mapping')
     layers = YamlSettingsSource(OrchestratorConfig, config_path)()
     return Caps.of(MergeEvidenceConfig.model_validate(layers.get('merge_evidence') or {}))
 
