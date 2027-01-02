@@ -135,9 +135,8 @@ class _SceneTimedClock(FakeClock):
         super().__init__(content_mtime=1.0, content_tick=1.0)
 
     async def sleep(self, secs: float) -> None:
-        self.sleeps.append(secs)
-        self.mono += secs
-        await asyncio.sleep(min(secs, self.sleep_cap))
+        self.time -= secs  # FakeClock.sleep adds it back before it first suspends
+        await super().sleep(secs)
 
 
 @dataclass(frozen=True)
