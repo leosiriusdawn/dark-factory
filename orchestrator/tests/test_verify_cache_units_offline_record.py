@@ -71,9 +71,9 @@ class _Command:
     session: docs.Session | None = None
 
     async def __call__(
-        self, command: str, cwd: Path, timeout: float, *, env: dict[str, str], log_path: Path,
+        self, cmd: str, cwd: Path, timeout: float, *, env: dict[str, str], log_path: Path,
     ) -> tuple[int, str, bool]:
-        self.started.append((command, cwd, timeout))
+        self.started.append((cmd, cwd, timeout))
         self.env, self.log_path = env, log_path
         session_dir = Path(env[docs.SESSION_VARIABLE])
         self.session = docs.load_session((session_dir / journal.SESSION_FILE).read_bytes())
@@ -91,7 +91,7 @@ class _Scene:
     events: EventStore
     runs_db: Path
     command: _Command = field(default_factory=_Command)
-    cache: VerifyCacheConfig = _LISTED
+    cache: VerifyCacheConfig = field(default_factory=lambda: _LISTED)
 
     async def record(self) -> RecordOutcome:
         config = OrchestratorConfig(project_root=self.tree, verify_cache=self.cache, verify_env=_VERIFY_ENV)

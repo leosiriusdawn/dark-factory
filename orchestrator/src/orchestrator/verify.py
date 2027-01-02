@@ -8929,7 +8929,8 @@ def _lint_error_tally(output: str) -> str | None:
 
 #: What each leg command is given afresh, by run_verification or by the scope it is launched in: no
 #: test unit starts with them, so they never make its command differ from one verify to the next.
-_PER_LEG_VARIABLES: Final = frozenset({
+#: The offline recording of test units names them too (verify_cache/units/offline_record.py).
+PER_LEG_VARIABLES: Final = frozenset({
     PYTEST_TEMP_ROOT_ENV, VERIFY_EVENT_LOG_ENV, TEST_COUNTS_ENV, _SCOPE_INVOCATION_ENV,
 })
 
@@ -9731,7 +9732,7 @@ async def run_verification(
             return contextlib.nullcontext()
         return test_units.session(
             module_prefix, verify_evidence.Leg(label), leg_env=verify_env, first_of_leg=first_of_leg,
-            timeout=_longest_run_secs(config, timeout), dispatcher_variables=_PER_LEG_VARIABLES,
+            timeout=_longest_run_secs(config, timeout), dispatcher_variables=PER_LEG_VARIABLES,
         )
 
     async def _run_or_skip_timed(
