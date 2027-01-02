@@ -14,7 +14,7 @@ import logging
 import os
 import re
 import subprocess
-from datetime import datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -27,6 +27,7 @@ from _orch_helpers import (
     stamp_stock_routing_config,
 )
 from _packaged_defaults import load_packaged_defaults
+from escalation.queue import EscalationQueue
 from pydantic import ValidationError
 from shared.account_reserve import WorkClass, WorkKind, resolve_work_class
 from shared.agent_failure import AgentFailureKind, classify_agent_failure
@@ -34,6 +35,7 @@ from shared.cap_markers import REAL_CLI_CAP_HIT_MESSAGES
 from shared.cli_invoke import DEFAULT_CAP_WAIT_SANITY_SECS, AllAccountsCappedException, RetryClock
 from shared.cli_result import AgentResult, SubprocessResult
 from shared.config_dir import TaskConfigDir
+from shared.cost_store import CostStore
 from shared.invocation_outcome import CapHit
 from shared.mcp_tool_catalogue import MCP_TOOL_CATALOGUE
 from shared.process_cost import ProcessCostBasis
@@ -58,6 +60,7 @@ from orchestrator.mcp_lifecycle import ESCALATION_IDENTITY_ENV
 from orchestrator.scheduler import Scheduler
 from orchestrator.task_priority import TaskPriority
 from orchestrator.triage_text import PASSAGE_CHARS
+from orchestrator.unblock_auto_cap import CAP_LATCH_KEY
 
 pytestmark = pytest.mark.medium
 
@@ -3967,7 +3970,7 @@ def _proposal_result(risk_label: str = 'human-review-required'):
 async def _investigate(
     worktree: Path, scheduler, *, reason: str,
     risk_label: str = 'human-review-required', invoke: AsyncMock | None = None,
-    config=None, event_store=None,
+    config=None, event_store=None, cost_store=None, escalation_queue=None,
 ) -> AsyncMock:
     from orchestrator.dry_run_unblock import run_dry_run_unblock
 
@@ -3983,6 +3986,8 @@ async def _investigate(
             mcp=MagicMock(),
             config=config if config is not None else _make_config(),
             event_store=event_store,
+            cost_store=cost_store,
+            escalation_queue=escalation_queue,
         )
     return invoke
 
@@ -4244,6 +4249,117 @@ class TestPriorInvestigationCoversReblock:
         await _investigate(repo, scheduler, reason='verify exhausted', invoke=invoke)
 
         assert invoke.await_count == 2
+
+
+async def _ledger_investigations(ledger: CostStore, count: int) -> None:
+    """Record *count* cheap investigations of the covered task, all in the last hour."""
+    at = (datetime.now(UTC) - timedelta(minutes=30)).isoformat()
+    for _ in range(count):
+        await ledger.save_invocation(
+            run_id='r', task_id=_COVER_TASK_ID, project_id='p', account_name='a',
+            model='sonnet', role='unblock_auto', cost_usd=0.1, input_tokens=None,
+            output_tokens=None, cache_read_tokens=None, cache_create_tokens=None,
+            duration_ms=1, capped=False, started_at=at, completed_at=at,
+        )
+
+
+def _config_of_project(project_id: str):
+    config = _make_config()
+    config.fused_memory.project_id = project_id
+    return config
+
+
+@pytest.mark.asyncio
+class TestInvestigationCapGate:
+    """The per-task cap (orchestrator/src/orchestrator/unblock_auto_cap.py) is asked before anything is spent."""
+
+    async def test_a_latched_task_starts_no_agent(self, tmp_path):
+        repo = _feature_repo(tmp_path)
+        scheduler = _RecordingScheduler(
+            {'dry_run_proposals': [], CAP_LATCH_KEY: {'latched': True}},
+        )
+
+        invoke = await _investigate(repo, scheduler, reason='verify exhausted')
+
+        invoke.assert_not_awaited()
+        assert await _proposals(scheduler) == []
+        assert not (repo / '.task' / f'claude-config-{_COVER_TASK_ID}-unblock').exists()
+
+    async def test_a_task_over_the_cap_trips_it_in_place_of_investigating(self, tmp_path):
+        repo = _feature_repo(tmp_path)
+        scheduler = _fresh_scheduler()
+        queue = EscalationQueue(tmp_path / 'esc')
+        async with CostStore(tmp_path / 'runs.db') as ledger:
+            await _ledger_investigations(ledger, 15)
+
+            invoke = await _investigate(
+                repo, scheduler, reason='verify exhausted',
+                config=_config_of_project('p'), cost_store=ledger, escalation_queue=queue,
+            )
+
+        invoke.assert_not_awaited()
+        assert (await _proposals(scheduler))[-1]['status'] == 'cap_exceeded'
+        [record] = queue.get_by_task(_COVER_TASK_ID, status='pending', level=1)
+        assert record.category == 'unblock_auto_cap_exceeded'
+        assert record.worktree == str(repo)
+
+    async def test_a_task_under_the_cap_is_investigated(self, tmp_path):
+        repo = _feature_repo(tmp_path)
+        scheduler = _fresh_scheduler()
+        async with CostStore(tmp_path / 'runs.db') as ledger:
+            await _ledger_investigations(ledger, 2)
+
+            invoke = await _investigate(
+                repo, scheduler, reason='verify exhausted',
+                config=_config_of_project('p'), cost_store=ledger,
+            )
+
+        assert invoke.await_count == 1
+        latest = (await _proposals(scheduler))[-1]
+        assert latest['proposal_text'] == 'Re-spec the task'
+        assert 'status' not in latest
+
+    async def test_a_latched_task_is_counted_as_refused_even_when_its_proposal_covers(
+        self, tmp_path,
+    ):
+        repo = _feature_repo(tmp_path)
+        scheduler = _fresh_scheduler()
+        await _investigate(repo, scheduler, reason='verify exhausted')
+        await scheduler.update_task(
+            _COVER_TASK_ID, {CAP_LATCH_KEY: {'latched': True}}, metadata_mode='merge',
+        )
+        event_store = MagicMock()
+
+        await _investigate(repo, scheduler, reason='verify exhausted', event_store=event_store)
+
+        [skip] = _phase_skipped_emits(event_store)
+        assert skip.kwargs['data']['reason'] == 'dry_run_cap_exceeded'
+
+    async def test_the_cap_entry_does_not_cover_the_block_after_a_clear(self, tmp_path):
+        repo = _feature_repo(tmp_path)
+        queue = EscalationQueue(tmp_path / 'esc')
+        scheduler = _fresh_scheduler()
+        async with CostStore(tmp_path / 'runs.db') as ledger:
+            await _ledger_investigations(ledger, 15)
+            over_the_cap = functools.partial(
+                _investigate, repo, scheduler, reason='verify exhausted',
+                config=_config_of_project('p'), cost_store=ledger, escalation_queue=queue,
+            )
+            await over_the_cap()
+            assert (await _proposals(scheduler))[-1]['status'] == 'cap_exceeded'
+            await scheduler.update_task(
+                _COVER_TASK_ID,
+                {CAP_LATCH_KEY: {
+                    'latched': False,
+                    'cleared_at': datetime.now(UTC).isoformat(),
+                    'cleared_by': 'human:leo',
+                }},
+                metadata_mode='merge',
+            )
+
+            invoke = await over_the_cap()
+
+        assert invoke.await_count == 1
 
 
 # ---------------------------------------------------------------------------
