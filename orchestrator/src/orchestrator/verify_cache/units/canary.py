@@ -57,6 +57,7 @@ from orchestrator.verify_cache.units.observations import Ask, Checkout
 CANARY_SECONDS: Final = 300.0
 #: How long the processes of a client stopped at the bound have to be gone.
 _GONE_SECONDS: Final = 10.0
+_LOOK_AGAIN_SECONDS: Final = 0.01
 _UNIT: Final = 'canary.sh'
 _VISIBLE, _HIDDEN = 'visible', 'hidden'
 _HIDDEN_AS_RECORDED: Final = 'hidden\n'
@@ -198,8 +199,9 @@ class _Canary:
         return left
 
     def run_client(self, arguments: list[str], session_dir: Path) -> None:
-        """Runs the client for *session_dir* in a process session of its own, which is ended whole
-        once the canary's time is over."""
+        """Runs the client for *session_dir* in a process session of its own, and returns once every process
+        of that session has ended: when the client is back, the unit's tracer may still be writing its
+        trace. What still runs once the canary's time is over is killed."""
         env = {name: value for name, value in os.environ.items() if not name.startswith(SESSION_VARIABLE_PREFIX)}
         client = subprocess.Popen(
             [str(self.client), *arguments], cwd=self._checkout, start_new_session=True,
@@ -208,6 +210,9 @@ class _Canary:
         )
         try:
             client.wait(self.left())
+            while collector.running_in_session(client.pid):
+                self.left()
+                time.sleep(_LOOK_AGAIN_SECONDS)
         except (_Failed, subprocess.TimeoutExpired) as exc:
             raise _Failed(f'it did not finish within {self.seams.seconds:.0f} s') from exc
         finally:
@@ -246,7 +251,7 @@ def _never_due(directory: Path) -> CanaryRun:
 
 
 def _end_session(leader: subprocess.Popen[bytes]) -> None:
-    """Kills every process of the session *leader* leads, which a client that came back left none of."""
+    """Kills every process still running of the session *leader* leads."""
     deadline = time.monotonic() + _GONE_SECONDS
     while running := collector.running_in_session(leader.pid):
         for pid in running:
@@ -257,7 +262,7 @@ def _end_session(leader: subprocess.Popen[bytes]) -> None:
         leader.poll()
         if time.monotonic() > deadline:
             raise _Failed(f'the processes {sorted(running)} of its client could not be stopped')
-        time.sleep(0.01)
+        time.sleep(_LOOK_AGAIN_SECONDS)
     leader.poll()
 
 
