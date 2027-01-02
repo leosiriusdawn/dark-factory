@@ -33,11 +33,13 @@ from _merge_lane_fakes import (
     LaneRun,
     VerifyScript,
     branch_merge_request,
+    delegates_to,
     fails,
     hangs_until,
     lane_scene_config,
     lane_state,
     make_lane,
+    passes,
     running_lane,
     slot_states,
 )
@@ -50,6 +52,7 @@ from orchestrator.event_store import EventStore, EventType
 from orchestrator.git_ops import GitOps
 from orchestrator.merge_lane import ClockPort, MergeLane
 from orchestrator.merge_lane.types import MergeOutcome, MergeRequest
+from orchestrator.verify import VerifyResult
 from orchestrator.verify_runner import result_to_json
 
 pytestmark = pytest.mark.medium
@@ -302,9 +305,17 @@ class TestAnAdoptedRemoteVerify:
     ) -> None:
         head_entered, head_release = asyncio.Event(), asyncio.Event()
         clock = _SceneTimedClock()
+
+        async def takes_40s(*_args: Any, **_options: Any) -> VerifyResult:
+            clock.wall += 40.0
+            return passes().result
+
         s = _scene(
             git_repo, git_config, policy='prefer_local', laptop=_Laptop(git_repo, first_verify='passes'),
-            verifier=FakeVerifier(scripts={'rc-head': hangs_until(head_release, entered=head_entered)}),
+            verifier=FakeVerifier(scripts={
+                'rc-warm-up': delegates_to(takes_40s),
+                'rc-head': hangs_until(head_release, entered=head_entered),
+            }),
             clock=clock,
         )
 
@@ -314,6 +325,7 @@ class TestAnAdoptedRemoteVerify:
                 assert warm_up_out.status == 'done', warm_up_out
                 head = await s.submit('rc-head')
                 await run.reaches(head_entered, label='the head verifying on local', unresolved=[head])
+                clock.wall += 10.0
                 follower = await s.submit('rc-follower')
                 outcomes: list[MergeOutcome] = [await run.outcome(req) for req in (head, follower)]
             finally:
