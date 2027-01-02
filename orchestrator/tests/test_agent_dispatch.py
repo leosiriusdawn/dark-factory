@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 from collections.abc import Awaitable, Callable
@@ -9,16 +10,18 @@ from typing import Any
 
 import pytest
 from _agent_attempt_fakes import attempt_spec
-from _agent_dispatch_scene import DispatchScene, dispatching
+from _agent_dispatch_scene import CentralTools, DispatchScene, central_tools, dispatching
 from _agent_frame_relay import Fate, FrameFault
 from _agent_recovery_rig import LOST_SEAL, scene
 from _agent_review_scene import reviews
 from _agent_transport_rig import CREDENTIAL, VERDICT, WORKER_IDENTITY, rig, worker_host
+from _central_server_fake import tool_result
 from shared.cli_result import AgentResult, RemoteAttempt
 from shared.run_events import EventType
 
 from orchestrator.agent_attempt_state import (
     AttemptState,
+    EffectOutcome,
     FenceReason,
     Owner,
 )
@@ -27,9 +30,9 @@ from orchestrator.agent_host_health import HostFailed
 from orchestrator.agent_host_ssh import host_binding
 from orchestrator.agent_hosts import AgentHosts
 from orchestrator.agent_pool import NotPlaced, NotPlacedReason
-from orchestrator.agent_protocol import Interrupted, Side, protocol_identity
+from orchestrator.agent_protocol import Interrupted, Side, ToolReply, protocol_identity
 
-__all__ = ['dispatching', 'reviews', 'rig', 'scene', 'worker_host']
+__all__ = ['central_tools', 'dispatching', 'reviews', 'rig', 'scene', 'worker_host']
 
 pytestmark = [pytest.mark.asyncio, pytest.mark.medium]
 
@@ -257,14 +260,116 @@ class TestAnAttemptThatIsNotResolved:
         assert dispatching.here.runs == []
 
     async def test_because_its_worker_asked_for_a_service_of_this_workstation(
-        self, dispatching: DispatchScene,
+        self, dispatching: DispatchScene, central_tools: CentralTools,
     ) -> None:
-        dispatching.rig.worker.calls_a_tool = True
+        dispatching.rig.worker.tool_calls = [('fused-memory', 'add_memory', {})]
         with pytest.raises(AttemptUnresolved):
-            await dispatching.reviews.launch(dispatching.session())
+            await central_tools.scene.reviews.launch(dispatching.session(), mcp_config={'mcpServers': {
+                'fused-memory': central_tools.memory.entry()}})
         fence = (await dispatching.record()).fence
         assert fence is not None
         assert fence.event.reason is FenceReason.PROTOCOL_VIOLATION
+        assert central_tools.memory.requests == []
+
+
+def _said(reply: ToolReply) -> str:
+    assert reply.is_error
+    return str(reply.result)
+
+
+@pytest.mark.real_mcp_session
+class TestAnAgentWithCentralTools:
+    async def test_reaches_them_as_this_workstations_task(
+        self, dispatching: DispatchScene, central_tools: CentralTools,
+    ) -> None:
+        worker, root = dispatching.rig.worker, str(dispatching.reviews.project)
+        worker.tool_calls = [
+            ('fused-memory', 'search', {'query': 'q'}),
+            ('escalation', 'escalate_info', {'summary': 's', 'category': 'risk_identified'})]
+        session = central_tools.session()
+
+        result = await central_tools.launch(session)
+        delivered = await dispatching.record()
+        await session.charged(result)
+        ended = await dispatching.record()
+
+        agent = f'claude-task-42-{ROLE}'
+        assert result.remote_attempt is not None
+        assert dispatching.reviews.artifacts.read_verdict(ROLE) == json.loads(VERDICT)
+        assert central_tools.memory.calls('search') == [
+            {'query': 'q', 'project_id': 'dark_factory', 'caller_agent_id': agent, 'caller_task_id': '42'}]
+        assert central_tools.escalation.applied == [('escalate_info', {
+            'summary': 's', 'category': 'risk_identified', 'task_id': '42', 'agent_role': ROLE, 'project_root': root})]
+        assert {request.headers['x-escalation-identity'] for request in central_tools.escalation.requests} == {
+            central_tools.IDENTITY}
+        assert [reply.is_error for reply in worker.replies.values()] == [False, False]
+        [effect] = delivered.effects
+        assert (effect.call.tool, effect.outcome) == ('escalate_info', EffectOutcome.APPLIED)
+        assert effect.response is not None
+        assert ended.state is S.SETTLED
+        assert [effect.response for effect in ended.effects] == [None]
+
+    async def test_is_delivered_only_once_its_last_change_has_its_outcome(
+        self, dispatching: DispatchScene, central_tools: CentralTools,
+    ) -> None:
+        release = central_tools.memory.tool('submit_task').hold()
+        dispatching.rig.worker.tool_calls = [('fused-memory', 'submit_task', {'title': 't'})]
+        dispatching.rig.worker.calls_at_once = True
+
+        launching = asyncio.create_task(central_tools.launch())
+        await central_tools.memory.has_applied('submit_task')
+        waiting = await dispatching.rig.journaled(lambda record: record.state is S.STAGED)
+        undelivered = dispatching.reviews.artifacts.read_verdict(ROLE)
+        release.set()
+        result = await launching
+
+        assert [effect.outcome for effect in waiting.effects] == [None]
+        assert undelivered is None
+        assert result.remote_attempt is not None
+        assert [effect.outcome for effect in (await dispatching.record()).effects] == [EffectOutcome.APPLIED]
+        assert dispatching.reviews.artifacts.read_verdict(ROLE) is not None
+
+    async def test_is_left_to_recovery_when_nobody_knows_what_it_changed(
+        self, dispatching: DispatchScene, central_tools: CentralTools,
+    ) -> None:
+        central_tools.memory.tool('submit_task').cuts = 1
+        dispatching.rig.worker.tool_calls = [('fused-memory', 'submit_task', {'title': 't'})]
+
+        with pytest.raises(AttemptUnresolved):
+            await central_tools.launch()
+        record = await dispatching.record()
+        with pytest.raises(AttemptUnresolved):
+            await central_tools.launch()
+
+        assert (record.state, record.owner) == (S.STAGED, Owner.RECOVERY)
+        assert record.publication is None
+        assert [effect.outcome for effect in record.effects] == [EffectOutcome.UNKNOWN]
+        assert dispatching.reviews.artifacts.read_verdict(ROLE) is None
+        assert dispatching.here.runs == []
+        assert len(central_tools.memory.calls('submit_task')) == 1
+
+    async def test_loses_them_when_its_host_is_revoked(
+        self, dispatching: DispatchScene, central_tools: CentralTools,
+    ) -> None:
+        pool = dispatching.pool()
+
+        def revoke(arguments: Any) -> dict[str, Any]:
+            pool.hosts = dispatching.roster(trust={})
+            return tool_result({'results': []})
+
+        central_tools.memory.tool('search').answer = revoke
+        dispatching.rig.worker.tool_calls = [
+            ('fused-memory', 'search', {'query': 'first'}), ('fused-memory', 'search', {'query': 'second'}),
+            ('escalation', 'escalate_info', {'summary': 's'})]
+
+        await central_tools.launch(central_tools.session(hosts=pool))
+
+        first, second, third = dispatching.rig.worker.replies.values()
+        assert not first.is_error
+        assert 'no longer trusted' in _said(second)
+        assert 'no longer trusted' in _said(third)
+        assert [call['query'] for call in central_tools.memory.calls('search')] == ['first']
+        assert central_tools.escalation.requests == []
 
 
 async def test_an_interrupted_reviewer_leaves_an_unknown_cost_and_no_verdict(dispatching: DispatchScene) -> None:

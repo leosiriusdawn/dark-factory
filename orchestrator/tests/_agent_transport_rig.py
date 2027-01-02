@@ -14,7 +14,7 @@ import contextlib
 import json
 import socket
 import subprocess
-from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -80,6 +80,7 @@ from orchestrator.agent_protocol import (
     Status,
     ToolCall,
     ToolMethod,
+    ToolReply,
     TransportPolicy,
     pins_of,
     protocol_identity,
@@ -154,8 +155,12 @@ class ScriptedWorker:
         """The files the agent leaves, by output path."""
         self.sealed_as: Mapping[str, Any] = {}
         """What the seal says instead of a clean success, e.g. ``outcome``, ``head_sha`` or ``omissions``."""
-        self.calls_a_tool = False
-        """Whether the agent asks the controller for a service of this workstation."""
+        self.tool_calls: Sequence[tuple[str, str, Mapping[str, Any]]] = ()
+        """The server, tool and arguments of each call the agent makes, as ``call-1`` and so on."""
+        self.calls_at_once = False
+        """Whether the agent makes its calls together and waits for no reply, instead of one after another."""
+        self.replies: dict[str, ToolReply] = {}
+        """What the controller answered, by call id."""
         self.finishes = asyncio.Event()
         """The agent ends once this is set; it is, unless the test clears it."""
         self.finishes.set()
@@ -165,12 +170,18 @@ class ScriptedWorker:
         self._store = WorkerStore(spool)
         self._stream: FrameStream | None = None
         self._run: asyncio.Task[None] | None = None
+        self._heard = asyncio.Condition()
+        """Notified of every reply, and of the end of the connection."""
+        self._is_connected = False
 
     async def serve(self, stream: FrameStream) -> None:
-        self._stream = stream
+        self._stream, self._is_connected = stream, True
         with contextlib.suppress(ConnectionError, ProtocolViolation):
             while (received := await stream.receive()) is not None:
                 await self._act_on(received)
+        async with self._heard:
+            self._is_connected = False
+            self._heard.notify_all()
 
     async def say(self, kind: type[Frame], **fields: Any) -> None:
         """Send a frame, if the connection is still there."""
@@ -201,6 +212,10 @@ class ScriptedWorker:
             case Acknowledge(manifest_digest=digest, stored_at=stored_at) if self.attempt is not None:
                 self.attempt.acknowledge(digest, stored_at)
                 await self._report(received.frame.request)
+            case ToolReply() as reply:
+                async with self._heard:
+                    self.replies[reply.call_id] = reply
+                    self._heard.notify_all()
 
     async def _take_input(self, attempt: StoredAttempt, chunk: Chunk, data: bytes) -> None:
         pins = pins_of(attempt.spec())
@@ -226,14 +241,21 @@ class ScriptedWorker:
             await self.say(Heartbeat)
             await self.say(
                 Progress, process=ProcessState.RUNNING, transcript_turns=2, transcript_at=datetime.now(UTC))
-            if self.calls_a_tool:
-                await self.say(
-                    ToolCall, call_id='call-1', server='fused-memory', method=ToolMethod.CALL, tool='add_memory', arguments={})
+            await self._call_tools()
             await poll_responsive(
                 lambda: self.finishes.is_set() or self.heeds_cancel and attempt.record().cancel_reason,
                 label='the agent to end')
             sealed = seal_review(attempt, self.leaves(attempt.spec()), **self.sealed_as)
         await self.say(Seal, manifest=sealed)
+
+    async def _call_tools(self) -> None:
+        for number, (server, tool, arguments) in enumerate(self.tool_calls, start=1):
+            call_id = f'call-{number}'
+            await self.say(
+                ToolCall, call_id=call_id, server=server, method=ToolMethod.CALL, tool=tool, arguments=dict(arguments))
+            if not self.calls_at_once:
+                async with self._heard:
+                    await self._heard.wait_for(lambda awaited=call_id: awaited in self.replies or not self._is_connected)
 
     async def _seal_unlaunched(self, attempt: StoredAttempt, reason: str) -> None:
         seal_unlaunched(attempt, reason, boot_id=self.identity.boot_id)
