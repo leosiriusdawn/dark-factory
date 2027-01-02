@@ -27,7 +27,7 @@ from pydantic_core import PydanticSerializationError
 from orchestrator.agent_execution import ContractRecord, NonBlank
 from orchestrator.agent_protocol import ToolMethod
 
-__all__ = ['SOCKET_NAME', 'AnswerCall', 'LinkLost', 'LinkedAnswer', 'LinkedCall', 'ask', 'tool_link']
+__all__ = ['SOCKET_NAME', 'AnswerCall', 'LinkLost', 'LinkedAnswer', 'LinkedCall', 'ask', 'has_link', 'tool_link']
 
 SOCKET_NAME: Final = '.tools.sock'
 """In the attempt's directory. No task id starts with a dot, so no worktree there is called this."""
@@ -139,6 +139,11 @@ async def _read_at_most(reader: asyncio.StreamReader, max_bytes: int) -> bytes |
 
 
 # --- The caller's end --------------------------------------------------------
+
+
+def has_link(directory: Path) -> bool:
+    """Whether a worker has opened its link in *directory*."""
+    return (directory / SOCKET_NAME).is_socket()
 
 
 async def ask(directory: Path, call: LinkedCall) -> LinkedAnswer:
