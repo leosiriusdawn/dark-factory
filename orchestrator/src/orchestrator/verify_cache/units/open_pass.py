@@ -9,11 +9,12 @@ program's identity as its code, saves the pass document under PASSES_DIR, journa
 and the programs' absolute paths, and answers.
 
 Every program of its document was built, and is built in its answer, whatever begin had answered. Left
-out are those begin left out that are not in it (leave_out.py). The absences their units rely on in
-places a verify can write are asked again, since the build may have ended one. What came out of each
-build is compared with the recordings that held when begin asked. What either finds goes with the pass
-document into the session's report. An open that cannot read what begin handed on fails, and the
-project then builds and runs everything.
+out are those begin left out that are not in it and that the project has not run since, as it does after
+an open that failed (leave_out.py). The absences their units rely on in places a verify can write are
+asked again, since the build may have ended one. What came out of each build is compared with the
+recordings that held when begin asked. What either finds goes with the pass document into the session's
+report. An open that cannot read what begin handed on fails, and the project then builds and runs
+everything.
 
 The project treats a begin or open that has not answered within CALL_DEADLINE_SECONDS as late, and
 builds and runs everything (A8.12 item 4, decided by leaf C2).
@@ -98,7 +99,8 @@ def open_pass(session_dir: Path, programs_path: Path, policy_path: Path, seams: 
     )
     session = load_session((session_dir / journal.SESSION_FILE).read_bytes())
     recordings = decide.session_recordings(session)
-    begun = leave_out.begun_since_open(session_dir, recordings)
+    records = journal.readable_records(session_dir)
+    begun = leave_out.begun_since_open(session_dir, records, recordings)
     policy = load_policy(Path(os.path.join(os.getcwd(), policy_path)).read_text())
     checkout = collector.checkout_from_conf(session_dir, conf.name)
     asker = seams.make_asker(checkout.object_format)
@@ -111,7 +113,10 @@ def open_pass(session_dir: Path, programs_path: Path, policy_path: Path, seams: 
             _saved(entry, path, identity, programs.unit_class, moment, session, policy, now)
             for entry, path, identity in zip(programs.programs, paths, identities, strict=True)
         )
-        left_out = leave_out.stays_left_out(begun, built=frozenset(program.program for program in built))
+        left_out = leave_out.stays_left_out(
+            begun, built=frozenset(program.program for program in built),
+            started=journal.units_entered_or_replayed(records),
+        )
         gone = leave_out.with_changed_answers(left_out, lambda _conf: moment.ask_stored, leave_out.ABSENCES)
         compared = leave_out.compare_builds(begun, programs.unit_class, zip(programs.programs, built, strict=True))
         saved = SavedPass(

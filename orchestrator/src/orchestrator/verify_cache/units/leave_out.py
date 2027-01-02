@@ -160,14 +160,17 @@ def _begun_pass(path: Path, recordings: SessionRecordings | None) -> BegunPass:
     return loaded(f'begun {path}', lambda: BegunPass.from_wire(json.loads(text), recordings))
 
 
-def begun_since_open(session_dir: Path, recordings: SessionRecordings | None) -> tuple[BegunPass, ...]:
-    """What begin handed on since the session last opened a pass: of the pass that open is called for."""
+def begun_since_open(
+    session_dir: Path, records: Iterable[journal.Record], recordings: SessionRecordings | None,
+) -> tuple[BegunPass, ...]:
+    """What begin handed on since the session last opened a pass, by its journal's *records*: of the pass
+    that open is called for, and of any pass before it whose open failed."""
     unopened: list[journal.Begun] = []
-    for line in journal.read_lines(session_dir)[0]:
-        if isinstance(line.record, journal.Opened):
+    for record in records:
+        if isinstance(record, journal.Opened):
             unopened.clear()
-        elif isinstance(line.record, journal.Begun):
-            unopened.append(line.record)
+        elif isinstance(record, journal.Begun):
+            unopened.append(record)
     return begun_passes(session_dir, unopened, recordings)
 
 
@@ -187,7 +190,7 @@ class LeftOut:
 
 
 def stays_left_out(
-    begun: Iterable[BegunPass], *, built: Container[str], started: Container[str] = (),
+    begun: Iterable[BegunPass], *, built: Container[str], started: Container[str],
 ) -> tuple[LeftOut, ...]:
     """Each program one of *begun* left out, unless it is among *built*, the programs an open saw, or
     every unit of it is among *started*. So one that no open settled still counts as left out, until the

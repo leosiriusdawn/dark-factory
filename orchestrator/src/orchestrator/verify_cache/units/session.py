@@ -141,8 +141,7 @@ class _Tally:
 def build_report(session_dir: Path, seams: Seams = REAL_SEAMS) -> SessionReport:
     """The report of the session in *session_dir*, as far as it is collected now."""
     session = load_session((session_dir / journal.SESSION_FILE).read_bytes())
-    records = tuple(line.record for line in journal.read_lines(session_dir)[0]
-                    if not isinstance(line.record, journal.JournalError))
+    records = journal.readable_records(session_dir)
     passes = _passes(session_dir, records)
     collected = {unit.unit_dir: unit for unit in collector.load_collected(session_dir)}
     ended = {record.unit_dir for record in records if isinstance(record, journal.Ended)}
@@ -153,8 +152,7 @@ def build_report(session_dir: Path, seams: Seams = REAL_SEAMS) -> SessionReport:
     units: list[TestUnitReport] = []
     held_runs = _HeldRuns(session)
     later = tuple(record for record in records if isinstance(record, journal.LaterRunEnded))
-    firsts = _first_attempts(records)
-    for first in firsts:
+    for first in _first_attempts(records):
         decided = _decision(session_dir, first.test_unit, held_runs)
         if isinstance(first, journal.Replayed):
             units.append(_replayed_unit(first, decided))
@@ -169,7 +167,7 @@ def build_report(session_dir: Path, seams: Seams = REAL_SEAMS) -> SessionReport:
             _compare(unit, decided.held.run, later_runs.outcomes(session_dir, first.unit_dir, later), tally)
         if unit is not None and unit.recorded:
             _record(first, unit, passes, asks.of(first.policy_key), thresholds[first.unit_dir], tally)
-    left_out = _left_out(session_dir, records, firsts, passes, held_runs)
+    left_out = _left_out(session_dir, records, passes, held_runs)
     units.extend(_replay_of(cited) for program in left_out for cited in program.replays)
     _recheck_left_out(left_out, asks, tally)
     return SessionReport(
@@ -247,16 +245,15 @@ class _HeldRuns:
 
 
 def _left_out(
-    session_dir: Path, records: Sequence[journal.Record], firsts: Iterable[journal.Entered | journal.Replayed],
-    passes: _Passes, held_runs: _HeldRuns,
+    session_dir: Path, records: Sequence[journal.Record], passes: _Passes, held_runs: _HeldRuns,
 ) -> tuple[leave_out.LeftOut, ...]:
-    """The programs left out of the session's builds, with the units of them not among *firsts*."""
+    """The programs left out of the session's builds, with the units of them that nothing started."""
     handed_on = [record for record in records if isinstance(record, journal.Begun)]
     if not handed_on:
         return ()
     return leave_out.stays_left_out(
         leave_out.begun_passes(session_dir, handed_on, held_runs.recordings),
-        built=passes.programs, started=frozenset(first.test_unit for first in firsts),
+        built=passes.programs, started=journal.units_entered_or_replayed(records),
     )
 
 

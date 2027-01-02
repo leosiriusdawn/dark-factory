@@ -525,6 +525,11 @@ def read_journal(session_dir: Path, offset: int = 0) -> tuple[tuple[Record, ...]
     return tuple(records), after
 
 
+def readable_records(session_dir: Path) -> tuple[Record, ...]:
+    """Every record of the session's journal, in order; a line that is no record is passed over."""
+    return tuple(line.record for line in read_lines(session_dir)[0] if not isinstance(line.record, JournalError))
+
+
 def later_run_records(session_dir: Path) -> tuple[LaterRun, ...]:
     """The records of the session's later runs, in order; a line that is no record is passed over. Each
     failed unit asks for its runs one call at a time, and the journal of one pass can hold tens of
@@ -554,10 +559,15 @@ def units_given_up(records: Sequence[Record]) -> tuple[str, ...]:
     return tuple(dict.fromkeys(unit for unit in waited if unit not in came))
 
 
+def units_entered_or_replayed(records: Sequence[Record]) -> frozenset[str]:
+    """Each unit the client entered or replayed."""
+    return frozenset(record.test_unit for record in records if isinstance(record, (Entered, Replayed)))
+
+
 def units_fell_back(records: Sequence[Record]) -> tuple[str, ...]:
     """Each unit whose every `run` met a fault before the client entered or replayed it and so started the
     test itself, untraced (R1): named by a fault and by no Entered or Replayed record."""
-    begun = {record.test_unit for record in records if isinstance(record, (Entered, Replayed))}
+    begun = units_entered_or_replayed(records)
     faulted = (record.test_unit for record in records if isinstance(record, Fault) and record.test_unit is not None)
     return tuple(dict.fromkeys(unit for unit in faulted if unit not in begun))
 
