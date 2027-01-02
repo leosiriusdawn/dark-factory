@@ -297,6 +297,22 @@ class RecordedRun:
 
 
 @dataclass(frozen=True)
+class BuildOutcome:
+    """What came out of a build: the program's content identity, and its tests, in no order."""
+
+    identity: str
+    tests: frozenset[str]
+
+    def to_wire(self) -> dict[str, Any]:
+        return {'identity': self.identity, 'tests': sorted(self.tests)}
+
+    @classmethod
+    def from_wire(cls, raw: object, where: str = 'outcome') -> BuildOutcome:
+        fields = Fields(raw, where, ('identity', 'tests'))
+        return cls(fields.text('identity'), frozenset(fields.texts('tests')))
+
+
+@dataclass(frozen=True)
 class RecordedBuild:
     """A build recording as a session reports it (A8.3 Builds): the content identity and the tests
     under *selection* that came out of the inputs read after the build."""
@@ -317,6 +333,10 @@ class RecordedBuild:
         _require_input_env(self.input_env, f'build {self.program!r} input_env')
         _require_packages_fact(self.facts, f'build {self.program!r} facts')
         require_aware('build.built_at', self.built_at)
+
+    @property
+    def outcome(self) -> BuildOutcome:
+        return BuildOutcome(self.identity, frozenset(self.tests))
 
     def to_wire(self, parts: PartsWriter) -> dict[str, Any]:
         return {
@@ -773,6 +793,48 @@ class Citation:
 
 
 @dataclass(frozen=True)
+class BuildCitation:
+    """The build recording a program was left out on, and the verify event that built it (R2)."""
+
+    build_id: int
+    evidence_event_id: int
+
+    def __post_init__(self) -> None:
+        if self.build_id < 1 or self.evidence_event_id < 1:
+            raise ValueError(f'a build citation names ids >= 1, got {self}')
+
+    def to_wire(self) -> dict[str, Any]:
+        return {'build_id': self.build_id, 'evidence_event_id': self.evidence_event_id}
+
+    @classmethod
+    def from_wire(cls, raw: object, where: str = 'cites') -> BuildCitation:
+        fields = Fields(raw, where, ('build_id', 'evidence_event_id'))
+        return cls(fields.integer('build_id'), fields.integer('evidence_event_id'))
+
+
+@dataclass(frozen=True)
+class LeftOutProgram:
+    """A program that was not built, with its tests, and the build recording that says what they are."""
+
+    program: str
+    tests: tuple[str, ...]
+    cites: BuildCitation
+
+    def __post_init__(self) -> None:
+        require_program_name(self.program, 'left_out.program')
+        distinct(self.tests, f'left out {self.program!r} tests')
+
+    def to_wire(self) -> dict[str, Any]:
+        return {'program': self.program, 'tests': list(self.tests), 'cites': self.cites.to_wire()}
+
+    @classmethod
+    def from_wire(cls, raw: object, where: str = 'left_out') -> LeftOutProgram:
+        fields = Fields(raw, where, ('program', 'tests', 'cites'))
+        return cls(fields.text('program'), fields.texts('tests'),
+                   BuildCitation.from_wire(fields.mapping('cites'), fields.at('cites')))
+
+
+@dataclass(frozen=True)
 class Unheld:
     """The first thing in a unit's most recent recording that did not answer as it was stored: an
     observation, or, when the unit's code is no longer the recorded one, the program it ran."""
@@ -908,11 +970,37 @@ class TestUnitReport:
 
 
 @dataclass(frozen=True)
+class OutcomesDiffer:
+    """What came out of the build a recording is of, and of the build of the same inputs made now."""
+
+    recorded: BuildOutcome
+    built: BuildOutcome
+
+    def __post_init__(self) -> None:
+        if self.recorded == self.built:
+            raise ValueError(f'outcomes are the same, {self.recorded.identity!r} with {len(self.recorded.tests)} tests')
+
+    def to_wire(self) -> dict[str, Any]:
+        return {'recorded': self.recorded.to_wire(), 'built': self.built.to_wire()}
+
+    @classmethod
+    def from_wire(cls, raw: object, where: str = 'outcomes') -> OutcomesDiffer:
+        fields = Fields(raw, where, ('recorded', 'built'))
+        return cls(*(BuildOutcome.from_wire(fields.mapping(side), fields.at(side)) for side in ('recorded', 'built')))
+
+    @classmethod
+    def of(cls, fields: Fields) -> OutcomesDiffer | None:
+        """The ``outcomes`` of a document's *fields*, which only a wrong build has."""
+        return cls.from_wire(fields.mapping('outcomes'), fields.at('outcomes')) if fields.has('outcomes') else None
+
+
+@dataclass(frozen=True)
 class Divergence:
     """One divergence (A8.6): its kind, a working label, beside the evidence it was read from, which
     no kind is refused for. That is what the held recording observed and what the run did, each None
     where there is no recording or no run, and how each later run ended. A wrong build's subject is
-    the program; every other kind's is the unit."""
+    the program; every other kind's is the unit. What a wrong build's sides observed are the inputs of
+    the two builds, and it alone carries their outcomes."""
 
     kind: DivergenceKind
     subject: str
@@ -920,30 +1008,36 @@ class Divergence:
     recorded_observations: ObservationSet | None
     run_observations: ObservationSet | None
     later_runs: tuple[LaterRunOutcome, ...] = ()
+    outcomes: OutcomesDiffer | None = None
 
     def __post_init__(self) -> None:
         if self.kind is DivergenceKind.WRONG_BUILD:
             require_program_name(self.subject, 'a wrong build\'s subject')
-        else:
-            require_test_unit(self.unit_class, self.subject, f'a {self.kind} divergence\'s subject')
+            return
+        require_test_unit(self.unit_class, self.subject, f'a {self.kind} divergence\'s subject')
+        if self.outcomes is not None:
+            raise ValueError(f'a {self.kind} divergence of {self.subject!r} carries the outcomes of builds')
 
     def to_wire(self, parts: PartsWriter) -> dict[str, Any]:
-        return {
+        wire: dict[str, Any] = {
             'kind': self.kind.value, 'subject': self.subject, 'class': self.unit_class.value,
             'recorded_observations': _numbered_set(self.recorded_observations, parts),
             'run_observations': _numbered_set(self.run_observations, parts),
             'later_runs': [outcome.value for outcome in self.later_runs],
         }
+        if self.outcomes is not None:
+            wire['outcomes'] = self.outcomes.to_wire()
+        return wire
 
     @classmethod
     def from_wire(cls, raw: object, parts: PartsReader, where: str = 'divergence') -> Divergence:
         fields = Fields(raw, where, (
             'kind', 'subject', 'class', 'recorded_observations', 'run_observations', 'later_runs',
-        ))
+        ), ('outcomes',))
         return cls(
             fields.choice('kind', DivergenceKind), fields.text('subject'), fields.choice('class', TestUnitClass),
             _named_set(fields, 'recorded_observations', parts), _named_set(fields, 'run_observations', parts),
-            fields.objects('later_runs', _later_run_outcome),
+            fields.objects('later_runs', _later_run_outcome), OutcomesDiffer.of(fields),
         )
 
 
@@ -963,15 +1057,18 @@ def _later_run_outcome(raw: object, where: str) -> LaterRunOutcome:
 
 @dataclass(frozen=True)
 class SessionReport:
-    """A session's report (A8.4): complete only when its last field, *complete*, says so."""
+    """A session's report (A8.4): complete only when its last field, *complete*, says so. Each test of a
+    program left out is a unit that replayed, unless it was started all the same. The *checked_builds*
+    are the built programs of which a build recording had held, so that what came out was compared."""
 
     host: str
     ending: SessionEnding
     built: tuple[ProgramTests, ...]
-    left_out: tuple[ProgramTests, ...]
+    left_out: tuple[LeftOutProgram, ...]
     units: tuple[TestUnitReport, ...]
     recordings: tuple[RecordedRun, ...]
     builds: tuple[RecordedBuild, ...]
+    checked_builds: tuple[str, ...]
     not_recorded: Mapping[NotRecordedReason, int]
     divergences: tuple[Divergence, ...]
     drawn: tuple[str, ...]
@@ -986,6 +1083,9 @@ class SessionReport:
         for program in distinct((entry.program for entry in self.left_out), 'report.left_out'):
             if program in built:
                 raise ValueError(f'report.left_out names {program!r}, which report.built names too')
+        for program in distinct(self.checked_builds, 'report.checked_builds'):
+            if program not in built:
+                raise ValueError(f'report.checked_builds names {program!r}, which report.built does not')
         distinct((unit.test_unit for unit in self.units), 'report.units')
         for reason, count in self.not_recorded.items():
             if count < 0:
@@ -1017,6 +1117,11 @@ class SessionReport:
         diverged = {divergence.subject for divergence in self.divergences}
         return frozenset(unit.test_unit for unit in self.units
                          if unit.checked and unit.ended is TestUnitEnding.PASSED and unit.test_unit not in diverged)
+
+    @property
+    def held_programs(self) -> frozenset[str]:
+        """The programs whose checked builds came out as recorded: no divergence names them."""
+        return frozenset(self.checked_builds) - {divergence.subject for divergence in self.divergences}
 
     @property
     def decided(self) -> Mapping[DecisionReason, int]:
@@ -1054,6 +1159,7 @@ class SessionReport:
             'left_out': [entry.to_wire() for entry in self.left_out],
             'units': [unit.to_wire() for unit in self.units],
             'parts': parts.to_wire(), 'recordings': recordings, 'builds': builds,
+            'checked_builds': list(self.checked_builds),
             'not_recorded': {reason.value: count for reason, count in self.not_recorded.items()},
             'divergences': divergences,
             'drawn': list(self.drawn), 'canary': self.canary.value,
@@ -1065,8 +1171,8 @@ class SessionReport:
         if isinstance(raw, dict) and raw and list(raw)[-1] != 'complete':
             raise ValueError(f"{where}'s last key must be 'complete', got {list(raw)[-1]!r}")
         fields = Fields(raw, where, (
-            'schema', 'host', 'ending', 'built', 'left_out', 'units', 'parts', 'recordings', 'builds', 'not_recorded',
-            'divergences', 'drawn', 'canary', 'complete',
+            'schema', 'host', 'ending', 'built', 'left_out', 'units', 'parts', 'recordings', 'builds',
+            'checked_builds', 'not_recorded', 'divergences', 'drawn', 'canary', 'complete',
         ))
         _require_schema(fields, REPORT_SCHEMA)
         parts = PartsReader(fields.mapping('parts'), fields.at('parts'))
@@ -1080,10 +1186,11 @@ class SessionReport:
             host=fields.text('host'),
             ending=fields.choice('ending', SessionEnding),
             built=fields.objects('built', ProgramTests.from_wire),
-            left_out=fields.objects('left_out', ProgramTests.from_wire),
+            left_out=fields.objects('left_out', LeftOutProgram.from_wire),
             units=fields.objects('units', TestUnitReport.from_wire),
             recordings=fields.objects('recordings', lambda run, at: RecordedRun.from_wire(run, parts, at)),
             builds=fields.objects('builds', lambda build, at: RecordedBuild.from_wire(build, parts, at)),
+            checked_builds=fields.texts('checked_builds'),
             not_recorded=MappingProxyType(not_recorded),
             divergences=fields.objects('divergences', lambda entry, at: Divergence.from_wire(entry, parts, at)),
             drawn=fields.texts('drawn'),
@@ -1125,29 +1232,37 @@ class SavedProgram:
 
 @dataclass(frozen=True)
 class SavedPass:
-    """A pass as open saw it: its class, the session's launch, and its programs."""
+    """A pass as open saw it: its class, the session's launch, its programs, those of them whose builds
+    open compared with recordings that had held, and the divergences open found (leave_out.py)."""
 
     unit_class: TestUnitClass
     launch: RecordedLaunch
     programs: tuple[SavedProgram, ...]
+    checked_builds: tuple[str, ...] = ()
+    divergences: tuple[Divergence, ...] = ()
 
     def to_wire(self) -> dict[str, Any]:
         parts = PartsWriter()
         launch, programs = parts.launch(self.launch), [program.to_wire(parts) for program in self.programs]
+        divergences = [divergence.to_wire(parts) for divergence in self.divergences]
         return {
             'schema': PASS_SCHEMA, 'class': self.unit_class.value, 'parts': parts.to_wire(), 'launch': launch,
-            'programs': programs,
+            'programs': programs, 'checked_builds': list(self.checked_builds), 'divergences': divergences,
         }
 
     @classmethod
     def from_wire(cls, raw: object, where: str = 'pass') -> SavedPass:
-        fields = Fields(raw, where, ('schema', 'class', 'parts', 'launch', 'programs'))
+        fields = Fields(raw, where, (
+            'schema', 'class', 'parts', 'launch', 'programs', 'checked_builds', 'divergences',
+        ))
         _require_schema(fields, PASS_SCHEMA)
         parts = PartsReader(fields.mapping('parts'), fields.at('parts'))
         return cls(
             unit_class=fields.choice('class', TestUnitClass),
             launch=parts.launch(fields.integer('launch'), fields.at('launch')),
             programs=fields.objects('programs', lambda program, at: SavedProgram.from_wire(program, parts, at)),
+            checked_builds=fields.texts('checked_builds'),
+            divergences=fields.objects('divergences', lambda entry, at: Divergence.from_wire(entry, parts, at)),
         )
 
 
@@ -1188,6 +1303,10 @@ class CitedBuild:
         if self.build_id < 1 or self.evidence_event_id < 1:
             raise ValueError(f'a cited build names ids >= 1, got {self.build_id} and {self.evidence_event_id}')
 
+    @property
+    def cites(self) -> BuildCitation:
+        return BuildCitation(self.build_id, self.evidence_event_id)
+
     def to_wire(self, parts: PartsWriter) -> dict[str, Any]:
         return {'build_id': self.build_id, 'evidence_event_id': self.evidence_event_id,
                 'build': self.build.to_wire(parts)}
@@ -1207,6 +1326,7 @@ class SessionRecordings:
     builds: tuple[CitedBuild, ...]
     _by_unit: Mapping[str, tuple[CitedRun, ...]] = field(init=False, repr=False, compare=False)
     _by_id: Mapping[int, CitedRun] = field(init=False, repr=False, compare=False)
+    _builds_by_id: Mapping[int, CitedBuild] = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         distinct((str(run.cites.recording_id) for run in self.runs), 'recordings.runs recording_id')
@@ -1218,6 +1338,7 @@ class SessionRecordings:
             unit: tuple(sorted(runs, key=lambda run: run.run.ran_at, reverse=True)) for unit, runs in by_unit.items()
         }))
         object.__setattr__(self, '_by_id', MappingProxyType({run.cites.recording_id: run for run in self.runs}))
+        object.__setattr__(self, '_builds_by_id', MappingProxyType({build.build_id: build for build in self.builds}))
 
     def runs_of(self, test_unit: str) -> tuple[CitedRun, ...]:
         """*test_unit*'s recordings, the most recent first, indexed once when the recordings are made."""
@@ -1226,6 +1347,10 @@ class SessionRecordings:
     def cited_run(self, recording_id: int) -> CitedRun | None:
         """The run of the recording *recording_id*, if this session has it."""
         return self._by_id.get(recording_id)
+
+    def cited_build(self, build_id: int) -> CitedBuild | None:
+        """The build recording *build_id*, if this session has it."""
+        return self._builds_by_id.get(build_id)
 
     def to_wire(self) -> dict[str, Any]:
         parts = PartsWriter()

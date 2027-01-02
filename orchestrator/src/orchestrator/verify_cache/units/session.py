@@ -161,7 +161,7 @@ def build_report(session_dir: Path, seams: Seams = REAL_SEAMS) -> SessionReport:
             _record(first, unit, passes, asks.of(first.policy_key), thresholds[first.unit_dir], tally)
     return SessionReport(
         host=_host(records, seams), ending=_ending(session_dir), built=passes.built, left_out=(), units=tuple(units),
-        recordings=tuple(tally.recordings), builds=passes.builds,
+        recordings=tuple(tally.recordings), builds=passes.builds, checked_builds=(),
         not_recorded=MappingProxyType(dict(tally.not_recorded)), divergences=tuple(tally.divergences), drawn=(),
         canary=session.canary, complete=tally.complete,
     )
