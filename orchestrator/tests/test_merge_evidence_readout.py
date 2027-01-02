@@ -12,7 +12,7 @@ import dataclasses
 import sqlite3
 import uuid
 from collections import Counter, defaultdict
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from contextlib import closing
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -96,22 +96,37 @@ NO_ROWS_KIND_BY_SECTION = {
     'predicted pass against verdict': 'rule_plan',
     'culprits returned unchanged and passed': 'merge_scan',
     'cleared members later named culprit': 'cleared',
-    'verify time torn down behind a red batch, by batch size': 'merge_verify_cancelled',
+    "verify time a cascade cancelled, by the cancelled batch's own size": 'merge_verify_cancelled',
     'builds cut short': 'chain_build',
     'queue depth by day': 'merge_heartbeat',
-    'queue wait by day': 'merge_finalized',
+    'queued to first verify, by day of landing': 'merge_finalized',
+    'queued to landed, by day of landing': 'merge_finalized',
+    'requests available and taken at dispatch': 'chain_depth_reason merge_verify',
+    'follow-up verifies of red batches that took the fallback': 'red merge_observation',
+    'verify seconds by ending': 'timed merge_verify',
+    'verify seconds by host': 'timed merge_verify',
     'verifies that passed over a known red': 'over_known_red merge_verify',
     'known-red releases, by source and by release count': 'merge_main_red_release',
     'leaks by class': 'classified merge_schedule_leak',
     'landed requests named as a causing landing': 'cause_task_id merge_schedule_leak',
 }
 
+#: The batch evidence's sections that open with their counting rule.
+COUNTED_SECTIONS = frozenset({
+    'queued to first verify, by day of landing',
+    'queued to landed, by day of landing',
+    'requests available and taken at dispatch',
+    'follow-up verifies of red batches that took the fallback',
+    'verify seconds by ending',
+    'verify seconds by host',
+})
+
 #: The lineage shadow's sections (task 13293), after the batch evidence's; each opens with its counting rule.
 LINEAGE_SECTIONS = (
     'lineage shadow rows by week',
     'base choices that differ from the lineage tip',
     'verify seconds run after a base died, by cause',
-    'non-dependent verify seconds the cascade cancelled',
+    'non-dependent verify seconds a cascade cancelled or threw away',
     'launches on a lineage-dead base',
     'not judged',
 )
@@ -145,18 +160,18 @@ def no_rows_line(kind: str) -> str:
 
 
 def counted(lines: list[str]) -> list[str]:
-    """A lineage section's lines under its counting rule, which must open it."""
+    """A section's lines under its counting rule, which must open it."""
     assert lines and lines[0].startswith(COUNTING_PREFIX), lines
     return lines[1:]
 
 
 def assert_no_rows_report(out: str) -> None:
-    """Every section of *out* prints its no-rows line; a lineage section's sits under its counting rule."""
+    """Every section of *out* prints its no-rows line, under its counting rule where it has one."""
     found = sections(out)
     assert list(found) == [*NO_ROWS_KIND_BY_SECTION, *LINEAGE_SECTIONS]
-    assert {title: found[title] for title in NO_ROWS_KIND_BY_SECTION} == {
-        title: [no_rows_line(kind)] for title, kind in NO_ROWS_KIND_BY_SECTION.items()
-    }
+    assert {
+        title: counted(found[title]) if title in COUNTED_SECTIONS else found[title] for title in NO_ROWS_KIND_BY_SECTION
+    } == {title: [no_rows_line(kind)] for title, kind in NO_ROWS_KIND_BY_SECTION.items()}
     assert {title: counted(found[title]) for title in LINEAGE_SECTIONS} == {
         title: [no_rows_line('merge_lineage_shadow')] for title in LINEAGE_SECTIONS
     }
@@ -165,7 +180,9 @@ def assert_no_rows_report(out: str) -> None:
 def run_readout(
     db: Path, capsys: pytest.CaptureFixture[str], *, window: str = '7d', now: datetime | None = None,
 ) -> str:
-    code = readout.main(['--db', str(db), '--window', window], now=now or datetime.now(UTC))
+    code = readout.main(
+        ['--db', str(db), '--project-root', str(db.parent), '--window', window], now=now or datetime.now(UTC),
+    )
     captured = capsys.readouterr()
     assert code == 0, captured.err
     return captured.out
@@ -199,8 +216,12 @@ async def scene_rows(db: Path, event_type: EventType, now: datetime, days: int =
     return await asyncio.to_thread(read)
 
 
+def stamp(row: Row) -> datetime:
+    return datetime.fromisoformat(row['timestamp']).astimezone(UTC)
+
+
 def day_of(row: Row) -> str:
-    return datetime.fromisoformat(row['timestamp']).astimezone(UTC).date().isoformat()
+    return stamp(row).date().isoformat()
 
 
 def per_day(rows: list[Row], keep: Callable[[dict[str, Any]], bool] = lambda data: True) -> Counter[str]:
@@ -237,7 +258,9 @@ class TestRim:
     def test_a_missing_db_exits_2_naming_it_and_is_not_created(self, tmp_path, capsys):
         absent = tmp_path / 'absent.db'
 
-        code = readout.main(['--db', str(absent), '--window', '7d'], now=datetime.now(UTC))
+        code = readout.main(
+            ['--db', str(absent), '--project-root', str(tmp_path), '--window', '7d'], now=datetime.now(UTC),
+        )
 
         assert code == 2
         assert str(absent.resolve()) in capsys.readouterr().err
@@ -245,7 +268,10 @@ class TestRim:
 
     @pytest.mark.parametrize('window', ['7x', '0d', '2026-12-14..2026-12-01'])
     def test_a_malformed_window_exits_2(self, tmp_path, capsys, window):
-        code = readout.main(['--db', str(empty_events_db(tmp_path)), '--window', window], now=datetime.now(UTC))
+        code = readout.main(
+            ['--db', str(empty_events_db(tmp_path)), '--project-root', str(tmp_path), '--window', window],
+            now=datetime.now(UTC),
+        )
 
         assert code == 2
         assert window in capsys.readouterr().err
@@ -324,7 +350,10 @@ class TestRim:
         with closing(sqlite3.connect(db)) as conn, conn:
             conn.execute('UPDATE events SET timestamp=? WHERE id=?', ('2026-12-14T12:00:00+00:00 garbled', row_id))
 
-        code = readout.main(['--db', str(db), '--window', '7d'], now=datetime(2026, 12, 14, 13, 0, tzinfo=UTC))
+        code = readout.main(
+            ['--db', str(db), '--project-root', str(tmp_path), '--window', '7d'],
+            now=datetime(2026, 12, 14, 13, 0, tzinfo=UTC),
+        )
 
         err = capsys.readouterr().err
         assert code == 2
@@ -341,9 +370,34 @@ def per_landing(verifies: int, landings: int) -> str:
     return f'{verifies / landings:.2f}' if landings else '-'
 
 
-def utc_day_bounds(day: str) -> tuple[datetime, datetime]:
-    lo = datetime.fromisoformat(day).replace(tzinfo=UTC)
-    return lo, lo + timedelta(days=1)
+def landing_waits(queued: list[Row], verifies: list[Row], finalized: list[Row]) -> list[tuple[str, float, float]]:
+    """Each landing's UTC day, and its minutes from its first queue row to its first verify's start and to the landing."""
+    def minutes_from_queued(request_id: str, until: datetime) -> float:
+        first = min(stamp(row) for row in queued if row['data']['request_id'] == request_id)
+        return (until - first).total_seconds() / 60
+
+    def first_verify_start(request_id: str) -> datetime:
+        return min(
+            stamp(row) - timedelta(milliseconds=row['data']['duration_ms'])
+            for row in verifies if request_id in row['data']['chain_request_ids']
+        )
+
+    landed = [(row, row['data']['request_id']) for row in finalized if row['data']['state'] == 'done']
+    return [
+        (day_of(row), minutes_from_queued(rid, first_verify_start(rid)), minutes_from_queued(rid, stamp(row)))
+        for row, rid in landed
+    ]
+
+
+def by_day(waits: list[tuple[str, float, float]]) -> list[tuple[str, list[tuple[float, float]]]]:
+    days: dict[str, list[tuple[float, float]]] = defaultdict(list)
+    for day, first, landed in waits:
+        days[day].append((first, landed))
+    return sorted(days.items())
+
+
+def minutes_line(values: Iterable[float]) -> str:
+    return readout.series_line(list(values), 'min').strip()
 
 
 @pytest.mark.asyncio
@@ -407,20 +461,18 @@ class TestAScannedRedBatch:
             for day, rows in sorted(rows_by_day(heartbeats).items())
         ]
 
-        queued, dequeued, verify_rows, finalized = [
-            await scene_rows(db, event_type, now) for event_type in (
-                EventType.merge_queued, EventType.merge_dequeued, EventType.merge_verify, EventType.merge_finalized,
-            )
+        queued, verify_rows = [
+            await scene_rows(db, event_type, now) for event_type in (EventType.merge_queued, EventType.merge_verify)
         ]
-        leads = {
-            day: mlt.compute_lead_time(queued, dequeued, verify_rows, rows, *utc_day_bounds(day))
-            for day, rows in sorted(rows_by_day(finalized).items())
-        }
-        matched = sum(lead['matched'] for lead in leads.values())
-        assert matched == sum(1 for row in finalized if row['data']['state'] == 'done')
-        assert 0 < sum(lead['wait']['n'] for lead in leads.values()) <= matched
-        assert out['queue wait by day'] == [
-            f'  {day}  {readout.figures(lead["wait"], "min")}' for day, lead in leads.items()
+        waits = landing_waits(queued, verify_rows, finalized_rows)
+        assert len(waits) == 3
+        assert counted(out['queued to first verify, by day of landing']) == [
+            *(f'  {day}  {minutes_line(first for first, _landed in of_day)}' for day, of_day in by_day(waits)),
+            f'  overall  {minutes_line(first for _day, first, _landed in waits)}',
+        ]
+        assert counted(out['queued to landed, by day of landing']) == [
+            *(f'  {day}  {minutes_line(landed for _first, landed in of_day)}' for day, of_day in by_day(waits)),
+            f'  overall  {minutes_line(landed for _day, _first, landed in waits)}',
         ]
 
     async def test_a_window_that_cuts_the_red_batch_from_its_scan_leaves_each_half_unjoined(self, tmp_path, capsys):
@@ -793,7 +845,7 @@ def torn_down_lines(observations: list[Row], cancels: list[Row]) -> list[str]:
             verifies[data['batch_size']] += 1
             torn[data['batch_size']] += data['elapsed_ms'] / 1000 if data['cause'] == 'cascade' else 0.0
     lines = [
-        f'  {size} own members: {torn[size]:.1f}s of {total[size]:.1f}s torn down '
+        f'  {size} own members: {torn[size]:.1f}s of {total[size]:.1f}s cancelled by a cascade '
         f'({f"{torn[size] / total[size]:.2f}" if total[size] else "-"}), n {verifies[size]}'
         for size in sorted(total)
     ]
@@ -829,7 +881,7 @@ class TestTornDownAndCutShort:
         cancels = await scene_rows(scene.events_db, EventType.merge_verify_cancelled, now)
         assert ('cascade', 2) in [(row['data']['cause'], row['data']['batch_size']) for row in cancels]
         observations = await scene_rows(scene.events_db, EventType.merge_observation, now)
-        assert out['verify time torn down behind a red batch, by batch size'] == torn_down_lines(observations, cancels)
+        assert out["verify time a cascade cancelled, by the cancelled batch's own size"] == torn_down_lines(observations, cancels)
 
     async def test_with_no_cancel_of_a_recorded_size_no_share_is_printed(self, tmp_path, capsys):
         """A batch of 2 passes; then the one cancel a parked gate's shutdown teardown writes.
@@ -857,7 +909,7 @@ class TestTornDownAndCutShort:
         out = await readout_of_scene(scene, capsys)
 
         assert out['batch sizes'] == ['  2 own members: 1']
-        assert out['verify time torn down behind a red batch, by batch size'] == [
+        assert out["verify time a cascade cancelled, by the cancelled batch's own size"] == [
             no_rows_line('sized merge_verify_cancelled'), '  size not recorded: 1',
         ]
 
@@ -1030,11 +1082,15 @@ class TestLineageShadowSections:
         ]
 
     def test_the_cascade_seconds_sum_the_running_non_dependents_per_week(self, tmp_path, capsys):
+        """t6 was not running and has no verify row; t9's start was not recorded."""
         _, report = self.lineage_report(tmp_path, capsys)
 
-        assert report['non-dependent verify seconds the cascade cancelled'] == [
-            '  2026-W50  120.5s, n 1',
-            '  2026-W51  30.0s, n 1',
+        assert report['non-dependent verify seconds a cascade cancelled or threw away'] == [
+            '  cancelled while running: 150.5s, n 2, on 2 days',
+            '    2026-W50  120.5s, n 1',
+            '    2026-W51  30.0s, n 1',
+            '  passed, then thrown away: 0.0s, n 0, on 0 days',
+            '  finished or not started, no passing verify found: 1',
             '  elapsed not recorded: 1',
         ]
 
@@ -1061,7 +1117,7 @@ class TestLineageShadowSections:
             'lineage shadow rows by week': ['  2026-W51', '    detector failed: 1'],
             'base choices that differ from the lineage tip': ['  none'],
             'verify seconds run after a base died, by cause': ['  none'],
-            'non-dependent verify seconds the cascade cancelled': ['  none'],
+            'non-dependent verify seconds a cascade cancelled or threw away': ['  none'],
             'launches on a lineage-dead base': ['  none'],
             'not judged': ['  none'],
         }

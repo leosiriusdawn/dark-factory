@@ -521,18 +521,18 @@ def test_landings_corpus_b_known_answer():
 # not lead time — live, that was off by 18x at p90.
 #
 # LEAD-TIME FIXTURE, hand-computed (minutes):
-#   task  lead  wait  verify  residual   note
-#   T1     60    10      15        35    queued THREE times before landing
-#   T2     40    20       0        20    no merge_verify row in window
-#   T3     20     5      10         5    re-queued AFTER landing (must not join)
-#   T4     80    15      30        35
-#   T5      -     -       -         -    landing with no preceding queue
-#   T6      -     -       -         -    finalized 'blocked' -> not a landing
-# lead     sorted [20,40,60,80] -> p50 50.0, p90 74.0
-# wait     sorted [5,10,15,20]  -> p50 12.5, p90 18.5
-# requeued [0,0,0,0]            -> every T-task has exactly one dispatch
-# verify   sorted [10,15,30]    -> p50 15.0, p90 27.0  (n=3: T2 has no rows)
-# residual sorted [5,20,35,35]  -> p50 27.5, p90 35.0
+#   task  lead  pickup_delay  verify  residual   note
+#   T1     60        10          15        35    queued THREE times before landing
+#   T2     40        20           0        20    no merge_verify row in window
+#   T3     20         5          10         5    re-queued AFTER landing (must not join)
+#   T4     80        15          30        35
+#   T5      -         -           -         -    landing with no preceding queue
+#   T6      -         -           -         -    finalized 'blocked' -> not a landing
+# lead         sorted [20,40,60,80] -> p50 50.0, p90 74.0
+# pickup_delay sorted [5,10,15,20]  -> p50 12.5, p90 18.5
+# requeued     [0,0,0,0]            -> every T-task has exactly one dispatch
+# verify       sorted [10,15,30]    -> p50 15.0, p90 27.0  (n=3: T2 has no rows)
+# residual     sorted [5,20,35,35]  -> p50 27.5, p90 35.0
 # last_verify_to_land sorted [14,35,60] -> p50 35.0   (n=3: T2 has no rows)
 # ---------------------------------------------------------------------------
 
@@ -603,11 +603,11 @@ def test_lead_time_ignores_a_requeue_that_happened_after_the_landing():
     assert result['lead']['min'] == 20.0
 
 
-def test_lead_time_queue_wait_is_dequeued_minus_last_queued():
+def test_lead_time_pickup_delay_is_dequeued_minus_last_queued():
     result = _lead_result()
-    assert result['wait']['p50'] == 12.5
-    assert result['wait']['p90'] == pytest.approx(18.5)
-    assert result['wait']['n'] == 4
+    assert result['pickup_delay']['p50'] == 12.5
+    assert result['pickup_delay']['p90'] == pytest.approx(18.5)
+    assert result['pickup_delay']['n'] == 4
 
 
 def test_lead_time_verify_sums_the_payload_duration_not_the_column():
@@ -639,7 +639,7 @@ def test_lead_time_reports_a_residual_when_verify_rows_are_absent():
     assert result['verify']['n'] == 0
     assert result['verify']['p50'] is None
     assert result['residual']['n'] == 4
-    # residuals become lead - wait: [50, 20, 15, 65] -> sorted [15,20,50,65]
+    # residuals become lead - pickup_delay: [50, 20, 15, 65] -> sorted [15,20,50,65]
     assert result['residual']['p50'] == 35.0
 
 
@@ -662,7 +662,7 @@ def test_lead_time_ignores_non_done_finalize_rows():
 
 def test_lead_time_is_empty_but_not_zero_on_an_empty_window():
     result = mlt.compute_lead_time([], [], [], [], CORPUS_LO_DT, CORPUS_HI_DT)
-    for series in ('lead', 'wait', 'requeued', 'verify', 'residual',
+    for series in ('lead', 'pickup_delay', 'requeued', 'verify', 'residual',
                    'last_verify_to_land'):
         assert result[series]['n'] == 0
         assert result[series]['p50'] is None
@@ -671,14 +671,14 @@ def test_lead_time_is_empty_but_not_zero_on_an_empty_window():
     assert result['unmatched'] == 0
 
 
-def test_lead_time_wait_needs_a_dequeue_after_the_joined_queue():
+def test_lead_time_pickup_delay_needs_a_dequeue_after_the_joined_queue():
     q = [_q('Z1', 1, 0)]
     d = [_q('Z1', 0, 30)]          # dequeue predates the joined queue row
     f = [_f('Z1', 2, 0)]
     result = mlt.compute_lead_time(q, d, [], f, CORPUS_LO_DT, CORPUS_HI_DT)
     assert result['lead']['n'] == 1
-    assert result['wait']['n'] == 0
-    # Residual needs a wait to mean "finalize + CAS", so it is not invented.
+    assert result['pickup_delay']['n'] == 0
+    # Residual needs a pick-up delay to mean "finalize + CAS", so it is not invented.
     assert result['residual']['n'] == 0
 
 
@@ -698,8 +698,8 @@ def test_lead_time_wait_needs_a_dequeue_after_the_joined_queue():
 #   02:15  merge_verify   5 min  <- the only row inside [02:00, 02:20)
 #   02:16  merge_verify  True    <- duration_ms is a BOOL: not a duration
 #   02:20  merge_finalized done
-# scoped:   lead 20.0, wait 5.0, verify  5.0, residual  10.0
-# unscoped: lead 20.0, wait 5.0, verify 55.0, residual -40.0  (meaningless)
+# scoped:   lead 20.0, pickup_delay 5.0, verify  5.0, residual  10.0
+# unscoped: lead 20.0, pickup_delay 5.0, verify 55.0, residual -40.0  (meaningless)
 # ---------------------------------------------------------------------------
 
 
@@ -723,7 +723,7 @@ def _scoping_result():
 def test_lead_time_verify_excludes_rows_from_a_superseded_attempt():
     result = _scoping_result()
     assert result['lead']['p50'] == 20.0
-    assert result['wait']['p50'] == 5.0
+    assert result['pickup_delay']['p50'] == 5.0
     # 5.0, not 55.0: the 01:00 row belongs to the attempt that was superseded
     # when the task re-queued at 02:00.
     assert result['verify']['n'] == 1
@@ -741,11 +741,11 @@ def test_lead_time_residual_is_never_negative_once_verify_is_scoped():
 
 def test_lead_time_verify_ignores_a_bool_duration_ms():
     result = _scoping_result()
-    # `_duration_minutes` rejects a bool; the old inline filter accepted it via
+    # `duration_minutes` rejects a bool; the old inline filter accepted it via
     # isinstance(True, int) and added 1 ms (1.667e-05 min) to the sum. An exact
     # 5.0 pins that the two code paths agree on what a usable duration is.
     assert result['verify']['p50'] == 5.0
-    assert mlt._duration_minutes({'duration_ms': True}) is None
+    assert mlt.duration_minutes({'duration_ms': True}) is None
 
 
 def test_lead_time_counts_a_negative_residual_rather_than_hiding_it():
@@ -772,11 +772,11 @@ def test_lead_time_reports_no_negative_residuals_on_the_main_fixture():
 # SpeculativeMergeWorker._requeue_request) without emitting merge_queued, so
 # the re-queue shows only as a further merge_dequeued under the same joined
 # queue row. The landing splits at its in-span dispatches D:
-#   lead = wait (D[0]-queued) + requeued (D[-1]-D[0]) + verify + residual
+#   lead = pickup_delay (D[0]-queued) + requeued (D[-1]-D[0]) + verify + residual
 # and verify counts only the landing attempt, [D[-1], landing).
 #
 # RE-QUEUE FIXTURE, hand-computed (day 11, one task per case, so n=1):
-#   case  rows (hh:mm)                                lead wait  req verify resid v->land
+#   case  rows (hh:mm)                                lead pick  req verify resid v->land
 #   A1    q 00:00, d 00:05, d 01:30, v 02:10 30m,      135    5   85     30    15      5
 #         f 02:15 (the aborted attempt has NO verify row)
 #   A2    q 03:00, d 03:02, v 03:30 25m FAIL, d 03:40,  85    2   38     35    10      5
@@ -785,7 +785,7 @@ def test_lead_time_reports_no_negative_residuals_on_the_main_fixture():
 #         d 05:36 (every dequeue is AT or AFTER the landing)
 #   A4    q 06:00, d 06:05, v 06:30 20m FAIL, d 06:40,  60    5   35      -    20      -
 #         f 07:00 (the landing attempt has NO verify row)
-# old first-dequeue-only split: A1 residual 100.0; A3 wait 35.0, residual -20.0
+# old first-dequeue-only split: A1 residual 100.0; A3 pickup_delay 35.0, residual -20.0
 # ---------------------------------------------------------------------------
 
 _REQUEUE_CASES = {
@@ -829,22 +829,22 @@ def _only(result: dict[str, Any], series: str) -> float:
 def test_lead_time_reports_an_internal_requeue_as_its_own_segment():
     result = _requeue_result('A1')
     split = {key: _only(result, key) for key in (
-        'lead', 'wait', 'requeued', 'verify', 'residual', 'last_verify_to_land'
+        'lead', 'pickup_delay', 'requeued', 'verify', 'residual', 'last_verify_to_land'
     )}
     # REGRESSION PIN: the first-dequeue-only split charged the aborted
     # attempt's re-queue wait to finalize+CAS and gave residual 100.0 here.
-    assert split == {'lead': 135.0, 'wait': 5.0, 'requeued': 85.0,
+    assert split == {'lead': 135.0, 'pickup_delay': 5.0, 'requeued': 85.0,
                      'verify': 30.0, 'residual': 15.0,
                      'last_verify_to_land': 5.0}
     assert split['lead'] == (
-        split['wait'] + split['requeued'] + split['verify'] + split['residual']
+        split['pickup_delay'] + split['requeued'] + split['verify'] + split['residual']
     )
 
 
 def test_lead_time_verify_counts_only_the_landing_attempt_after_a_requeue():
     result = _requeue_result('A2')
     assert _only(result, 'lead') == 85.0
-    assert _only(result, 'wait') == 2.0
+    assert _only(result, 'pickup_delay') == 2.0
     assert _only(result, 'requeued') == 38.0
     # 35.0, not 60.0: the 03:30 row is the aborted attempt's, before the last
     # dispatch. Counting it beside the re-queued interval gives residual -15.0.
@@ -858,9 +858,9 @@ def test_lead_time_ignores_a_dequeue_stamped_at_or_after_the_landing():
     result = _requeue_result('A3')
     assert _only(result, 'lead') == 35.0
     # REGRESSION PIN: the unbounded first-at-or-after dequeue took 05:35 as the
-    # wait (35.0 = lead) and gave residual -20.0. The landing bound is
+    # pick-up (35.0 = lead) and gave residual -20.0. The landing bound is
     # half-open, so the dequeue stamped exactly at it is out of span too.
-    for series in ('wait', 'requeued', 'residual'):
+    for series in ('pickup_delay', 'requeued', 'residual'):
         assert result[series]['n'] == 0
     # With no in-span dispatch the verify scope falls back to the joined row.
     assert _only(result, 'verify') == 20.0
@@ -876,7 +876,7 @@ def test_lead_time_leaves_an_earlier_attempts_verify_in_requeued():
     for series in ('verify', 'last_verify_to_land'):
         assert result[series]['n'] == 0
     assert _only(result, 'lead') == 60.0
-    assert _only(result, 'wait') == 5.0
+    assert _only(result, 'pickup_delay') == 5.0
     assert _only(result, 'requeued') == 35.0
     assert _only(result, 'residual') == 20.0
     assert result['n_negative_residual'] == 0
@@ -2230,7 +2230,7 @@ def test_lead_time_renders_the_requeue_and_verify_to_land_rows_in_order():
         'sections': {'lead_time': _requeue_result('A1')},
     }
     lines = mlt.format_report([bundle]).splitlines()
-    labels = ['lead', 'queue wait', 're-queued', 'verify', 'finalize+CAS',
+    labels = ['lead', 'pick-up delay', 're-queued', 'verify', 'finalize+CAS',
               'verify->land']
     positions = [
         next(i for i, line in enumerate(lines) if line.startswith(f'    {label} '))

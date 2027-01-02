@@ -3,22 +3,34 @@
 
 Reads a window of an orchestrator runs.db: the merge_observation,
 merge_batch_state, merge_scan, merge_verify_cancelled and merge_lineage_shadow
-rows, each through the decoder its writer owns, and the queue rows
-scripts/merge_lane_throughput.py reads. It also reads the known-red book's
-rows (plans/rotating-merge-test-schedule-prd.md §6.12 row 3): merge_verify's
-over_known_red, merge_main_red_release and merge_schedule_leak, decoded here
-into typed records. It prints the figures PRD section 9 names, the known-red
-figures, then the lineage shadow's (task 13293), which price option C of
-plans/merge-lane-verify-base-class-2026-12-08.md for gate task 11058; each
-lineage section opens with its counting rule. A section with no rows of its
-kind prints ``no <kind> rows yet``, which is not a zero count.
+rows, each through the decoder its writer owns, the lane's verifies as
+scripts/_merge_verify_runs.py reads them, and the known-red book's rows
+(plans/rotating-merge-test-schedule-prd.md §6.12 row 3), decoded here into
+typed records. The batch caps come from the project's own config. A landing's
+queue and verify rows are read from WAIT_LOOKBACK before the window, so that
+one early in the window finds them; every other figure counts the window's rows.
+
+It prints, in this order:
+- the figures PRD section 9 names;
+- what the re-read of gate 11058 (task 15776) reads beside them: waiting, depth
+  at dispatch and the cap share, what the fallback cost, and verify seconds by
+  ending and by host. The triggers these are compared with are in
+  plans/merge-batches-phase2-decision-2026-12-31.md;
+- the known-red figures;
+- the lineage shadow's (task 13293), which price option C of
+  plans/merge-lane-verify-base-class-2026-12-08.md, and the verifies a cascade
+  cancelled or threw away.
+
+A figure whose count is not plain from its title opens with its counting rule.
+A section with no rows of its kind prints ``no <kind> rows yet``, which is not
+a zero count.
 
 Usage:
     merge_evidence_readout.py [--window SPEC] [--project-root ROOT] [--db PATH]
 
 SPEC is the shared grammar scripts/_report_stats.py::WINDOW_GRAMMAR. One run
-reads one project's runs.db, so a per-project figure is one run per
---project-root: gate 11058 runs it once for dark-factory and once for reify.
+reads one project, so a per-project figure is one run per --project-root: the
+re-read runs it once for dark-factory and once for reify.
 
 STRICTLY READ-ONLY: the db is opened through a ``mode=ro`` URI, so a write
 fails and a wrong path raises instead of creating a db.
@@ -32,7 +44,7 @@ import sys
 from collections import Counter, defaultdict
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from contextlib import closing
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, time, timedelta
 from functools import cached_property
 from pathlib import Path
@@ -40,10 +52,15 @@ from typing import Any, Generic, TypeVar
 
 import _checkout as _checkout
 import merge_lane_throughput as mlt
+import yaml
+from _merge_verify_runs import Verdict, VerifyRun, first_queued, read_verify_runs
 from _report_stats import WINDOW_GRAMMAR, parse_instant, parse_window
 from merge_lane_throughput import _series
+from orchestrator.config import PROJECT_CONFIG_FILENAME, OrchestratorConfig, YamlSettingsSource
 from orchestrator.event_store import EventType
+from orchestrator.merge_evidence_config import MergeEvidenceConfig
 from orchestrator.merge_lane import wire
+from orchestrator.merge_lane.batch_rule import Caps, RulePlan
 from orchestrator.merge_lane.batch_state import ChangeRow, RowChange, read_change_row
 from orchestrator.merge_lane.culprit_scan import CheckStatus, MemberVerdict, ScanOutcome
 from orchestrator.merge_lane.known_red import ArmSource
@@ -70,8 +87,13 @@ from orchestrator.merge_test_schedule.leaks import LeakClass, LeakTransition
 from shared.merge_evidence import Check, Evidence, NoEvidence
 from shared.project_layout import runs_db
 from shared.runs_read.events import MalformedEventRow
+from shared.yaml_memo import load_yaml_file
 
 EXIT_FAULT = 2
+#: How long before the window a request that landed in it may have been queued and first verified.
+WAIT_LOOKBACK = timedelta(days=7)
+#: The fallback of a red batch with no new member: the lane sends none of its members alone, so no row names a reason.
+ALL_CLEARED = 'all members cleared'
 SECTION_PREFIX = '-- '
 INDENT = '  '
 
@@ -147,23 +169,35 @@ def read_leak_event_row(data: object) -> LeakEventRow:
 
 @dataclass(frozen=True)
 class EvidenceRows:
-    """Every row the readout reads, decoded; ``skipped`` counts the undecodable rows per event type."""
+    """Every row the readout reads, decoded; ``skipped`` counts the undecodable rows per event type.
+
+    ``first_queued`` and ``runs_since_lookback`` reach WAIT_LOOKBACK before the
+    window; every other field holds the window's rows alone. ``caps`` are the
+    ones the project's config holds now, which no row records.
+    """
 
     window: tuple[datetime, datetime]
+    caps: Caps
     observations: tuple[Stamped[MergeObservationRecord], ...] = ()
     changes: tuple[Stamped[ChangeRow], ...] = ()
     scans: tuple[Stamped[MergeScanRecord], ...] = ()
     cancels: tuple[Stamped[VerifyCancelRecord], ...] = ()
     lineage: tuple[Stamped[ShadowRow], ...] = ()
     heartbeats: tuple[Event, ...] = ()
-    queued: tuple[Event, ...] = ()
-    dequeued: tuple[Event, ...] = ()
     verifies: tuple[Event, ...] = ()
     finalized: tuple[Event, ...] = ()
     over_known_red: tuple[Stamped[OverKnownRed], ...] = ()
     releases: tuple[Stamped[ReleaseRow], ...] = ()
     leaks: tuple[Stamped[LeakEventRow], ...] = ()
+    first_queued: Mapping[str, datetime] = field(default_factory=dict)
+    runs_since_lookback: tuple[VerifyRun, ...] = ()
     skipped: Mapping[str, int] | None = None
+
+    @cached_property
+    def runs(self) -> tuple[VerifyRun, ...]:
+        """The verifies that ended inside the window."""
+        lo, hi = self.window
+        return tuple(run for run in self.runs_since_lookback if lo <= run.ended_at < hi)
 
     def changes_of(self, *changes: RowChange) -> list[Stamped[ChangeRow]]:
         return [row for row in self.changes if row.record.change in changes]
@@ -176,9 +210,9 @@ class EvidenceRows:
         """The newest merge_scan row of *observation_id*."""
         return self._scans_by_id.get(observation_id)
 
-    def alone_reason_of(self, red_set: str) -> str | None:
-        """The fallback the first 'alone' row of the red batch *red_set* names."""
-        return self._alone_reasons.get(red_set)
+    def fallback_of(self, red_set: str) -> str | None:
+        """The fallback the red batch *red_set* took: its 'alone' row's reason, or ALL_CLEARED on an 'uncleared' row only."""
+        return self._fallback_reasons.get(red_set)
 
     @cached_property
     def _observations_by_id(self) -> Mapping[str, MergeObservationRecord]:
@@ -189,12 +223,15 @@ class EvidenceRows:
         return {row.record.observation_id: row.record for row in self.scans}
 
     @cached_property
-    def _alone_reasons(self) -> Mapping[str, str]:
-        reasons: dict[str, str] = {}
+    def _fallback_reasons(self) -> Mapping[str, str]:
+        found: dict[str, str] = {}
         for row in self.changes_of(RowChange.ALONE):
             if row.record.red_set is not None and row.record.alone_reason is not None:
-                reasons.setdefault(row.record.red_set, row.record.alone_reason)
-        return reasons
+                found.setdefault(row.record.red_set, row.record.alone_reason)
+        for row in self.changes_of(RowChange.UNCLEARED):
+            if row.record.red_set is not None:
+                found.setdefault(row.record.red_set, ALL_CLEARED)
+        return found
 
 
 # ---------------------------------------------------------------------------
@@ -218,11 +255,11 @@ def _decoded(
     return tuple(rows), len(events) - len(rows)
 
 
-def load_rows(conn: sqlite3.Connection, window: tuple[datetime, datetime]) -> EvidenceRows:
+def load_rows(conn: sqlite3.Connection, window: tuple[datetime, datetime], caps: Caps) -> EvidenceRows:
     lo, hi = window
 
-    def load(event_type: EventType) -> list[Event]:
-        return mlt.load_events(conn, event_type.value, lo, hi)
+    def load(event_type: EventType, since: datetime = lo) -> list[Event]:
+        return mlt.load_events(conn, event_type.value, since, hi)
 
     observations, skipped_observations = _decoded(load(EventType.merge_observation), read_merge_observation)
     changes, skipped_changes = _decoded(load(EventType.merge_batch_state), read_change_row)
@@ -235,15 +272,20 @@ def load_rows(conn: sqlite3.Connection, window: tuple[datetime, datetime]) -> Ev
     )
     releases, skipped_releases = _decoded(load(EventType.merge_main_red_release), read_release_row)
     leaks, skipped_leaks = _decoded(load(EventType.merge_schedule_leak), read_leak_event_row)
+    heartbeats = tuple(load(EventType.merge_heartbeat))
+    lookback = lo - WAIT_LOOKBACK
+    queued = load(EventType.merge_queued, lookback)
     return EvidenceRows(
-        window=window,
+        window=window, caps=caps,
         observations=observations, changes=changes, scans=scans, cancels=cancels, lineage=lineage,
-        heartbeats=tuple(load(EventType.merge_heartbeat)),
-        queued=tuple(load(EventType.merge_queued)),
-        dequeued=tuple(load(EventType.merge_dequeued)),
-        verifies=verifies,
+        heartbeats=heartbeats, verifies=verifies,
         finalized=tuple(load(EventType.merge_finalized)),
         over_known_red=over_known_red, releases=releases, leaks=leaks,
+        first_queued=first_queued(queued),
+        runs_since_lookback=read_verify_runs(
+            load(EventType.merge_verify, lookback), load(EventType.merge_verify_cancelled, lookback),
+            queued=queued, heartbeats=heartbeats,
+        ),
         skipped={
             EventType.merge_verify.value: skipped_over,
             EventType.merge_main_red_release.value: skipped_releases,
@@ -264,6 +306,22 @@ def load_rows(conn: sqlite3.Connection, window: tuple[datetime, datetime]) -> Ev
 
 def no_rows(kind: str) -> list[str]:
     return [f'{INDENT}no {kind} rows yet']
+
+
+def counted_section(rule: str, figures: Callable[[EvidenceRows], list[str]]) -> Callable[[EvidenceRows], list[str]]:
+    """A section printing *rule*, how its figures are counted, and then *figures*."""
+    def lines(rows: EvidenceRows) -> list[str]:
+        return [f'{INDENT}counting: {rule}', *figures(rows)]
+    return lines
+
+
+def counted_apart(label: str, count: int) -> list[str]:
+    """The line of *count* rows a figure leaves out, and nothing when it leaves out none."""
+    return [f'{INDENT}{label}: {count}'] if count else []
+
+
+def percent(part: float, whole: float) -> str:
+    return f'{part / whole:.1%}' if whole else '-'
 
 
 def figures(series: Mapping[str, Any], unit: str) -> str:
@@ -401,11 +459,11 @@ def batch_sizes(rows: EvidenceRows) -> list[str]:
 
 
 def red_route(rows: EvidenceRows, observation_id: str) -> str:
-    """Where a red batch went: its scan's end, else the fallback an alone row names, else nowhere recorded."""
+    """Where a red batch went: its scan's end, else the fallback it took, else nowhere recorded."""
     scan = rows.scan_of(observation_id)
     if scan is not None:
         return scan_route(scan)
-    reason = rows.alone_reason_of(observation_id)
+    reason = rows.fallback_of(observation_id)
     return 'no route recorded' if reason is None else f'fallback: {reason}'
 
 
@@ -608,7 +666,7 @@ def cleared_later_culprit(rows: EvidenceRows) -> list[str]:
 
 
 def verify_seconds(rows: EvidenceRows) -> list[tuple[int, float, bool]]:
-    """(own-member count, seconds, torn down by a cascade) of each verdict and each timed cancel whose size is recorded."""
+    """(own-member count, seconds, cancelled by a cascade) of each verdict and each timed cancel whose size is recorded."""
     verified = [
         (size, row.record.facts.duration_secs, False)
         for row in rows.observations if (size := own_member_count(row.record)) is not None
@@ -621,10 +679,12 @@ def verify_seconds(rows: EvidenceRows) -> list[tuple[int, float, bool]]:
     return verified + cancelled
 
 
-def torn_down(rows: EvidenceRows) -> list[str]:
+def cascade_cancelled_by_size(rows: EvidenceRows) -> list[str]:
     """Per batch size, the verify seconds a head-failure cascade cancelled over all verify seconds spent at that size.
 
-    With no cancel of a recorded size the torn-down seconds are unknown, not zero, so no share is printed.
+    The size is the cancelled verify's own; no cancel row records how many
+    requests the failed head held. With no cancel of a recorded size the
+    cancelled seconds are unknown, not zero, so no share is printed.
     """
     if not rows.cancels:
         return no_rows('merge_verify_cancelled')
@@ -634,13 +694,13 @@ def torn_down(rows: EvidenceRows) -> list[str]:
         return no_rows('sized merge_verify_cancelled') + unsized
     spent = verify_seconds(rows)
     lines = []
-    for size in sorted({size for size, _secs, _torn in spent}):
-        of_size = [(secs, torn) for at_size, secs, torn in spent if at_size == size]
-        total = sum(secs for secs, _torn in of_size)
-        torn = sum(secs for secs, was_torn in of_size if was_torn)
+    for size in sorted({size for size, _secs, _by_cascade in spent}):
+        of_size = [(secs, by_cascade) for at_size, secs, by_cascade in spent if at_size == size]
+        total = sum(secs for secs, _by_cascade in of_size)
+        cancelled = sum(secs for secs, by_cascade in of_size if by_cascade)
         lines.append(
-            f'{INDENT}{size} own members: {torn:.1f}s of {total:.1f}s torn down '
-            f'({f"{torn / total:.2f}" if total else "-"}), n {len(of_size)}'
+            f'{INDENT}{size} own members: {cancelled:.1f}s of {total:.1f}s cancelled by a cascade '
+            f'({f"{cancelled / total:.2f}" if total else "-"}), n {len(of_size)}'
         )
     return lines + unsized
 
@@ -666,15 +726,248 @@ def queue_depth_by_day(rows: EvidenceRows) -> list[str]:
     ]
 
 
-def queue_wait_by_day(rows: EvidenceRows) -> list[str]:
-    """merge_lane_throughput's queue wait of the landings, per UTC day of the landing, in minutes."""
+@dataclass(frozen=True)
+class LandingWait:
+    """A landing, and its request's minutes from its first queue row; each None where a row it needs was not found."""
+
+    landed_at: datetime
+    to_first_verify: float | None
+    to_landed: float | None
+
+
+RULE_TO_FIRST_VERIFY = (
+    "per landing, keyed by request id, batch followers included: minutes from the request's first merge_queued row "
+    'to the start of the first verify that names it, completed or cancelled, where a verify starts its recorded '
+    f'duration before its row; queue and verify rows are read from {WAIT_LOOKBACK.days} days before the window; '
+    "a cancelled batch's row names only its owner, so a follower's first verify may be dated late"
+)
+RULE_TO_LANDED = (
+    "per landing, keyed by request id, batch followers included: minutes from the request's first merge_queued row, "
+    f'read from {WAIT_LOOKBACK.days} days before the window, to the landing'
+)
+
+
+def first_verify_starts(runs: Iterable[VerifyRun]) -> dict[str, datetime]:
+    starts: dict[str, datetime] = {}
+    for run in runs:
+        for request_id in run.request_ids:
+            starts[request_id] = min(run.started_at, starts.get(request_id, run.started_at))
+    return starts
+
+
+def minutes_between(start: datetime | None, end: datetime | None) -> float | None:
+    return None if start is None or end is None else (end - start).total_seconds() / 60
+
+
+def landing_waits(rows: EvidenceRows) -> list[LandingWait]:
+    verify_starts = first_verify_starts(rows.runs_since_lookback)
+    waits = []
+    for event in rows.finalized:
+        landed_at, data = parse_instant(event['timestamp']), event['data']
+        if landed_at is not None and data.get('state') == 'done':
+            queued_at = rows.first_queued.get(data.get('request_id'))
+            waits.append(LandingWait(
+                landed_at,
+                to_first_verify=minutes_between(queued_at, verify_starts.get(data.get('request_id'))),
+                to_landed=minutes_between(queued_at, landed_at),
+            ))
+    return waits
+
+
+def minutes_by_day(waits: Sequence[tuple[datetime, float]]) -> list[str]:
+    """The (landing, minutes) pairs per UTC day of the landing, oldest day first, then over the whole window."""
+    days: dict[date, list[float]] = defaultdict(list)
+    for landed_at, minutes in waits:
+        days[landed_at.date()].append(minutes)
+    lines = [f'{INDENT}{day.isoformat()}  {figures(_series(of_day), "min")}' for day, of_day in sorted(days.items())]
+    return [*lines, f'{INDENT}overall  {figures(_series([minutes for _at, minutes in waits]), "min")}']
+
+
+def queued_to_first_verify(rows: EvidenceRows) -> list[str]:
     if not rows.finalized:
         return no_rows('merge_finalized')
+    waits = landing_waits(rows)
+    unqueued = sum(1 for wait in waits if wait.to_landed is None)
+    found = [(wait.landed_at, wait.to_first_verify) for wait in waits if wait.to_first_verify is not None]
+    return [
+        *minutes_by_day(found),
+        *counted_apart('no verify that names them', len(waits) - unqueued - len(found)),
+        *counted_apart('no merge_queued row', unqueued),
+    ]
+
+
+def queued_to_landed(rows: EvidenceRows) -> list[str]:
+    if not rows.finalized:
+        return no_rows('merge_finalized')
+    waits = landing_waits(rows)
+    found = [(wait.landed_at, wait.to_landed) for wait in waits if wait.to_landed is not None]
+    return [*minutes_by_day(found), *counted_apart('no merge_queued row', len(waits) - len(found))]
+
+
+@dataclass(frozen=True)
+class SizedDispatch:
+    """A verify the batch rule sized: how many requests it could take, and its plan, None where no observation holds one."""
+
+    available: int
+    plan: RulePlan | None
+
+
+RULE_AVAILABLE = (
+    'per completed verify the batch rule sized: available is the dispatching request plus the chainable ones queued '
+    "behind it, and taken is the members of the rule's plan; a cap is reached when the plan holds that many new "
+    "members, or that many members in all, against the caps the project's config holds now, which may not be those "
+    'of the dispatch; a cancelled verify records neither figure and is not counted'
+)
+
+
+def sized_dispatches(rows: EvidenceRows) -> list[SizedDispatch]:
+    plans = {row.record.merge_commit: row.record.rule_plan for row in rows.observations}
+    found = []
+    for data in (event['data'] for event in rows.verifies):
+        reason = data.get('chain_depth_reason')
+        available = reason.get('queue_depth') if isinstance(reason, Mapping) else None
+        if isinstance(available, int):
+            found.append(SizedDispatch(available, plans.get(data.get('merge_sha'))))
+    return found
+
+
+def reaches_a_cap(plan: RulePlan, caps: Caps) -> bool:
+    return plan.new >= caps.max_fresh or len(plan.members) >= caps.max_total
+
+
+def available_and_taken(rows: EvidenceRows) -> list[str]:
+    dispatches = sized_dispatches(rows)
+    if not dispatches:
+        return no_rows('chain_depth_reason merge_verify')
+    planned = [(dispatch.available, dispatch.plan) for dispatch in dispatches if dispatch.plan is not None]
+    deep = sum(1 for dispatch in dispatches if dispatch.available >= 2)
+    capped = sum(1 for _available, plan in planned if reaches_a_cap(plan, rows.caps))
+    return [
+        f'{INDENT}two or more available: {deep} of {len(dispatches)} ({percent(deep, len(dispatches))})',
+        f'{INDENT}reached a cap ({rows.caps.max_fresh} new, {rows.caps.max_total} in all): '
+        f'{capped} of {len(planned)} ({percent(capped, len(planned))})',
+        *tally(Counter(f'available {available}, taken {len(plan.members)}' for available, plan in planned), depth=1),
+        *counted_apart('plan not recorded', len(dispatches) - len(planned)),
+    ]
+
+
+@dataclass(frozen=True)
+class Fallback:
+    """A red batch whose members went back to be verified again, and the completed verifies that followed it up."""
+
+    red_at: datetime
+    reason: str
+    members: frozenset[str]
+    follow_ups: tuple[VerifyRun, ...]
+
+
+RULE_FOLLOW_UPS = (
+    'per red batch no scan took, whose new members an alone row sent to verify alone or whose cleared members an '
+    'uncleared row made new again: the completed verifies that ended after the red verdict and inside the window, name '
+    "one of the batch's own members and ran on another commit; each counts once, under the earliest red batch that "
+    'held one of its requests; a cancelled verify is not counted'
+)
+
+
+def fallbacks(rows: EvidenceRows) -> list[Fallback]:
+    """Each red batch that took the fallback, oldest first; a follow-up an earlier batch took is not taken again."""
+    found: list[Fallback] = []
+    taken: set[VerifyRun] = set()
+    for red in sorted(red_batches_of(rows), key=lambda row: row.at):
+        reason, tree = rows.fallback_of(red.record.observation_id), red.record.tree
+        if reason is None or tree is None:
+            continue
+        members = frozenset(member.request_id for member in tree.own_members)
+        follow_ups = tuple(
+            run for run in rows.runs
+            if isinstance(run.ending, Verdict) and run.ended_at > red.at and run.merge_commit != red.record.merge_commit
+            and not members.isdisjoint(run.request_ids) and run not in taken
+        )
+        taken.update(follow_ups)
+        found.append(Fallback(red.at, reason, members, follow_ups))
+    return found
+
+
+def total_secs(runs: Iterable[VerifyRun]) -> float:
+    return sum(run.secs for run in runs)
+
+
+def follow_up_verifies(rows: EvidenceRows) -> list[str]:
+    reds = red_batches_of(rows)
+    if not reds:
+        return no_rows('red merge_observation')
+    took = fallbacks(rows)
+    follow_ups = [run for fallback in took for run in fallback.follow_ups]
+    return [
+        f'{INDENT}{len(took)} of {len(reds)} red batches took the fallback: '
+        f'{len(follow_ups)} follow-up verifies, {total_secs(follow_ups):.1f}s',
+        *(
+            f'{INDENT * 2}{fallback.red_at:%Y-%m-%dT%H:%MZ}  {fallback.reason}  members {len(fallback.members)}  '
+            f'follow-ups {len(fallback.follow_ups)}  {total_secs(fallback.follow_ups):.1f}s'
+            for fallback in took
+        ),
+    ]
+
+
+RULE_BY_ENDING = (
+    'completed plus cancelled verifies that ended inside the window: the seconds each ran, per ending, as a share of '
+    "all of them; the passes a cascade threw away, by the cascade rows' rule, are green already; a verify still "
+    'running when an orchestrator stopped has no row'
+)
+RULE_BY_HOST = (
+    'the same verifies per host, and per ending under each host, as shares of the same total; an adoption cancel '
+    "written before its row named the host is counted under the one its request's merge_heartbeat leases name"
+)
+
+
+def grouped(runs: Iterable[VerifyRun], label_of: Callable[[VerifyRun], str]) -> list[tuple[str, list[VerifyRun]]]:
+    """*runs* under their labels, the label with the most seconds first."""
+    groups: dict[str, list[VerifyRun]] = defaultdict(list)
+    for run in runs:
+        groups[label_of(run)].append(run)
+    return sorted(groups.items(), key=lambda group: (-total_secs(group[1]), group[0]))
+
+
+def seconds_line(label: str, runs: Sequence[VerifyRun], whole: float, *, depth: int = 1) -> str:
+    secs = total_secs(runs)
+    return f'{INDENT * depth}{label}: {secs:.1f}s ({percent(secs, whole)}), n {len(runs)}'
+
+
+def ending_label(run: VerifyRun) -> str:
+    return run.ending.value
+
+
+def thrown_away_line(rows: EvidenceRows, whole: float) -> list[str]:
+    """The window's green seconds a cascade threw away; nothing when the shadow that records them wrote no row."""
+    if not rows.lineage:
+        return []
+    thrown_away = {run for _at, run in thrown_away_passes(rows)}
+    return [seconds_line('of green, thrown away by a cascade', [run for run in rows.runs if run in thrown_away], whole)]
+
+
+def seconds_by_ending(rows: EvidenceRows) -> list[str]:
+    untimed = counted_apart('not timed', len(rows.verifies) + len(rows.cancels) - len(rows.runs))
+    if not rows.runs:
+        return no_rows('timed merge_verify') + untimed
+    total, landings = total_secs(rows.runs), sum(landings_by_day(rows).values())
+    per_landing = f'{total / 3600 / landings:.2f} h' if landings else '-'
+    return [
+        f'{INDENT}total: {total:.1f}s, n {len(rows.runs)}',
+        f'{INDENT}per landing: {per_landing} over {landings} landings',
+        *(seconds_line(ending, runs, total) for ending, runs in grouped(rows.runs, ending_label)),
+        *thrown_away_line(rows, total),
+        *untimed,
+    ]
+
+
+def seconds_by_host(rows: EvidenceRows) -> list[str]:
+    if not rows.runs:
+        return no_rows('timed merge_verify')
+    total = total_secs(rows.runs)
     lines = []
-    for day, finalized in per_day(rows.finalized):
-        lo = datetime.combine(day, time(), UTC)
-        lead = mlt.compute_lead_time(rows.queued, rows.dequeued, rows.verifies, finalized, lo, lo + timedelta(days=1))
-        lines.append(f'{INDENT}{day.isoformat()}  {figures(lead["wait"], "min")}')
+    for host, on_host in grouped(rows.runs, lambda run: run.host or 'host not recorded'):
+        lines.append(seconds_line(host, on_host, total))
+        lines += [seconds_line(ending, runs, total, depth=2) for ending, runs in grouped(on_host, ending_label)]
     return lines
 
 
@@ -752,8 +1045,10 @@ RULE_AFTER_DEATH = (
     'same verify end is counted apart; a dependent with no such row in the window is unmatched'
 )
 RULE_CASCADE = (
-    "per cascade row whose torn-down verify was running and held none of the failed head's commits: "
-    'its elapsed seconds, summed per ISO week (UTC) of the row; a row with no recorded start is counted apart'
+    "per cascade row whose torn-down verify held none of the failed head's commits, by the row's UTC day and "
+    'ISO week: a verify cut off while it ran counts its elapsed seconds, and one that had already passed counts '
+    'its own recorded duration, not the time it stood until the cascade; a dependent verify a cascade threw away '
+    'after it passed has no row and is not counted'
 )
 RULE_LAUNCHES = (
     'one launch row per (request, base) launched on a base the lineage judges dead, '
@@ -781,11 +1076,11 @@ def shadow_bodies(rows: EvidenceRows, kind: type[BodyT], site: ShadowSite | None
 
 def lineage_section(rule: str, figures: Callable[[EvidenceRows], list[str]]) -> Callable[[EvidenceRows], list[str]]:
     """A section printing *rule*, then *figures*: ``no ... rows yet`` with no shadow row, ``none`` when it found none."""
-    def lines(rows: EvidenceRows) -> list[str]:
+    def shadow_figures(rows: EvidenceRows) -> list[str]:
         if not rows.lineage:
-            return [f'{INDENT}counting: {rule}', *no_rows(LINEAGE_KIND)]
-        return [f'{INDENT}counting: {rule}', *(figures(rows) or [f'{INDENT}none'])]
-    return lines
+            return no_rows(LINEAGE_KIND)
+        return figures(rows) or [f'{INDENT}none']
+    return counted_section(rule, shadow_figures)
 
 
 def rows_by_week(rows: EvidenceRows) -> list[str]:
@@ -860,15 +1155,54 @@ def seconds_after_death(rows: EvidenceRows) -> list[str]:
     return lines + ([f'{INDENT}unmatched: {unmatched}'] if unmatched else [])
 
 
-def cascade_seconds(rows: EvidenceRows) -> list[str]:
+def pass_thrown_away(rows: EvidenceRows, cascade: Stamped[CascadeDifference]) -> VerifyRun | None:
+    """The newest green verify of the torn-down request that ended between its entry's start and the cascade."""
+    torn_down = cascade.record
+    if torn_down.running or torn_down.elapsed_secs is None:
+        return None
+    started_at = cascade.at - timedelta(seconds=torn_down.elapsed_secs)
+    passes = (
+        run for run in rows.runs_since_lookback
+        if run.ending is Verdict.GREEN and torn_down.request_id in run.request_ids
+        and started_at <= run.ended_at <= cascade.at
+    )
+    return max(passes, key=lambda run: run.ended_at, default=None)
+
+
+def thrown_away_passes(rows: EvidenceRows) -> list[tuple[datetime, VerifyRun]]:
+    """Each cascade that threw away a verify that had passed: the cascade's instant, and that verify."""
+    cascades = shadow_bodies(rows, CascadeDifference, ShadowSite.CASCADE)
+    return [(row.at, run) for row in cascades if (run := pass_thrown_away(rows, row)) is not None]
+
+
+def seconds_by_week(label: str, spent: Sequence[tuple[datetime, float]]) -> list[str]:
+    """The (instant, seconds) pairs under *label*: their total over how many UTC days, then each ISO week's."""
     weeks: dict[tuple[int, int], list[float]] = defaultdict(list)
-    running = [row for row in shadow_bodies(rows, CascadeDifference, ShadowSite.CASCADE) if row.record.running]
-    for row in running:
-        if row.record.elapsed_secs is not None:
-            weeks[iso_week(row.at)].append(row.record.elapsed_secs)
-    unrecorded = sum(1 for row in running if row.record.elapsed_secs is None)
-    lines = [f'{INDENT}{week_label(week)}  {sum(secs):.1f}s, n {len(secs)}' for week, secs in sorted(weeks.items())]
-    return lines + ([f'{INDENT}elapsed not recorded: {unrecorded}'] if unrecorded else [])
+    for at, secs in spent:
+        weeks[iso_week(at)].append(secs)
+    days = len({at.date() for at, _secs in spent})
+    return [
+        f'{INDENT}{label}: {sum(secs for _at, secs in spent):.1f}s, n {len(spent)}, '
+        f'on {days} day{"" if days == 1 else "s"}',
+        *(f'{INDENT * 2}{week_label(week)}  {sum(secs):.1f}s, n {len(secs)}' for week, secs in sorted(weeks.items())),
+    ]
+
+
+def cascade_seconds(rows: EvidenceRows) -> list[str]:
+    torn_down = shadow_bodies(rows, CascadeDifference, ShadowSite.CASCADE)
+    if not torn_down:
+        return []
+    running = [row for row in torn_down if row.record.running]
+    timed = [(row.at, row.record.elapsed_secs) for row in running if row.record.elapsed_secs is not None]
+    thrown_away = [(at, run.secs) for at, run in thrown_away_passes(rows)]
+    return [
+        *seconds_by_week('cancelled while running', timed),
+        *seconds_by_week('passed, then thrown away', thrown_away),
+        *counted_apart(
+            'finished or not started, no passing verify found', len(torn_down) - len(running) - len(thrown_away),
+        ),
+        *counted_apart('elapsed not recorded', len(running) - len(timed)),
+    ]
 
 
 def launches_on_dead_bases(rows: EvidenceRows) -> list[str]:
@@ -899,10 +1233,18 @@ SECTIONS = (
     Section('predicted pass against verdict', predicted_pass),
     Section('culprits returned unchanged and passed', culprits_returned),
     Section('cleared members later named culprit', cleared_later_culprit),
-    Section('verify time torn down behind a red batch, by batch size', torn_down),
+    Section("verify time a cascade cancelled, by the cancelled batch's own size", cascade_cancelled_by_size),
     Section('builds cut short', builds_cut_short),
     Section('queue depth by day', queue_depth_by_day),
-    Section('queue wait by day', queue_wait_by_day),
+    Section('queued to first verify, by day of landing', counted_section(RULE_TO_FIRST_VERIFY, queued_to_first_verify)),
+    Section('queued to landed, by day of landing', counted_section(RULE_TO_LANDED, queued_to_landed)),
+    Section('requests available and taken at dispatch', counted_section(RULE_AVAILABLE, available_and_taken)),
+    Section(
+        'follow-up verifies of red batches that took the fallback',
+        counted_section(RULE_FOLLOW_UPS, follow_up_verifies),
+    ),
+    Section('verify seconds by ending', counted_section(RULE_BY_ENDING, seconds_by_ending)),
+    Section('verify seconds by host', counted_section(RULE_BY_HOST, seconds_by_host)),
     Section('verifies that passed over a known red', passed_over_known_red),
     Section('known-red releases, by source and by release count', known_red_releases),
     Section('leaks by class', leaks_by_class),
@@ -910,7 +1252,9 @@ SECTIONS = (
     Section('lineage shadow rows by week', lineage_section(RULE_BY_WEEK, rows_by_week)),
     Section('base choices that differ from the lineage tip', lineage_section(RULE_BASE_CHOICE, base_choices)),
     Section('verify seconds run after a base died, by cause', lineage_section(RULE_AFTER_DEATH, seconds_after_death)),
-    Section('non-dependent verify seconds the cascade cancelled', lineage_section(RULE_CASCADE, cascade_seconds)),
+    Section(
+        'non-dependent verify seconds a cascade cancelled or threw away', lineage_section(RULE_CASCADE, cascade_seconds),
+    ),
     Section('launches on a lineage-dead base', lineage_section(RULE_LAUNCHES, launches_on_dead_bases)),
     Section('not judged', lineage_section(RULE_NOT_JUDGED, not_judged)),
 )
@@ -942,8 +1286,11 @@ def build_parser() -> argparse.ArgumentParser:
         '--window', default='7d', metavar='SPEC',
         help=f'{WINDOW_GRAMMAR}, half-open (default 7d)',
     )
-    parser.add_argument('--project-root', help="the project whose runs.db is read (default: this checkout's main)")
-    parser.add_argument('--db', help='an events db to read instead of the project\'s runs.db')
+    parser.add_argument(
+        '--project-root',
+        help="the project whose runs.db and batch caps are read (default: this checkout's main)",
+    )
+    parser.add_argument('--db', help="an events db to read instead of the project's runs.db; the caps stay the project's")
     return parser
 
 
@@ -957,10 +1304,17 @@ def _fault(message: object) -> int:
     return EXIT_FAULT
 
 
-def _db_path(args: argparse.Namespace) -> Path:
-    if args.db:
-        return Path(args.db).resolve()
-    return runs_db(mlt.resolve_project_roots([args.project_root] if args.project_root else None)[0])
+def project_caps(config_path: Path) -> Caps:
+    """The batch caps *config_path*'s project runs with: the shipped ones under those the file sets.
+
+    YamlSettingsSource merges the file as a mapping unchecked, so a file that
+    holds something else is refused here, with a ValueError.
+    """
+    document = load_yaml_file(config_path) if config_path.exists() else {}
+    if not isinstance(document, Mapping):
+        raise ValueError(f'top level is a {type(document).__name__}, expected a mapping')
+    layers = YamlSettingsSource(OrchestratorConfig, config_path)()
+    return Caps.of(MergeEvidenceConfig.model_validate(layers.get('merge_evidence') or {}))
 
 
 def main(argv: Sequence[str], now: datetime | None = None) -> int:
@@ -969,10 +1323,16 @@ def main(argv: Sequence[str], now: datetime | None = None) -> int:
         window = parse_window(args.window, now or datetime.now(UTC))
     except argparse.ArgumentTypeError as exc:
         return _fault(exc)
-    db = _db_path(args)
+    root = mlt.resolve_project_roots([args.project_root] if args.project_root else None)[0]
+    config_path = root / PROJECT_CONFIG_FILENAME
+    try:
+        caps = project_caps(config_path)
+    except (OSError, yaml.YAMLError, ValueError) as exc:
+        return _fault(f'project config read failed: {config_path}: {exc}')
+    db = Path(args.db).resolve() if args.db else runs_db(root)
     try:
         with closing(_connect_ro(db)) as conn:
-            rows = load_rows(conn, window)
+            rows = load_rows(conn, window, caps)
     except (sqlite3.Error, MalformedEventRow) as exc:
         return _fault(f'events db read failed: {db}: {exc}')
     print(render(rows, source=f'runs.db {db}'))

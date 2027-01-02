@@ -274,7 +274,7 @@ class LandingSplit:
     """One landing's lead time in minutes; ``None`` is unattributable, not 0."""
 
     lead: float
-    wait: float | None
+    pickup_delay: float | None
     requeued: float | None
     verify: float | None
     residual: float | None
@@ -292,17 +292,17 @@ def _split_landing(
     attempt = [
         (ts, minutes)
         for ts, row in _rows_in(verify_rows, attempt_start, finalized_ts)
-        if (minutes := _duration_minutes(row.get('data', {}))) is not None
+        if (minutes := duration_minutes(row.get('data', {}))) is not None
     ]
     lead = _minutes(queued_ts, finalized_ts)
     verify = sum(minutes for _, minutes in attempt) if attempt else None
     to_land = _minutes(attempt[-1][0], finalized_ts) if attempt else None
     if not dispatches:
         return LandingSplit(lead, None, None, verify, None, to_land)
-    wait = _minutes(queued_ts, dispatches[0])
+    pickup_delay = _minutes(queued_ts, dispatches[0])
     requeued = _minutes(dispatches[0], dispatches[-1])
-    residual = lead - wait - requeued - (verify or 0.0)
-    return LandingSplit(lead, wait, requeued, verify, residual, to_land)
+    residual = lead - pickup_delay - requeued - (verify or 0.0)
+    return LandingSplit(lead, pickup_delay, requeued, verify, residual, to_land)
 
 
 def compute_lead_time(
@@ -313,7 +313,7 @@ def compute_lead_time(
     lo: datetime,
     hi: datetime,
 ) -> dict[str, Any]:
-    """Split merge lead time into queue wait, re-queued, verify and finalize+CAS.
+    """Split merge lead time into pick-up delay, re-queued, verify and finalize+CAS.
 
         merge_queued -> merge_dequeued+ -> sum(merge_verify) -> merge_finalized
 
@@ -331,7 +331,7 @@ def compute_lead_time(
     Neither `merge_queued` nor `merge_dequeued` carries an in-payload
     timestamp, so every duration here is a difference of row ``timestamp``
     columns.  Verify time is the sum of ``data['duration_ms']`` — read via
-    :func:`_duration_minutes`, NOT the events table's ``duration_ms`` COLUMN,
+    :func:`duration_minutes`, NOT the events table's ``duration_ms`` COLUMN,
     which `event_store.py` leaves NULL for this event type.
 
     THE DISPATCHES.  An internal re-queue
@@ -339,11 +339,11 @@ def compute_lead_time(
     emits no `merge_queued`, so it shows only as a further `merge_dequeued`
     under the same joined queue row.  :func:`_split_landing` cuts each landing
     at its dispatches, the `merge_dequeued` rows in ``[queued_ts,
-    finalized_ts)``: queue wait runs to the first, re-queued from the first to
-    the last (aborted attempts plus their re-queue waits), and
-    ``lead = wait + requeued + verify + residual``.  A dequeue stamped at or
-    after the landing (a stale duplicate request later found already_merged)
-    is no landing's wait.
+    finalized_ts)``: pick-up delay runs to the first, before any merge, host or
+    verify (`merge_evidence_readout.py` has the wait to the first verify), and
+    re-queued from there to the last (aborted attempts plus re-queue waits).
+    ``lead = pickup_delay + requeued + verify + residual``; a dequeue at or after
+    the landing (a stale duplicate later found already_merged) counts for none.
 
     THE VERIFY SUM IS SCOPED TO THE LANDING ATTEMPT, ``[last dispatch,
     finalized_ts)`` (``[queued_ts, finalized_ts)`` without a dispatch), for
@@ -358,11 +358,11 @@ def compute_lead_time(
 
     Segment availability differs per task, so each series carries its own ``n``:
       lead      every matched landing
-      wait      landings with at least one dispatch
+      pickup_delay  landings with a dispatch; a batch follower has none
       requeued  the same landings; 0.0 for a single dispatch
       verify    landings with a usable `merge_verify` row in the attempt scope
                 — one with none is EXCLUDED, not 0.0 (an instantaneous verify)
-      residual  lead - wait - requeued - verify (a missing verify counts as 0),
+      residual  lead - pickup_delay - requeued - verify (a missing verify is 0),
                 over landings with a dispatch: without one it is not finalize+CAS
       last_verify_to_land
                 landing minus the attempt's latest `merge_verify` row, over the
@@ -426,7 +426,7 @@ def compute_lead_time(
 UNKNOWN = '(unknown)'
 
 
-def _duration_minutes(data: dict[str, Any]) -> float | None:
+def duration_minutes(data: dict[str, Any]) -> float | None:
     """Minutes from a payload's ``duration_ms``, or ``None`` when unusable.
 
     `merge_verify` stores its duration in the JSON payload; the events table's
@@ -454,7 +454,7 @@ def compute_verify_by_runner(
     Emitted by `verify_runner.py::VerifyRunnerPool.dispatch`; ``runner`` is the
     host name that actually ran the verify ('local' for the orchestrator host,
     otherwise a configured remote).  Durations come from
-    ``data['duration_ms']`` — see :func:`_duration_minutes` for why the column
+    ``data['duration_ms']`` — see :func:`duration_minutes` for why the column
     is not read.
 
     A runner with no rows in the window is ABSENT from the result, never
@@ -485,7 +485,7 @@ def compute_verify_by_runner(
         data = event.get('data', {})
         runner = data.get('runner') or UNKNOWN
         passes[runner].append(bool(data.get('passed')))
-        minutes = _duration_minutes(data)
+        minutes = duration_minutes(data)
         if minutes is not None:
             durations[runner].append(minutes)
         reason = data.get('fallback_reason')
@@ -582,7 +582,7 @@ def compute_occupancy(
     verify_minutes: dict[str, float] = defaultdict(float)
     for event in verify_events:
         data = event.get('data', {})
-        minutes = _duration_minutes(data)
+        minutes = duration_minutes(data)
         if minutes is not None and data.get('runner'):
             verify_minutes[str(data['runner'])] += minutes
 
@@ -1595,7 +1595,7 @@ def _format_lead_time(
         '    segment           p50      p90      min      max      n  (minutes)'
     )
     for label, key in (
-        ('lead', 'lead'), ('queue wait', 'wait'), ('re-queued', 'requeued'),
+        ('lead', 'lead'), ('pick-up delay', 'pickup_delay'), ('re-queued', 'requeued'),
         ('verify', 'verify'), ('finalize+CAS', 'residual'),
         ('verify->land', 'last_verify_to_land'),
     ):
