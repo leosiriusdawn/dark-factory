@@ -4834,7 +4834,12 @@ class TaskWorkflow:
         A backstop REQUEUED (the lane refused the branch as built on unlanded
         work, and it settles in its slot) is not one of ``max_merge_retries``;
         a second backstop refusal in one merge phase blocks the task.
+
+        Every route to a merge starts here, the two merge resumes and a train
+        member's parking included, so the store must first confirm the host's
+        rider carries: :class:`RiderCarriesUnsettled` leaves before anything else runs.
         """
+        await self._require_settled_carries()
         assert self.worktree is not None  # guaranteed by _setup_worktree_and_artifacts
         # Train members hold at merge-deferred instead of merging;
         # the group-merge worker (δ₁) owns the eventual done
