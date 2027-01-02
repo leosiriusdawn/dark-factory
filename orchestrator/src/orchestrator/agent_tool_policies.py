@@ -1,0 +1,246 @@
+"""Which central tools a worker's agent may call, and what it may say in a call.
+
+An agent on a worker speaks for one attempt of one task, but the central tools
+take the project, the task and the role as plain arguments. A ``ToolPolicy``
+holds each of them to the attempt's own, and knows every argument a worker may
+send. Nothing here does any IO: ``agent_broker.py`` applies the policies, on
+the workstation, because an agent can go around whatever its worker checks.
+
+Contract: ``plans/remote-agent-workers-prd.md`` §6.
+"""
+
+from __future__ import annotations
+
+import json
+import posixpath
+import re
+from collections.abc import Mapping
+from dataclasses import dataclass
+from enum import StrEnum
+from types import MappingProxyType
+from typing import Any, Final
+
+from shared.mcp_tool_catalogue import McpServer
+
+from orchestrator.agents.briefing import caller_agent_id
+
+__all__ = ['TOOL_POLICIES', 'WITHHELD', 'ArgumentRule', 'Caller', 'CallRefused', 'Consequence', 'ToolPolicy']
+
+_BARE_TASK_ID: Final = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]*', re.ASCII)
+
+
+class CallRefused(Exception):
+    """This call may not be made. The reason names arguments and the right identity, and quotes nothing else."""
+
+
+@dataclass(frozen=True, kw_only=True)
+class Caller:
+    """Who an attempt's agent is to the central servers."""
+
+    project_id: str
+    project_root: str
+    """The canonical main checkout on the workstation."""
+    task_id: str
+    role: str
+
+    @property
+    def agent_id(self) -> str:
+        return caller_agent_id(self.task_id, self.role)
+
+
+class ArgumentRule(StrEnum):
+    """What an argument may hold."""
+
+    FREE = 'free'
+    PROJECT_ID = 'project_id'
+    PROJECT_ROOT = 'project_root'
+    OWN_TASK = 'own_task'
+    ROLE = 'role'
+    AGENT_ID = 'agent_id'
+    PROJECT_TASKS = 'project_tasks'
+    """Any tasks of this project, by bare id: one, several in a list, or several behind commas."""
+    NEVER = 'never'
+
+
+class Consequence(StrEnum):
+    """What a call does to state that others share."""
+
+    NONE = 'none'
+    KEYED = 'keyed'
+    """It changes something, and the server applies calls with one ``client_op_id`` once."""
+    ONCE = 'once'
+    """It changes something, and a repeat changes it again."""
+
+
+@dataclass(frozen=True, kw_only=True)
+class ToolPolicy:
+    """One central tool: what it does, and every argument a worker may send it."""
+
+    server: McpServer
+    tool: str
+    consequence: Consequence
+    arguments: Mapping[str, ArgumentRule]
+    metadata: Mapping[str, ArgumentRule]
+    """What certain keys of the ``metadata`` argument may hold; any other key is free."""
+
+    def bind(self, arguments: Mapping[str, Any], caller: Caller) -> dict[str, Any]:
+        """*arguments* as they are forwarded for *caller*, or ``CallRefused`` when they claim to be somebody else's."""
+        if unknown := sorted(arguments.keys() - self.arguments.keys()):
+            raise CallRefused(f'{self.tool} takes no {", ".join(unknown)} from a worker')
+        bound = {name: _held_to(rule, name, arguments.get(name), caller)
+                 for name, rule in self.arguments.items() if name in arguments or rule in _IDENTITIES}
+        if self.metadata and bound.get('metadata') is not None:
+            bound['metadata'] = self._bind_metadata(bound['metadata'], caller)
+        return bound
+
+    def _bind_metadata(self, metadata: object, caller: Caller) -> dict[str, Any]:
+        """*metadata* as an object, so that the server reads the very keys that were checked here."""
+        held = _as_object(metadata)
+        return {key: _metadata_held_to(self.metadata.get(key, ArgumentRule.FREE), f'metadata.{key}', value, caller)
+                for key, value in held.items()}
+
+
+def _as_object(metadata: object) -> Mapping[str, Any]:
+    if isinstance(metadata, str):
+        try:
+            metadata = json.loads(metadata)
+        except (ValueError, RecursionError):
+            metadata = None
+    if not isinstance(metadata, Mapping):
+        raise CallRefused('metadata must be a JSON object')
+    return metadata
+
+
+def _metadata_held_to(rule: ArgumentRule, name: str, value: object, caller: Caller) -> object:
+    """Like ``_held_to``, but a claim that is not made stays unmade: only the server knows what follows from that."""
+    if value is None and rule is not ArgumentRule.NEVER:
+        return None
+    return _held_to(rule, name, value, caller)
+
+
+_IDENTITIES: Final[Mapping[ArgumentRule, str]] = MappingProxyType({
+    ArgumentRule.PROJECT_ID: 'project_id', ArgumentRule.PROJECT_ROOT: 'project_root',
+    ArgumentRule.OWN_TASK: 'task_id', ArgumentRule.ROLE: 'role', ArgumentRule.AGENT_ID: 'agent_id',
+})
+"""The field of a ``Caller`` that an argument under each of these rules has to equal."""
+
+
+def _held_to(rule: ArgumentRule, name: str, value: object, caller: Caller) -> object:
+    match rule:
+        case ArgumentRule.FREE:
+            return value
+        case ArgumentRule.NEVER:
+            raise CallRefused(f'{name} may not be set from a worker')
+        case ArgumentRule.PROJECT_TASKS:
+            return _bare_ids(name, value)
+    own = getattr(caller, _IDENTITIES[rule])
+    if value is not None and _spelled_plainly(rule, value) != own:
+        raise CallRefused(f'{name} must be {own}, this attempt\'s own')
+    return own
+
+
+def _spelled_plainly(rule: ArgumentRule, value: object) -> str | None:
+    """*value* in the spelling a ``Caller`` has; None when it is no identity at all."""
+    text = _as_text(value)
+    if text is None:
+        return None
+    return posixpath.normpath(text) if rule is ArgumentRule.PROJECT_ROOT else text
+
+
+def _as_text(value: object) -> str | None:
+    if isinstance(value, int) and not isinstance(value, bool):
+        return str(value)
+    return value.strip() if isinstance(value, str) else None
+
+
+def _bare_ids(name: str, value: object) -> object:
+    """*value*, in its own shape, if it names tasks by bare id only."""
+    if value is None:
+        return None
+    if isinstance(value, (list, tuple)):
+        return [_bare_id(name, item) for item in value]
+    text = _as_text(value)
+    if text is None:
+        raise _no_bare_ids(name)
+    return ','.join(_bare_id(name, part) for part in text.split(',') if part.strip())
+
+
+def _bare_id(name: str, value: object) -> str:
+    text = _as_text(value)
+    if text is None or not _BARE_TASK_ID.fullmatch(text):
+        raise _no_bare_ids(name)
+    return text
+
+
+def _no_bare_ids(name: str) -> CallRefused:
+    return CallRefused(f'{name} takes bare task ids of this project only')
+
+
+# --- The policies ------------------------------------------------------------
+
+_ORIGIN: Final = MappingProxyType({
+    'spawned_from': ArgumentRule.OWN_TASK, 'filed_from_project': ArgumentRule.PROJECT_ID,
+    'external_deps': ArgumentRule.NEVER,
+})
+"""The keys of a task's metadata that name where it came from, or tasks of other projects."""
+
+
+def _policy(
+    server: McpServer, tool: str, consequence: Consequence, free: str, *,
+    metadata: Mapping[str, ArgumentRule] = MappingProxyType({}), **bound: ArgumentRule,
+) -> ToolPolicy:
+    """The policy of *tool*, whose arguments are the names in *free* and those that *bound* holds to a rule."""
+    arguments = {**bound, **dict.fromkeys(free.split(), ArgumentRule.FREE)}
+    return ToolPolicy(
+        server=server, tool=tool, consequence=consequence, arguments=MappingProxyType(arguments), metadata=metadata)
+
+
+_FM, _ESC = McpServer.FUSED_MEMORY, McpServer.ESCALATION
+_READ, _KEYED, _ONCE = Consequence.NONE, Consequence.KEYED, Consequence.ONCE
+_PROJECT_ID, _ROOT, _OWN = ArgumentRule.PROJECT_ID, ArgumentRule.PROJECT_ROOT, ArgumentRule.OWN_TASK
+_ROLE, _AGENT, _TASKS = ArgumentRule.ROLE, ArgumentRule.AGENT_ID, ArgumentRule.PROJECT_TASKS
+
+# One row per tool, whatever roles see it. ``search``'s ``agent_id`` and ``session_id`` and
+# ``get_task_escalations``' ``agent_role`` are filters, and say nothing about the caller. ``tag`` is
+# missing where the task has to be the caller's own: under another tag its id is another task's.
+TOOL_POLICIES: Final[tuple[ToolPolicy, ...]] = (
+    _policy(_FM, 'search', _READ, 'query categories stores limit agent_id session_id include_planned',
+            project_id=_PROJECT_ID, caller_agent_id=_AGENT, caller_task_id=_OWN),
+    _policy(_FM, 'get_entity', _READ, 'name edge_limit', project_id=_PROJECT_ID, agent_id=_AGENT),
+    _policy(_FM, 'get_task', _READ, 'tag', project_root=_ROOT, id=_TASKS),
+    _policy(_FM, 'get_statuses', _READ, 'tag page_size offset auto_paginate', project_root=_ROOT, ids=_TASKS),
+    _policy(_FM, 'find_tasks_by_metadata', _READ,
+            'key value statuses limit offset tag include_value include_rows', project_root=_ROOT),
+    _policy(_FM, 'search_tasks', _READ, 'query limit score_threshold',
+            project_root=_ROOT, similar_to=_TASKS, caller_agent_id=_AGENT, caller_task_id=_OWN),
+    _policy(_FM, 'list_tickets', _READ, 'status since limit', project_root=_ROOT),
+    _policy(_FM, 'lookup_defect_ref', _READ, 'ref tag', project_root=_ROOT),
+    _policy(_ESC, 'get_escalation', _READ, 'escalation_id', project_root=_ROOT),
+    _policy(_ESC, 'get_task_escalations', _READ, 'status level agent_role compact',
+            project_root=_ROOT, task_id=_TASKS),
+
+    _policy(_FM, 'add_memory', _ONCE, 'content category metadata dual_write entities',
+            project_id=_PROJECT_ID, agent_id=_AGENT),
+    _policy(_FM, 'declare_defect', _ONCE, 'event', project_root=_ROOT, task_id=_OWN, agent_id=_AGENT),
+    _policy(_FM, 'submit_task', _ONCE, 'prompt title description details priority metadata tag',
+            project_root=_ROOT, dependencies=_TASKS, agent_id=_AGENT, metadata=_ORIGIN),
+    _policy(_ESC, 'escalate_info', _ONCE,
+            'category summary severity detail suggested_action workflow_state evidence terminal_state_is_the_bug '
+            'note_to_file hypothesis failure_signature',
+            project_root=_ROOT, task_id=_OWN, agent_role=_ROLE),
+    _policy(_ESC, 'escalate_blocker', _ONCE,
+            'category summary severity detail suggested_action workflow_state evidence terminal_state_is_the_bug '
+            'level hypothesis failure_signature',
+            project_root=_ROOT, task_id=_OWN, agent_role=_ROLE),
+
+    _policy(_FM, 'update_task', _KEYED,
+            'prompt metadata append metadata_mode text_mode title description details priority expected_text_fp',
+            project_root=_ROOT, id=_OWN, dependencies=_TASKS, agent_id=_AGENT, metadata=_ORIGIN),
+)
+
+WITHHELD: Final[Mapping[tuple[McpServer, str], str]] = MappingProxyType({
+    (_FM, 'get_ticket'):
+        'it takes a ticket of any project and names the project only in its reply; '
+        'list_tickets shows the tickets of this one',
+})
+"""The tools a role may see on the workstation that no worker gets, each with the reason."""
