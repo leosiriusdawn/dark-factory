@@ -16,6 +16,7 @@ from typing import Any, Final
 import pytest
 from _landlock_required import LANDLOCK_SKIP_REASON, skip_without_landlock
 from _var_tmp_scratch import var_tmp_scratch_dir
+from df_pytest_child_env import workspace_child_env
 from shared.sandbox import landlock_exec
 
 from orchestrator.agent_protocol import ToolMethod
@@ -217,6 +218,7 @@ async def test_a_sandboxed_agent_can_ask_and_cannot_remove_the_link(outside_tmp:
         child = await asyncio.create_subprocess_exec(
             sys.executable, str(landlock_exec.__file__), '--',
             sys.executable, '-c', _ASK_AND_UNLINK, str(outside_tmp),
+            env=workspace_child_env(),
             stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
         out, err = await child.communicate()
 
