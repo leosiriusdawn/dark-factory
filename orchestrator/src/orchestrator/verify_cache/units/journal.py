@@ -503,6 +503,14 @@ def units_without_end(records: Sequence[Record]) -> tuple[Entered, ...]:
     return tuple(record for record in records if isinstance(record, Entered) and record.unit_dir not in ended)
 
 
+def units_fell_back(records: Sequence[Record]) -> tuple[str, ...]:
+    """Each unit whose every `run` met a fault before the client entered or replayed it and so started the
+    test itself, untraced (R1): named by a fault and by no Entered or Replayed record."""
+    begun = {record.test_unit for record in records if isinstance(record, (Entered, Replayed))}
+    faulted = (record.test_unit for record in records if isinstance(record, Fault) and record.test_unit is not None)
+    return tuple(dict.fromkeys(unit for unit in faulted if unit not in begun))
+
+
 def _record(line: bytes, offset: int, path: Path) -> Record | JournalError:
     try:
         raw = json.loads(line)

@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from contextlib import AsyncExitStack
 from datetime import timedelta
 from pathlib import Path
@@ -24,7 +24,7 @@ from _verify_cache_units_sessions import (
 
 from orchestrator.config import TestUnitSwitch, VerifyCacheConfig
 from orchestrator.verify_cache.modes import VerifyRole
-from orchestrator.verify_cache.units import dispatch, pins, state
+from orchestrator.verify_cache.units import dispatch, journal, pins, state
 from orchestrator.verify_cache.units import documents as docs
 from orchestrator.verify_cache.units.verify_record import NoVerdict, TestUnitsRecord
 from orchestrator.verify_evidence import Leg
@@ -81,20 +81,21 @@ class _Dispatcher:
     async def verify(
         self, *reports: docs.SessionReport, role: VerifyRole = 'merge', config: VerifyCacheConfig = _AUTO,
         before_its_last: Callable[[], Awaitable[object]] | None = None,
-        before_it_ends: Callable[[], Awaitable[object]] | None = None,
+        before_it_ends: Callable[[], Awaitable[object]] | None = None, faults: Sequence[journal.Fault] = (),
     ) -> TestUnitsRecord:
         """A green *role* verify with one test command for each of *reports*, which it left; its settled
         record, once admitted. *before_its_last* runs a minute before its last command starts, and
-        *before_it_ends* while all its commands do."""
+        *before_it_ends* while all its commands do. Each command journals *faults* beside its first use."""
         settled = await self.ended(
-            *reports, role=role, config=config, before_its_last=before_its_last, before_it_ends=before_it_ends)
+            *reports, role=role, config=config, before_its_last=before_its_last, before_it_ends=before_it_ends,
+            faults=faults)
         await self.admit(settled)
         return settled
 
     async def ended(
         self, *reports: docs.SessionReport, role: VerifyRole = 'merge', config: VerifyCacheConfig = _AUTO,
         before_its_last: Callable[[], Awaitable[object]] | None = None,
-        before_it_ends: Callable[[], Awaitable[object]] | None = None,
+        before_it_ends: Callable[[], Awaitable[object]] | None = None, faults: Sequence[journal.Fault] = (),
     ) -> TestUnitsRecord:
         """As verify, its record settled and not admitted."""
         self.now += _MINUTE
@@ -111,7 +112,7 @@ class _Dispatcher:
             self.now += _MINUTE
             for command, left in zip(handed, reports, strict=True):
                 if isinstance(command.session, Path):
-                    leave(command.session, first_use(), report=left)
+                    leave(command.session, first_use(), *faults, report=left)
             record = sessions.record([await command.ended(timed_out=False) for command in handed])
             return await self.access.settle(record, passed=True)
 
@@ -389,6 +390,16 @@ class TestAVerifyWithoutTheCache:
     async def test_whose_units_no_call_decided_adds_to_the_streak_told_once(self, dispatcher):
         for _ in range(4):
             await dispatcher.verify(_NO_CALL_DECIDED)
+
+        told = [pending.notice.kind for pending in await dispatcher.store.pending_notices()]
+        assert told == [state.NoticeKind.CACHE_UNUSABLE]
+        assert (await dispatcher.host()).unusable_streak == 4
+
+    @pytest.mark.defect('review:15453:bf283015ceee')
+    @pytest.mark.asyncio
+    async def test_whose_units_fell_back_adds_to_the_streak_told_once(self, dispatcher):
+        for _ in range(4):
+            await dispatcher.verify(report(), faults=[journal.Fault(_UNIT, 'prepare failed')])
 
         told = [pending.notice.kind for pending in await dispatcher.store.pending_notices()]
         assert told == [state.NoticeKind.CACHE_UNUSABLE]

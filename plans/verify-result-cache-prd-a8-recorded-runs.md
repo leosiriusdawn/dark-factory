@@ -298,8 +298,9 @@ it started.
   leaves no mark or falls together with a test that failed and passed on retry. It cannot cost a wrong green one.
   A session the project never used needs no report; one whose directory cannot be read back counts as used. The
   event always says which of *off*, *unused*, *reported*, *unreported* or *void* each session was, with the
-  reason. Three verifies in a row on one host that could not use the cache, a tracer that cannot start and a
-  session with a unit no call decided included, raise one level-1 escalation.
+  reason. Three verifies in a row on one host that could not use the cache raise one level-1 escalation. A tracer
+  that cannot start, a unit no call decided and a unit whose `run` met a fault before the test started each make
+  a verify one of them.
 - **R2 A replay cites** the recording and the event that ran it, for units of programs left out too. The
   dispatcher backs every citation against its registry before the verdict is used, as I9 does today; a recording
   evicted meanwhile backs nothing.

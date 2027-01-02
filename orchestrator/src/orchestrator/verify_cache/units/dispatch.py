@@ -201,18 +201,21 @@ class HandedSession:
                 faults.extend(found.faults)
             else:
                 use, report = SessionUse.VOID if found.void else SessionUse.REPORTED, found
-                faults[:0] = _left_undone(found)
+                faults[:0] = _left_undone(found, journalled.fell_back)
         return LegSession(
             self.module, self.leg, use, reason, report, journalled.failed_units, journalled.unended, timed_out,
-            self.classes_on, _bounded(faults), started_at=self.started_at,
+            self.classes_on, _bounded(faults), started_at=self.started_at, fell_back=journalled.fell_back,
         )
 
 
-def _left_undone(report: SessionReport) -> tuple[str, ...]:
-    """What no call of the session of *report* did, though it needed doing for the cache to be used."""
+def _left_undone(report: SessionReport, fell_back: Sequence[str]) -> tuple[str, ...]:
+    """What no call of the session of *report*, whose units *fell_back*, did, though it needed doing for the
+    cache to be used."""
     undecided = report.undecided_units
     return (
         *([_CANARY_NEVER_ENDED] if report.canary is CanaryState.DUE else []),
+        *([f'run started {len(fell_back)} of its units, {fell_back[0]} the first, without the cache: it met a fault '
+           f'before the test started'] if fell_back else []),
         *([f'no call decided {len(undecided)} of its units, {undecided[0]} the first: open or decide was not called for '
            f'them, failed or was given up on'] if undecided else []),
     )
@@ -221,14 +224,16 @@ def _left_undone(report: SessionReport) -> tuple[str, ...]:
 @dataclass(frozen=True)
 class _Journalled:
     """What a session's journal says: whether the session was used, whether a unit ended in failure,
-    whether one was left unended, and the faults, a line that cannot be read among them; or, when
-    the journal is not *readable*, only why. A session is unused only when its journal holds faults
-    and nothing else, since a line that cannot be read may have been its first use."""
+    whether one was left unended, the faults, a line that cannot be read among them, and the units that
+    fell back (journal.units_fell_back); or, when the journal is not *readable*, only why. A session is
+    unused only when its journal holds faults and nothing else, since a line that cannot be read may have
+    been its first use."""
 
     used: bool
     failed_units: bool
     unended: bool
     faults: tuple[str, ...]
+    fell_back: tuple[str, ...] = ()
     readable: bool = True
 
 
@@ -257,6 +262,7 @@ def _journalled(session_dir: Path) -> _Journalled:
         ),
         unended=bool(journal.units_without_end(records)),
         faults=tuple(faults),
+        fell_back=journal.units_fell_back(records),
     )
 
 

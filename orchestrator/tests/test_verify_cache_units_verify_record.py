@@ -31,13 +31,14 @@ def _session(
     use: SessionUse = SessionUse.REPORTED, *, module: str | None = 'alpha', leg: Leg = Leg.TEST,
     reason: OffReason | UnreportedReason | None = None, report_: docs.SessionReport | None = None, failed_units: bool = False,
     unended: bool = False, stopped: bool = False, classes_on: frozenset[docs.TestUnitClass] = _ON,
-    faults: tuple[str, ...] = (), superseded: bool = False,
+    faults: tuple[str, ...] = (), superseded: bool = False, fell_back: tuple[str, ...] = (),
 ) -> LegSession:
     if use is SessionUse.UNREPORTED and reason is None:
         reason = UnreportedReason.NO_REPORT
     if report_ is None and use in (SessionUse.REPORTED, SessionUse.VOID):
         report_ = report(divergences=(shared_path(_ADDS),)) if use is SessionUse.VOID else report()
-    return LegSession(module, leg, use, reason, report_, failed_units, unended, stopped, classes_on, faults, superseded)
+    return LegSession(
+        module, leg, use, reason, report_, failed_units, unended, stopped, classes_on, faults, superseded, fell_back=fell_back)
 
 
 def _record(*sessions: LegSession) -> TestUnitsRecord:
@@ -96,7 +97,10 @@ class TestWhetherAVerifyUsedTheCache:
         pytest.param(_record(_session(SessionUse.UNREPORTED)), CacheUse.UNUSABLE, id='unreported'),
         pytest.param(_record(_session()), CacheUse.USED, id='reported'),
         pytest.param(_record(_session(SessionUse.VOID)), CacheUse.USED, id='void'),
-        pytest.param(_record(_session(faults=('one unit',))), CacheUse.USED, id='reported-with-a-fault'),
+        pytest.param(_record(_session(report_=report(units=(unit_report(_ADDS),)), faults=('one unit',))),
+                     CacheUse.USED, id='reported-with-a-fault'),
+        pytest.param(_record(_session(report_=report(units=(unit_report(_ADDS),)), fell_back=(_PLATE,))),
+                     CacheUse.UNUSABLE, id='a-unit-fell-back'),
         pytest.param(_record(_session(report_=report(canary=docs.CanaryState.FAILED))), CacheUse.UNUSABLE, id='canary-failed'),
         pytest.param(_record(_session(report_=_CANARY_DUE)), CacheUse.UNUSABLE, id='canary-never-ended'),
         pytest.param(_record(_session(), _session(report_=_CANARY_DUE)), CacheUse.UNUSABLE,

@@ -215,6 +215,23 @@ def _await_ready(client: subprocess.Popen[str]) -> None:
     assert client.stdout.readline() == 'ready\n'
 
 
+@pytest.mark.defect('review:15453:bf283015ceee')
+@pytest.mark.parametrize('broken', [
+    {'TMPDIR': '/nonexistent/df-verify-units'}, {'GIT_TEST_ASSUME_DIFFERENT_OWNER': '1'},
+], ids=['no-temporary-directory', 'git-refuses-the-checkout'])
+def test_a_unit_whose_run_faults_before_it_starts_still_runs_and_only_the_journal_names_it(
+    scene: Scene, broken: Mapping[str, str],
+) -> None:
+    session = scene.session()
+
+    ran = scene.call(run_arguments('scripts/exits.sh', 'sh', 'scripts/exits.sh'), session, broken)
+    closed = scene.call(['close'], session)
+
+    assert (ran.returncode, closed.returncode) == (7, 0), (ran.stderr, closed.stderr)
+    assert report_of(session).units == ()
+    assert journal.units_fell_back(records_of(session)) == ('scripts/exits.sh',), records_of(session)
+
+
 def test_sigterm_to_the_client_alone_reaches_the_test_and_the_client_dies_of_it(scene: Scene) -> None:
     session = scene.session()
     client = scene.start(run_arguments('scripts/sleeps.sh', *READY_THEN_SLEEP), session)

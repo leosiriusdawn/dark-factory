@@ -615,6 +615,20 @@ class TestHowALegCommandsSessionEnded:
         assert len(outcome.faults) == dispatch.MAX_FAULTS
         assert [fault for fault in outcome.faults if f'2 of its units, {first} ' in fault]
 
+    @pytest.mark.defect('review:15453:bf283015ceee')
+    @pytest.mark.asyncio
+    async def test_units_that_fell_back_are_named_however_many_faults_it_journalled(self, tmp_path):
+        many = [journal.Fault(None, f'fault {number}') for number in range(dispatch.MAX_FAULTS)]
+        fell_back = (rust_unit('beam::a'), rust_unit('beam::b'))
+        faults = [journal.Fault(unit, 'prepare failed') for unit in fell_back]
+
+        outcome, _ = await _outcome(
+            units_access(tmp_path), lambda d: leave(d, first_use(), *many, *faults, report=report()))
+
+        assert (outcome.use, outcome.fell_back) == (SessionUse.REPORTED, fell_back)
+        assert len(outcome.faults) == dispatch.MAX_FAULTS
+        assert [fault for fault in outcome.faults if f'2 of its units, {fell_back[0]} ' in fault]
+
     @pytest.mark.parametrize('canary', [docs.CanaryState.NOT_DUE, docs.CanaryState.PASSED])
     @pytest.mark.asyncio
     async def test_a_canary_not_due_or_passed_is_no_fault(self, tmp_path, canary):

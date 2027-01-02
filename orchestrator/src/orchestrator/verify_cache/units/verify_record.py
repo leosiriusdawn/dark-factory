@@ -108,8 +108,9 @@ class LegSession:
     unreported, why; its complete report (reported or void only); whether a unit ended in failure,
     whether a unit was left unended, whether the dispatcher stopped the command; the session's
     classes on; what went wrong with the cache in it, for a reader; whether it is superseded, the
-    verify's verdict resting on another attempt's result instead of its command's; and when it was
-    handed over (None: it never was)."""
+    verify's verdict resting on another attempt's result instead of its command's; when it was
+    handed over (None: it never was); and the units that fell back, started without the cache by a `run`
+    that met a fault first, which no report names (journal.units_fell_back)."""
 
     module: str | None
     leg: Leg
@@ -123,6 +124,7 @@ class LegSession:
     faults: tuple[str, ...] = ()
     superseded: bool = False
     started_at: datetime | None = None
+    fell_back: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         if type(self.reason) is not _REASON_OF.get(self.use, type(None)):
@@ -152,12 +154,14 @@ class LegSession:
     def cache_use(self) -> CacheUse:
         """Whether this session used the cache. Its report notwithstanding, it could not when its canary
         failed, when no call of it ended its canary (then no conf was written, so nothing was decided,
-        traced or recorded), when it ran a unit no call had decided (its `open` or the unit's `decide`
-        failed or was given up on), or when it ran one without a tracer."""
+        traced or recorded), when a unit of it fell back (no conf could be written for it, or its `run`
+        met another fault before the test started), when it ran a unit no call had decided (its `open` or
+        the unit's `decide` failed or was given up on), or when it ran one without a tracer."""
         if self.report is not None:
             never_ended = self.report.canary is CanaryState.DUE
             untraced = self.report.not_recorded.get(NotRecordedReason.UNTRACED, 0)
-            could_not = self.canary_failed or never_ended or self.report.undecided_units or untraced
+            could_not = (
+                self.canary_failed or never_ended or self.fell_back or self.report.undecided_units or untraced)
             return CacheUse.UNUSABLE if could_not else CacheUse.USED
         unusable = (
             self.use is SessionUse.UNREPORTED
