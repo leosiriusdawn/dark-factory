@@ -15,6 +15,7 @@ from _agent_worker_peer import Controller, Peer, connected_streams, review_spec
 
 from orchestrator.agent_execution import AgentAttemptSpec
 from orchestrator.agent_protocol import (
+    Heartbeat,
     Prepare,
     Ready,
     Start,
@@ -109,16 +110,17 @@ async def test_no_more_calls_are_open_than_the_controller_takes() -> None:
     async with _scene(max_tool_calls=2) as scene:
         first, second, third = scene.forward('first', 'second', 'third')
         sent = [(await scene.asked()).call_id for _ in range(2)]
-        waiting = asyncio.create_task(scene.asked())
-        await asyncio.sleep(0.05)
-        early = waiting.done()
+        # Frames arrive in the order they were sent, so a third call sent without a slot comes before this one.
+        await scene.worker.send(Heartbeat)
+        await scene.controller.until(Heartbeat)
+        assert scene.controller.kinds().count('tool_call') == 2
+
         await scene.reply('first')
-        sent.append((await waiting).call_id)
+        sent.append((await scene.asked()).call_id)
         await scene.reply('second')
         await scene.reply('third')
 
         assert sent == ['first', 'second', 'third']
-        assert not early
         assert not any(answer.is_error for answer in await asyncio.gather(first, second, third))
 
 
