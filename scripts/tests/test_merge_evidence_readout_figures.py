@@ -25,6 +25,7 @@ from merge_verify_rows import (
     sent_alone,
     verified,
 )
+from orchestrator.config import PROJECT_CONFIG_FILENAME
 from orchestrator.known_red_wire import CoveredCheck, covered_checks_field
 from orchestrator.merge_lane.batch_rule import Kind
 from orchestrator.merge_lane.verify_cancellation import VerifyCancelCause
@@ -244,7 +245,7 @@ class TestAvailableAndTaken:
     TITLE = 'requests available and taken at dispatch'
 
     def configure(self, project_root: Path, text: str) -> Path:
-        path = project_root / 'dark-factory-orchestrator.yaml'
+        path = project_root / PROJECT_CONFIG_FILENAME
         path.write_text(text, encoding='utf-8')
         return path
 
