@@ -4,7 +4,8 @@ Injected in place of the production adapters through
 ``MergeLane(..., verifier=FakeVerifier(...), clock=FakeClock(...))``.
 ``FakeVerifier`` scripts the verify outcome per task id or in call order,
 or hands a call to a delegate that does real work at verify time, and
-records each scoped verify as a ``ScopedVerifyCall``;
+records each scoped verify as a ``ScopedVerifyCall`` and each post-advance
+check as an ``EquivalenceCheckCall`` or ``PyrightCheckCall``;
 ``FakeRemoteRunner`` is a remote verify host handed to the lane through
 ``remote_runners=``; ``FakeClock`` is a
 hand-advanced clock whose ``sleep`` advances it and waits at most
@@ -388,25 +389,26 @@ class FakeVerifier:
     is how a test waits for a scripted hang to be genuinely under way before
     it probes the lane -- per CALL, so a test that drives two verifies can
     wait for the SECOND one instead of being let through early by the first.
-    Its post-verify methods report clean, the disk guard reports
-    *disk_reason* (``None``, the default, being "proceed"), and dry-run
-    investigations are recorded in ``investigations`` rather than run.
+    The two post-advance checks answer *post_merge_equivalence* and
+    *post_merge_pyright*, each clean by default, and record every call in
+    ``equivalence_calls`` and ``pyright_calls``. The other post-verify methods
+    report clean, the disk guard reports *disk_reason* (``None``, the default,
+    being "proceed"), and dry-run investigations are recorded in
+    ``investigations`` rather than run.
 
     Script a per-CALL sequence with ``sequence=``; a subclass that must vary
     the selection further overrides ``next_script``. A legacy subclass that
     overrides ``run_scoped`` itself must still call ``_note_entry``.
 
-    WHAT INJECTING IT DOES AND DOES NOT STUB of the post-merge gate chain.
-    Measured by counting ``verifier.<method>`` call sites under
-    ``orchestrator/src/orchestrator/``, because the answer is narrower than
-    the port's method list suggests:
+    WHAT INJECTING IT STUBS of the post-merge gate chain:
 
-    * ``check_post_merge_pyright`` and ``check_post_merge_equivalence`` have
-      ZERO lane call sites.
-      ``orchestrator/src/orchestrator/merge_lane/gates.py::_run_pyright_gate``
-      and ``::_run_equivalence_gate`` call ``::_check_post_merge_pyright`` and
-      ``::_check_post_merge_equivalence`` directly, so both gates run
-      PRODUCTION code under an injected verifier.
+    * ``check_post_merge_equivalence`` and ``check_post_merge_pyright`` ARE
+      injected: ``orchestrator/src/orchestrator/merge_lane/gates.py::_finalize_advanced_merge``
+      asks the lane's verifier for both on every landing, leaving out the type
+      check only where the landing's own verify already covered it.
+      This fake answers clean unless scripted, so a clean outcome alone does
+      not show a check was asked for: assert on its record. A test that needs
+      the real checks replaces single legs of ``PRODUCTION_VERIFIER`` instead.
     * ``run_unscoped_typechecks`` IS injected
       (``run_unscoped=verifier.run_unscoped_typechecks`` in the lane's
       ``worker.py``, ``drift.py`` and ``shadow.py``). Production
