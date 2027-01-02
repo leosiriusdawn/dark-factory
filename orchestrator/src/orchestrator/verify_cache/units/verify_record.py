@@ -35,6 +35,7 @@ from orchestrator.verify_cache.modes import VerifyRole
 from orchestrator.verify_cache.units.documents import (
     CanaryState,
     Citation,
+    DecisionReason,
     NotRecordedReason,
     SessionReport,
     TestUnitClass,
@@ -82,6 +83,9 @@ _REASON_OF: Final[Mapping[SessionUse, type[OffReason | UnreportedReason]]] = Map
 
 #: The off reasons that leave a verify without a cache it asked for; the rest are by rule.
 _COULD_NOT_BE_USED: Final = frozenset({OffReason.NO_CLIENT, OffReason.NOT_PREPARED, OffReason.KILL_SWITCH_UNREADABLE})
+
+#: The reasons for which a unit ran because something the cache needs to decide it failed.
+_NOT_LOOKED_UP: Final = frozenset({DecisionReason.UNDECIDED, DecisionReason.FLAKE_DEBT_UNREADABLE})
 
 
 class CacheUse(StrEnum):
@@ -156,12 +160,13 @@ class LegSession:
         failed, when no call of it ended its canary (then no conf was written, so nothing was decided,
         traced or recorded), when a unit of it fell back (no conf could be written for it, or its `run`
         met another fault before the test started), when it ran a unit no call had decided (its `open` or
-        the unit's `decide` failed or was given up on), or when it ran one without a tracer."""
+        the unit's `decide` failed or was given up on) or one because the flake debt could not be read
+        (then nothing of it can replay, R5), or when it ran one without a tracer."""
         if self.report is not None:
             never_ended = self.report.canary is CanaryState.DUE
             untraced = self.report.not_recorded.get(NotRecordedReason.UNTRACED, 0)
-            could_not = (
-                self.canary_failed or never_ended or self.fell_back or self.report.undecided_units or untraced)
+            not_looked_up = any(unit.reason in _NOT_LOOKED_UP for unit in self.report.units)
+            could_not = self.canary_failed or never_ended or self.fell_back or not_looked_up or untraced
             return CacheUse.UNUSABLE if could_not else CacheUse.USED
         unusable = (
             self.use is SessionUse.UNREPORTED

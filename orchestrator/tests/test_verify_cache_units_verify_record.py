@@ -111,6 +111,9 @@ class TestWhetherAVerifyUsedTheCache:
             unit_report(_ADDS), unit_report(_PLATE, reason=docs.DecisionReason.UNDECIDED))))),
                      CacheUse.UNUSABLE, id='a-unit-no-call-decided'),
         pytest.param(_record(_session(report_=report(units=(
+            unit_report(_ADDS), unit_report(_PLATE, reason=docs.DecisionReason.FLAKE_DEBT_UNREADABLE))))),
+                     CacheUse.UNUSABLE, id='the-flake-debt-could-not-be-read'),
+        pytest.param(_record(_session(report_=report(units=(
             unit_report(_ADDS, reason=docs.DecisionReason.FAULT), unit_report(_PLATE, reason=docs.DecisionReason.RETRY))))),
                      CacheUse.USED, id='units-run-for-other-reasons'),
         pytest.param(_record(_session(report_=report(not_recorded={docs.NotRecordedReason.LIVE: 1}))),

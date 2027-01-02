@@ -8,7 +8,7 @@ from datetime import datetime, timedelta
 
 import pytest
 from _verify_cache_test_units import NOW, PROGRAM, rust_unit
-from _verify_cache_units_sessions import divergence
+from _verify_cache_units_sessions import divergence, report, reported, verify_record
 
 from orchestrator.verify_cache.units import documents as docs
 from orchestrator.verify_cache.units import pins, state
@@ -315,6 +315,21 @@ class TestTheCanaryOfAHost:
         two_passes = state.canary_passed(_RECOVERED, NOW - SECOND)
 
         assert state.trusted(two_passes, NOW - SECOND) and not state.trusted(two_passes, NOW - 2 * SECOND)
+
+    @pytest.mark.parametrize(('passed_at', 'failed', 'since'), [
+        (None, [NOW], None),
+        (NOW - DAY, [NOW], NOW - DAY),
+        (NOW, [NOW], None),
+        (NOW + HOUR, [NOW], None),
+        (NOW, [NOW + HOUR, NOW - HOUR], None),
+        (NOW - DAY, [None], None),
+    ], ids=['never-passed', 'passed-before', 'passed-at-once', 'passed-after', 'passed-between-two', 'start-unknown'])
+    def test_a_failure_withdraws_what_it_recorded_since_a_pass_only_when_that_pass_came_before(
+        self, passed_at, failed, since,
+    ):
+        verify = verify_record(*(reported(report(canary=docs.CanaryState.FAILED), started_at=at) for at in failed))
+
+        assert state.suspect_since(_host(canary_passed_at=passed_at), verify) == since
 
     def test_a_failure_after_a_pass_ends_the_trust_of_every_session_known(self):
         failed = state.canary_failed(_RECOVERED, NOW + HOUR).record

@@ -421,13 +421,28 @@ class TestAcrossVerifies:
 
     @pytest.mark.asyncio
     async def test_the_client_is_built_once_per_access(self, tmp_path):
-        builds = ClientBuilds()
+        client = tmp_path / 'client'
+        client.touch()
+        builds = ClientBuilds(client)
         access = units_access(tmp_path, build_client=builds)
 
         await _handed(access)
         await _handed(access)
 
         assert builds.calls == 1
+
+    @pytest.mark.asyncio
+    async def test_a_client_that_is_gone_is_built_again_at_the_next_verify(self, tmp_path):
+        client = tmp_path / 'client'
+        client.touch()
+        builds = ClientBuilds(client, dispatch.NoClient('no cc'))
+        access = units_access(tmp_path, build_client=builds)
+
+        await _handed(access)
+        client.unlink()
+        gone, _ = await _handed(access)
+
+        assert gone.off == dispatch.Off(OffReason.NO_CLIENT, 'no cc')
 
     @pytest.mark.asyncio
     async def test_a_failed_build_is_tried_again_at_the_next_verify(self, tmp_path):
@@ -614,6 +629,14 @@ class TestHowALegCommandsSessionEnded:
 
         assert len(outcome.faults) == dispatch.MAX_FAULTS
         assert [fault for fault in outcome.faults if f'2 of its units, {first} ' in fault]
+
+    @pytest.mark.asyncio
+    async def test_units_run_because_the_flake_debt_cannot_be_read_are_a_fault(self, tmp_path):
+        unreadable = report(units=(unit_report(_UNIT, reason=docs.DecisionReason.FLAKE_DEBT_UNREADABLE),))
+
+        outcome, _ = await _outcome(units_access(tmp_path), lambda d: leave(d, first_use(), report=unreadable))
+
+        assert [fault for fault in outcome.faults if 'flake debt' in fault and '1 of its units' in fault]
 
     @pytest.mark.defect('review:15453:bf283015ceee')
     @pytest.mark.asyncio

@@ -299,8 +299,8 @@ it started.
   A session the project never used needs no report; one whose directory cannot be read back counts as used. The
   event always says which of *off*, *unused*, *reported*, *unreported* or *void* each session was, with the
   reason. Three verifies in a row on one host that could not use the cache raise one level-1 escalation. A tracer
-  that cannot start, a unit no call decided and a unit whose `run` met a fault before the test started each make
-  a verify one of them.
+  that cannot start, a unit no call decided, a unit whose `run` met a fault before the test started and flake debt
+  that cannot be read (R5) each make a verify one of them.
 - **R2 A replay cites** the recording and the event that ran it, for units of programs left out too. The
   dispatcher backs every citation against its registry before the verdict is used, as I9 does today; a recording
   evicted meanwhile backs nothing.
@@ -470,7 +470,9 @@ it admits the report, and a pass when the session started. Once a host has faile
 started no earlier than the first session that passed the canary after that failure. Starting after the failure is
 not enough: whether the canary is due is decided once per verify, so a later command of a verify prepared before
 the failure runs none. Now and then a sound session is thrown away. What such a session found is not filed
-either: where observing is broken, a divergence says nothing about the test.
+either: where observing is broken, a divergence says nothing about the test. A session that started after the
+failed one may have passed and been admitted before it. That pass does not vouch for what came before the
+failure, so then everything the host ever recorded is evicted.
 
 This is weaker evidence than it looks. A missed input shows only when a test that would have replayed fails,
 and few fail: on verify-trial 16 Rust tests in seven days, all in task verifies. The spot check, which never

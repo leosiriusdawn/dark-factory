@@ -28,7 +28,8 @@ at a time, files what the loop has to tell (notices.py), and asks for its diverg
 (filing.py) in the background.
 
 The client is built by the deployed checkout's own df_verify_units.py --build, as a subprocess,
-once per access; a failed build is tried again at the next verify.
+once per access; a failed build is tried again at the next verify, and a client that is gone is built
+again.
 """
 from __future__ import annotations
 
@@ -70,6 +71,7 @@ from orchestrator.verify_cache.units.documents import (
     STOP_MARGIN_SECONDS,
     CanaryState,
     ClassState,
+    DecisionReason,
     Divergence,
     FlakeDebt,
     Session,
@@ -211,13 +213,16 @@ class HandedSession:
 def _left_undone(report: SessionReport, fell_back: Sequence[str]) -> tuple[str, ...]:
     """What no call of the session of *report*, whose units *fell_back*, did, though it needed doing for the
     cache to be used."""
-    undecided = report.undecided_units
+    undecided = report.units_with_reason(DecisionReason.UNDECIDED)
+    debt_unreadable = report.units_with_reason(DecisionReason.FLAKE_DEBT_UNREADABLE)
     return (
         *([_CANARY_NEVER_ENDED] if report.canary is CanaryState.DUE else []),
         *([f'run started {len(fell_back)} of its units, {fell_back[0]} the first, without the cache: it met a fault '
            f'before the test started'] if fell_back else []),
         *([f'no call decided {len(undecided)} of its units, {undecided[0]} the first: open or decide was not called for '
            f'them, failed or was given up on'] if undecided else []),
+        *([f'the flake debt could not be read, so {len(debt_unreadable)} of its units ran, {debt_unreadable[0]} the first']
+          if debt_unreadable else []),
     )
 
 
@@ -518,7 +523,7 @@ class TestUnitsAccess:
     async def _built_client(self) -> Path | NoClient:
         memo = self._client
         async with memo.lock:
-            if memo.path is None:
+            if memo.path is None or not memo.path.is_file():
                 built = await asyncio.to_thread(self.build_client)
                 if isinstance(built, NoClient):
                     return built

@@ -54,6 +54,7 @@ _CANARY_PASSED = report(canary=_CANARY.PASSED)
 _CANARY_FAILED = report(canary=_CANARY.FAILED)
 _CANARY_DUE = report(canary=_CANARY.DUE)
 _NO_CALL_DECIDED = report(units=(unit_report(_UNIT, reason=docs.DecisionReason.UNDECIDED),))
+_DEBT_UNREADABLE = report(units=(unit_report(_UNIT, reason=docs.DecisionReason.FLAKE_DEBT_UNREADABLE),))
 
 
 def _replaying(cites: docs.Citation, *, canary: docs.CanaryState = _CANARY.NOT_DUE) -> docs.SessionReport:
@@ -312,6 +313,32 @@ class TestAFailedCanary:
             await asyncio.gather(*(dispatcher.admit(record) for record in order))
             assert (await dispatcher.store.snapshot()).runs == ()
 
+    @pytest.mark.defect('review:15453:2a411eaeff0f')
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('admitted_first', ['the failure', 'the pass'])
+    async def test_evicts_what_was_recorded_since_the_pass_before_it_whichever_is_admitted_first(
+        self, dispatcher, admitted_first,
+    ):
+        before, suspect = rust_unit('beam::before'), rust_unit('beam::suspect')
+        await dispatcher.verify(_recording(before))
+        await dispatcher.verify(_CANARY_PASSED)
+        await dispatcher.verify(_recording(suspect))
+        dispatcher.now += _DAY
+        passed: list[TestUnitsRecord] = []
+
+        async def pass_meanwhile() -> None:
+            passed.append(await dispatcher.ended(_CANARY_PASSED))
+            if admitted_first == 'the pass':
+                await dispatcher.admit(passed[0])
+
+        await dispatcher.verify(_CANARY_FAILED, before_it_ends=pass_meanwhile)
+        if admitted_first == 'the failure':
+            await dispatcher.admit(passed[0])
+
+        recorded = {cited.run.test_unit for cited in (await dispatcher.store.snapshot()).runs}
+        assert suspect not in recorded
+        assert recorded == ({before} if admitted_first == 'the failure' else set())
+
     @pytest.mark.asyncio
     async def test_is_due_at_first_daily_while_it_passes_and_always_while_it_fails(self, dispatcher):
         assert (await dispatcher.session_now()).canary is _CANARY.DUE
@@ -394,6 +421,12 @@ class TestAVerifyWithoutTheCache:
         told = [pending.notice.kind for pending in await dispatcher.store.pending_notices()]
         assert told == [state.NoticeKind.CACHE_UNUSABLE]
         assert (await dispatcher.host()).unusable_streak == 4
+
+    @pytest.mark.asyncio
+    async def test_whose_flake_debt_cannot_be_read_adds_to_the_streak(self, dispatcher):
+        await dispatcher.verify(_DEBT_UNREADABLE)
+
+        assert (await dispatcher.host()).unusable_streak == 1
 
     @pytest.mark.defect('review:15453:bf283015ceee')
     @pytest.mark.asyncio

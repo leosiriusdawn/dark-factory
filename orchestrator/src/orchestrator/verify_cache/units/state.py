@@ -529,6 +529,18 @@ def believed(verify: TestUnitsRecord, host: HostRecord | None) -> TestUnitsRecor
     ))
 
 
+def suspect_since(host: HostRecord, verify: TestUnitsRecord) -> datetime | None:
+    """From when on a failed canary of *verify* puts what *host* recorded in doubt, *host* being its
+    record before *verify*: since its last pass, or None, all it ever recorded, when no pass is known to
+    have come before every session that failed. Only the newest pass is kept, and a session that started
+    after the failed one may have been admitted before it."""
+    passed_at = host.canary_passed_at
+    failed = [session.started_at for session in verify.sessions if session.canary_failed]
+    if passed_at is None or any(started_at is None or started_at <= passed_at for started_at in failed):
+        return None
+    return passed_at
+
+
 def canary_failed(host: HostRecord, now: datetime) -> HostMoved:
     """*host* after a report admitted *now* said its canary failed; told once it has failed for
     CANARY_FAILS_FOR."""
