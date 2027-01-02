@@ -23,6 +23,7 @@ from enum import StrEnum
 from pathlib import Path
 from typing import NamedTuple, TypeAlias
 
+from orchestrator.agent_frame_stream import close_writer
 from orchestrator.agent_protocol import (
     Frame,
     FrameDecoder,
@@ -103,8 +104,8 @@ class FrameRelay:
             for pump in pumps:
                 pump.cancel()
             await asyncio.gather(*pumps, return_exceptions=True)
-            for ends in (controller, worker):
-                ends.writer.close()
+            await asyncio.gather(*(
+                close_writer(ends.writer, within=self._policy.lease_secs) for ends in (controller, worker)))
 
     async def _pump(self, sender: Side, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         decoder = FrameDecoder(self._policy)

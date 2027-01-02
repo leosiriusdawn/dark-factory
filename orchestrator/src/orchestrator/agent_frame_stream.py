@@ -31,7 +31,7 @@ from orchestrator.agent_protocol import (
     encode_frame,
 )
 
-__all__ = ['FrameStream', 'PeerSilent', 'open_pipes']
+__all__ = ['FrameStream', 'PeerSilent', 'close_writer', 'open_pipes']
 
 _READ_BYTES = 2**16
 
@@ -137,13 +137,22 @@ class FrameStream:
         """Send what is buffered and close; what a silent peer does not take within a lease is dropped."""
         if self._read_transport is not None:
             self._read_transport.close()
-        self._writer.close()
-        try:
-            await asyncio.wait_for(self._writer.wait_closed(), self.policy.lease_secs)
-        except TimeoutError:
-            self._writer.transport.abort()
-        except ConnectionError:
-            pass
+        await close_writer(self._writer, within=self.policy.lease_secs)
+
+
+async def close_writer(writer: asyncio.StreamWriter, *, within: float) -> None:
+    """Send what is buffered and close; what the peer does not take *within* seconds is dropped.
+
+    Waiting also takes note of how the connection ended, which asyncio would
+    otherwise report when its garbage is collected.
+    """
+    writer.close()
+    try:
+        await asyncio.wait_for(writer.wait_closed(), within)
+    except TimeoutError:
+        writer.transport.abort()
+    except ConnectionError:
+        pass
 
 
 async def open_pipes(read_fd: int, write_fd: int, *, side: Side, policy: TransportPolicy) -> FrameStream:
