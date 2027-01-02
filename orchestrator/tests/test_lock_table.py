@@ -525,10 +525,10 @@ class TestHierarchicalPreemptionInvariants:
         strictly increase from the top (index -1) downward to the bottom
         (index 0).
         """
-        for m, stack in lt._parked.items():
+        for m, stack in lt.snapshot_park_stacks().items():
             for i in range(len(stack) - 1, 0, -1):
-                top_rank = stack[i][1]
-                below_rank = stack[i - 1][1]
+                top_rank = stack[i]['rank']
+                below_rank = stack[i - 1]['rank']
                 assert top_rank < below_rank, (
                     f"INV-3 violated on key {m!r}: "
                     f"entry[{i}] rank={top_rank} must be strictly less than "
@@ -609,13 +609,10 @@ class TestHierarchicalPreemptionInvariants:
         assert installed == ['backend']
 
         # 'backend/api' stack must be UNTOUCHED: Y still active top, X buried.
-        assert 'backend/api' in lt._parked, (
-            "'backend/api' key must still exist in _parked after hierarchical preempt"
-        )
-        assert lt._parked['backend/api'][-1][0] == 'Y', (
-            f"Y must remain the active top of 'backend/api'; "
-            f"got {lt._parked['backend/api'][-1][0]!r}. "
-            f"Exposing X as the active top is the re-key bug."
+        owners = [entry['owner'] for entry in lt.snapshot_park_stacks()['backend/api']]
+        assert owners == ['X', 'Y'], (
+            "Y must remain the active top of 'backend/api' with X beneath it; "
+            'exposing X as the active top is the re-key bug.'
         )
 
         # H can acquire 'backend' freely; Y (shadowed) cannot acquire 'backend/api'.

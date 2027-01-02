@@ -490,20 +490,13 @@ class TestSnapshotParkStacks:
         stacks['mod/a'].append({'owner': 'INJECTED', 'rank': 99, 'shadowed': False, 'installed_at': ''})
         stacks['mod/a'][0]['owner'] = 'MUTATED'
 
-        # Internal _parked must be unchanged
-        assert lt._parked['mod/a'][0][0] == 'L', '_parked must not be aliased via entry dict'
-        assert len(lt._parked['mod/a']) == 2, '_parked list must not be aliased by append'
-
         # Future calls are unaffected by the mutation
         fresh = lt.snapshot_park_stacks()
-        assert len(fresh['mod/a']) == 2
-        assert fresh['mod/a'][0]['owner'] == 'L'
+        assert [entry['owner'] for entry in fresh['mod/a']] == ['L', 'H']
 
-        # White-box: inject an owner absent from _park_install_at → '' default
-        lt._parked['mod/z'] = [('ghost', 0)]
-        assert 'ghost' not in lt._park_install_at
-        ghost_entries = lt.snapshot_park_stacks()['mod/z']
-        assert ghost_entries[0]['installed_at'] == ''
+        # White-box: an owner absent from _park_install_at → '' default
+        del lt._park_install_at['L']
+        assert lt.snapshot_park_stacks()['mod/a'][0]['installed_at'] == ''
 
 
 # ===========================================================================
