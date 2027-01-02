@@ -12,6 +12,7 @@ is seen. The harness's scheduler is the parked-member scheduler fake from
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 from unittest.mock import MagicMock
@@ -47,14 +48,21 @@ class DoneSignallingScheduler(ParkedScheduler):
 
 async def _sink_handed_to_the_lane(
     harness: Harness, sched: ParkedScheduler, monkeypatch: pytest.MonkeyPatch,
+    *, on_worker_built: Callable[[], object] = lambda: None,
 ) -> UnawaitedLandingSink:
     """Start *harness*'s 'merge-worker' over *sched* and a worker double; the sink it was given.
+
+    *on_worker_built* runs as the worker double is constructed.
 
     The services are built over the factory's scheduler double, which has
     every attribute their construction reads; the merge worker's start reads
     the scheduler afresh, so it gets *sched*.
     """
-    worker_cls = MagicMock()
+    def build_worker(*_args: object, **_kwargs: object) -> MagicMock:
+        on_worker_built()
+        return MagicMock()
+
+    worker_cls = MagicMock(side_effect=build_worker)
     monkeypatch.setattr('orchestrator.harness.SpeculativeMergeWorker', worker_cls)
     [service] = [s for s in harness.lifecycle_services() if s.name == 'merge-worker']
     assert isinstance(service, ManagedService)
@@ -140,6 +148,28 @@ async def test_a_restarted_harness_marks_the_carrier_an_outage_left_parked(
     await _sink_handed_to_the_lane(restarted, sched, monkeypatch)
     await drain_background_tasks(restarted)
 
+    _assert_merged(sched, merge_sha)
+
+
+async def test_a_restarted_harness_settles_nothing_before_its_merge_worker_is_built(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The worker's constructor binds the landed outbox, and consuming a landed row
+    # before that is a silent no-op (landed_outbox.py::MergeProvenance.consume).
+    make = merge_lane_harness_factory(tmp_path)
+    sched = ParkedScheduler()
+    merge_sha = await _told_of_a_landing_in_an_outage(make(), sched, monkeypatch)
+    sched.unreadable_status.clear()
+    at_construction: list[list[str]] = []
+
+    restarted = make()
+    await _sink_handed_to_the_lane(
+        restarted, sched, monkeypatch,
+        on_worker_built=lambda: at_construction.append(list(sched.statuses['7101'])),
+    )
+    await drain_background_tasks(restarted)
+
+    assert at_construction == [['merge-deferred']]
     _assert_merged(sched, merge_sha)
 
 

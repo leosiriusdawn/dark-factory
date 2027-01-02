@@ -13738,7 +13738,6 @@ class Harness:
             delivered_checks=self.config.delivered_checks,
             recovery_emission=self.config.recovery_emission,
         )
-        self._carrier_closer.resume_unsettled()
 
         await self._install_known_red_book()
         self._merge_worker = SpeculativeMergeWorker(
@@ -13790,6 +13789,9 @@ class Harness:
         # deployed sha no remote verify runs, and the build would refuse.
         if self._deployed_sha is not None:
             self._merge_worker.ensure_host_allocator(self.config)
+        # After the worker's constructor, which binds the landed outbox that a
+        # settled landing's row is consumed from.
+        self._carrier_closer.resume_unsettled()
         logger.info('Speculative merge worker constructed; its loop is launched after startup')
 
     async def _launch_merge_worker_loop(self) -> None:
