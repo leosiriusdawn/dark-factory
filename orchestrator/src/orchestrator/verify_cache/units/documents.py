@@ -1165,7 +1165,7 @@ class SessionReport:
 
     def saved_cpu_seconds_of(self, unit_class: TestUnitClass | None) -> float:
         """The recorded CPU of its units of *unit_class*, or of any for None, whose recordings held. Whether
-        that was spared is its record's to say (TestUnitsRecord.saved_cpu_seconds)."""
+        that was spared is its record's to say (saved_cpu_seconds in verify_record.py)."""
         return math.fsum(
             unit.saved_cpu_seconds for unit in self.units if unit_class is None or unit.unit_class is unit_class)
 
