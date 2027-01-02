@@ -21,13 +21,15 @@ from __future__ import annotations
 
 import enum
 import logging
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol
 
 from escalation.models import Escalation
+from shared.task_read import TaskAbsent, TaskRead, TaskReadFailed
 from shared.task_statuses import TaskStatus
+from shared.task_submit import looks_like_task_id
 
 from orchestrator.delivered_checks import gate_mark_done_on_delivered_checks
 from orchestrator.merge_deferred_recovery import MERGE_DEFERRED_ABANDONED_CATEGORY
@@ -65,6 +67,7 @@ class CarrierSettled(enum.StrEnum):
 
     MARKED_DONE = 'marked_done'
     NOT_PARKED = 'not_parked'
+    """No merge-deferred task to settle: the row has another status, or the request's ``task_id`` names no task."""
     WORKFLOW_HELD = 'workflow_held'
     STATUS_UNREADABLE = 'status_unreadable'
     UNATTRIBUTED = 'unattributed'
@@ -82,8 +85,7 @@ class CarrierSettled(enum.StrEnum):
 class CarrierTasks(Protocol):
     """What settling needs of the task store; the Scheduler is one."""
 
-    async def get_status(self, task_id: str, /) -> str | None: ...
-    async def get_task(self, task_id: str, /) -> dict | None: ...
+    async def read_task(self, task_id: str, /) -> TaskRead: ...
     def is_workflow_held(self, task_id: str, /) -> bool: ...
     async def mark_done(
         self, task_id: str, /, *, kind: str, sha: str, note: str | None = ...,
@@ -171,15 +173,24 @@ class CarrierLandingCloser:
 
     async def _settle(self, landing: UnawaitedLanding) -> CarrierSettled:
         tid = landing.task_id
-        status = await self.tasks.get_status(tid)
-        if status is None:
+        if not looks_like_task_id(tid):
+            return CarrierSettled.NOT_PARKED
+        read = await self.tasks.read_task(tid)
+        if isinstance(read, TaskAbsent):
+            return CarrierSettled.NOT_PARKED
+        if isinstance(read, TaskReadFailed):
+            logger.warning('Task %s: could not be read: %s', tid, read.reason)
+            return CarrierSettled.STATUS_UNREADABLE
+        status = read.task.get('status')
+        if not isinstance(status, str):
+            logger.warning('Task %s: its row carries no status (%r)', tid, status)
             return CarrierSettled.STATUS_UNREADABLE
         if status != TaskStatus.MERGE_DEFERRED:
             return CarrierSettled.NOT_PARKED
         if self.tasks.is_workflow_held(tid):
             return CarrierSettled.WORKFLOW_HELD
         if landing.kind is UnawaitedLandingKind.ALREADY_ON_MAIN:
-            return await self._found_on_main(landing)
+            return await self._found_on_main(landing, read.task)
         assert landing.merge_sha is not None
         await self.tasks.mark_done(
             tid, kind='merged', sha=landing.merge_sha,
@@ -188,10 +199,11 @@ class CarrierLandingCloser:
         )
         return CarrierSettled.MARKED_DONE
 
-    async def _found_on_main(self, landing: UnawaitedLanding) -> CarrierSettled:
+    async def _found_on_main(
+        self, landing: UnawaitedLanding, task: Mapping[str, Any],
+    ) -> CarrierSettled:
         tid = landing.task_id
-        task = await self.tasks.get_task(tid)
-        metadata: dict[str, Any] = dict((task or {}).get('metadata') or {})
+        metadata: dict[str, Any] = dict(task.get('metadata') or {})
         verdict = await branch_work_landed(
             self.git_ops, tid, landing.branch,
             branch_tip_sha=await self.git_ops.resolve_branch_sha(landing.branch),
@@ -202,7 +214,7 @@ class CarrierLandingCloser:
         )
         if not verdict.accepted or verdict.evidence_sha is None:
             return self._rejected(landing, verdict)
-        if await self._checks_withheld(tid, task, metadata):
+        if await self._checks_withheld(tid, metadata):
             return CarrierSettled.CHECKS_WITHHELD
         await self.tasks.mark_done(
             tid, kind='found_on_main', sha=verdict.evidence_sha,
@@ -213,20 +225,11 @@ class CarrierLandingCloser:
         )
         return CarrierSettled.MARKED_DONE
 
-    async def _checks_withheld(
-        self, tid: str, task: dict | None, metadata: dict[str, Any],
-    ) -> bool:
-        """True when the armed delivered-checks gate withholds the found_on_main write.
-
-        An unreadable task row withholds it too, while armed: its declared
-        checks are unknown, and a hollow done is the failure the gate exists
-        to stop.
-        """
+    async def _checks_withheld(self, tid: str, metadata: dict[str, Any]) -> bool:
+        """True when the armed delivered-checks gate withholds the found_on_main write."""
         checks = self.delivered_checks
         if checks is None or self.project_root is None or not checks.enabled:
             return False
-        if task is None:
-            return True
         block = await gate_mark_done_on_delivered_checks(
             tid, metadata,
             project_root=self.project_root,
