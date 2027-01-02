@@ -10,8 +10,9 @@ of the document, which names no inputs: begin asks a recording's own lists again
   runs everything (Session.runs_everything), and when the session's recordings cannot be read.
 - Otherwise a program could be left out (R8) only when a build recording of it, of this class,
   selection and facts, holds: each input answers again as stored and each input variable has its
-  stored value in begin's own environment. The builds that hold must agree on the program's content
-  identity and tests, and hold at least one test, since only a unit's recording keeps the launch.
+  stored value in begin's own environment. A program the policy never build-records has none. The
+  builds that hold must agree on what came out of them, the program's content identity and its tests,
+  and hold at least one test, since only a unit's recording keeps the launch.
   Each of those tests is a unit that decide.decide has replay, or would in log, on a recording made
   under the launch begin computes now (launch.py, as open computes it) and not marked of no use to
   begin, with that identity as its code and every observation answering again. The unit's own program is answered by the identity:
@@ -21,7 +22,11 @@ of the document, which names no inputs: begin asks a recording's own lists again
 
 With the class on in the session such a program is left out with its tests; in log it is built and
 named among those on would have left out. begin decides no unit and writes no decision: a program
-begin left out may still be built, and open then decides its units.
+begin left out may still be built, and open then decides its units. What it found it hands on to open
+before it answers (leave_out.py): the recordings each left-out program rests on, and for every program
+it has built, for whatever reason, the build recordings that held, since a build of the same inputs
+must come out as they say. A session that runs everything compares nothing, and nor does one that does
+not list the class.
 """
 from __future__ import annotations
 
@@ -32,10 +37,19 @@ from enum import StrEnum
 from pathlib import Path
 from typing import Final
 
-from orchestrator.verify_cache.units import collector, decide, journal, open_pass, shared_paths
+from orchestrator.verify_cache.units import (
+    collector,
+    decide,
+    journal,
+    leave_out,
+    open_pass,
+    shared_paths,
+)
+from orchestrator.verify_cache.units.build_recording import is_build_of
 from orchestrator.verify_cache.units.decide import Decided
 from orchestrator.verify_cache.units.documents import (
     BuildAnswer,
+    BuildOutcome,
     CitedBuild,
     CitedRun,
     ClassState,
@@ -142,6 +156,15 @@ class Begun:
 
 
 @dataclass(frozen=True)
+class _Judgement:
+    """The verdict on a program, and the build recordings of it that held: the most recent of each
+    outcome, the most recent of all first."""
+
+    verdict: Verdict
+    held: tuple[CitedBuild, ...] = ()
+
+
+@dataclass(frozen=True)
 class Seams:
     """What begin asks of the world: the session's conf prepared for a policy, which returns the
     conf's path (client_setup.prepare), and the collector's seams for the drain."""
@@ -214,28 +237,43 @@ def begin_pass(
     checkout = collector.checkout_from_conf(session_dir, conf.name)
     moment = Moment(checkout, Asker(object_format=checkout.object_format))
     changes = decide.Changes(moment.ask_stored)
+    places = _places(environ)
     now = _Now(
         launch=recorded_launch(programs.launch, moment, process_start_now(
             policy, environ, dispatcher_variables=session.dispatcher_variables,
         )),
-        environ=environ, changes=changes, judged=_Judged(changes, _places(environ)),
+        environ=environ, changes=changes, judged=_Judged(changes, places),
     )
-    verdicts = _judge(programs, session, decide.session_recordings(session), now)
+    never_recorded = frozenset(row.program for row in policy.never_record_build)
+    judgements = _judge(programs, session, decide.session_recordings(session), never_recorded, now)
+    if programs.unit_class in session.classes:
+        on = session.classes[programs.unit_class] is ClassState.ON
+        leave_out.hand_on(session_dir, leave_out.BegunPass(
+            conf.name, places.units_temp_base, tuple(_handed_on(judged, on) for judged in judgements if judged.held)))
+    verdicts = tuple(judged.verdict for judged in judgements)
     return Begun(_answer(programs.unit_class, session, verdicts), verdicts)
 
 
+def _handed_on(judged: _Judgement, on: bool) -> leave_out.BegunProgram:
+    """What open is told of a program whose builds held: left out with what its units replay, or built."""
+    if not on or isinstance(judged.verdict, Built):
+        return leave_out.BegunProgram(judged.held)
+    return leave_out.BegunProgram(judged.held, tuple(unit.held for unit in judged.verdict.units if unit.held is not None))
+
+
 def _judge(
-    programs: Programs, session: Session, recordings: SessionRecordings | None, now: _Now,
-) -> tuple[Verdict, ...]:
-    """The verdict on each program of *programs*, in its order."""
-    if recordings is None or session.warm_base or session.runs_everything is not None:
+    programs: Programs, session: Session, recordings: SessionRecordings | None, never_recorded: frozenset[str], now: _Now,
+) -> tuple[_Judgement, ...]:
+    """The judgement on each program of *programs*, in its order; no recording counts of those *never_recorded*."""
+    if recordings is None or session.runs_everything is not None:
         every = _every_program_built(session)
-        return tuple(Built(entry.program, every) for entry in programs.programs)
+        return tuple(_Judgement(Built(entry.program, every)) for entry in programs.programs)
     builds: dict[str, list[CitedBuild]] = {}
     for cited in recordings.builds:
-        builds.setdefault(cited.build.program, []).append(cited)
+        if cited.build.program not in never_recorded:
+            builds.setdefault(cited.build.program, []).append(cited)
     return tuple(
-        _verdict_on(entry, programs.unit_class, session, recordings, builds.get(entry.program, []), now)
+        _judgement_on(entry, programs.unit_class, session, recordings, builds.get(entry.program, []), now)
         for entry in programs.programs
     )
 
@@ -257,39 +295,35 @@ def _every_program_built(session: Session) -> BuildReason:
     return BuildReason(session.runs_everything.value) if session.runs_everything else BuildReason.NO_RECORDINGS
 
 
-def _verdict_on(
+def _judgement_on(
     entry: ProgramEntry, unit_class: TestUnitClass, session: Session, recordings: SessionRecordings,
     builds: Sequence[CitedBuild], now: _Now,
-) -> Verdict:
-    """The verdict on *entry*'s program: built unless a build recording of it holds and so does
-    every unit of that build."""
-    held = _held_build(entry, unit_class, builds, now)
-    if isinstance(held, Built):
-        return held
-    return _units_verdict(entry.program, held, unit_class, session, recordings, now)
+) -> _Judgement:
+    """The judgement on *entry*'s program, of whose *builds* only those under this class, selection and
+    facts count: built unless they hold with one outcome that has a test, and so does every unit of it."""
+    candidates = [cited for cited in builds if is_build_of(cited.build, entry, unit_class)]
+    held = _that_hold(candidates, now)
+    latest = next(iter(held), None)
+    if session.warm_base:
+        reason = BuildReason.WARM_BASE
+    elif latest is None:
+        reason = BuildReason.INPUTS_CHANGED if candidates else BuildReason.NO_BUILD
+    elif len(held) > 1:
+        reason = BuildReason.UNSTABLE_BUILD
+    elif not latest.build.tests:
+        reason = BuildReason.NO_TESTS
+    else:
+        return _Judgement(_units_verdict(entry.program, latest, unit_class, session, recordings, now), held)
+    return _Judgement(Built(entry.program, reason), held)
 
 
-def _held_build(
-    entry: ProgramEntry, unit_class: TestUnitClass, builds: Sequence[CitedBuild], now: _Now,
-) -> CitedBuild | Built:
-    """The most recent build recording of *entry*'s program under this class, selection and facts
-    that holds, when those that hold agree and hold a test; otherwise why the program is built."""
-    candidates = [
-        cited for cited in builds
-        if cited.build.unit_class is unit_class and cited.build.selection == entry.selection
-        and dict(cited.build.facts) == dict(entry.facts)
-    ]
-    if not candidates:
-        return Built(entry.program, BuildReason.NO_BUILD)
-    holding = [cited for cited in candidates if _build_holds(cited, now)]
-    if not holding:
-        return Built(entry.program, BuildReason.INPUTS_CHANGED)
-    if len({(cited.build.identity, cited.build.tests) for cited in holding}) > 1:
-        return Built(entry.program, BuildReason.UNSTABLE_BUILD)
-    held = max(holding, key=lambda cited: cited.build.built_at)
-    if not held.build.tests:
-        return Built(entry.program, BuildReason.NO_TESTS)
-    return held
+def _that_hold(builds: Sequence[CitedBuild], now: _Now) -> tuple[CitedBuild, ...]:
+    """The most recent of *builds* of each outcome that holds, the most recent of all first."""
+    held: dict[BuildOutcome, CitedBuild] = {}
+    for cited in sorted(builds, key=lambda cited: cited.build.built_at, reverse=True):
+        if cited.build.outcome not in held and _build_holds(cited, now):
+            held[cited.build.outcome] = cited
+    return tuple(held.values())
 
 
 def _units_verdict(

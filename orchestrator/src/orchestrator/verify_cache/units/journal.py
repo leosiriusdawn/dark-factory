@@ -4,7 +4,8 @@
 The journal is JSON lines, one record per line, its kind under the key ``record``. Every append is a
 single O_APPEND write of one whole line, so concurrent writers never interleave and a reader that
 meets a partial last line (a writer killed mid-write) stops before it. Python appends FirstUse
-records, an Opened record for each pass ``open`` decides, a LaterRunGranted for each later run of a
+records, a Begun record for what ``begin`` hands on of a pass, an Opened record for each pass
+``open`` decides, a LaterRunGranted for each later run of a
 failed unit it grants, and Fault records for faults it meets
 itself; the C client df_verify_units_client.c writes Preparing, Entered, Ended, Replayed, LaterRunEnded
 and Fault records in this same format, with the same append discipline. The host tests in
@@ -44,6 +45,8 @@ COLLECTOR_STOP: Final = 'collector.stop'
 COLLECTOR_STATE: Final = 'collector.json'
 DRAIN_REQUEST: Final = 'drain.request'
 DRAIN_DONE: Final = 'drain.done'
+#: What begin handed on of each pass (leave_out.py), each document named as its Begun record says.
+BEGUN_DIR: Final = 'begun'
 #: open's saved pass documents, each named as its Opened record says.
 PASSES_DIR: Final = 'passes'
 #: One directory per decided unit, named by its key: Python's decision, and for a held unit the
@@ -269,6 +272,26 @@ class Fault:
 
 
 @dataclass(frozen=True)
+class Begun:
+    """What ``begin`` handed on of a pass before it answered, by its document's name under BEGUN_DIR."""
+
+    kind: ClassVar[str] = 'begun'
+    keys: ClassVar[frozenset[str]] = frozenset({'document'})
+
+    document: str
+
+    def __post_init__(self) -> None:
+        _require_plain_name('begun.document', self.document)
+
+    def to_wire(self) -> dict[str, Any]:
+        return {_RECORD_KEY: self.kind, 'document': self.document}
+
+    @classmethod
+    def from_wire(cls, fields: Mapping[str, object]) -> Begun:
+        return cls(_text(fields, 'document', cls.kind))
+
+
+@dataclass(frozen=True)
 class Opened:
     """A pass ``open`` decided: the instant, its document's name under PASSES_DIR, and the absolute
     path of each program the pass built."""
@@ -409,10 +432,12 @@ class LaterRunEnded:
 
 
 LaterRun: TypeAlias = LaterRunGranted | LaterRunEnded
-Record: TypeAlias = FirstUse | Preparing | Entered | Ended | Fault | Opened | Replayed | LaterRun
+Record: TypeAlias = FirstUse | Preparing | Entered | Ended | Fault | Begun | Opened | Replayed | LaterRun
 _KINDS: Final[Mapping[str, type[Record]]] = {
     record.kind: record
-    for record in (FirstUse, Preparing, Entered, Ended, Fault, Opened, Replayed, LaterRunGranted, LaterRunEnded)
+    for record in (
+        FirstUse, Preparing, Entered, Ended, Fault, Begun, Opened, Replayed, LaterRunGranted, LaterRunEnded,
+    )
 }
 
 

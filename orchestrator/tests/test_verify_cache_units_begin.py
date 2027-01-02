@@ -363,16 +363,18 @@ class TestTheCollector:
     ) -> None:
         scene.holding()
         answered: list[str] = []
+        journalled: list[str] = []
 
         def collector_answers(_seconds: float) -> None:
             request = (scene.session_dir / journal.DRAIN_REQUEST).read_text()
             answered.append(request)
+            journalled.append(str((scene.session_dir / journal.JOURNAL).stat().st_size))
             (scene.session_dir / journal.DRAIN_DONE).write_text(request)
 
         begun = scene.begin(collector_seams=collector.Seams(pause=collector_answers))
 
         assert isinstance(begun, begin.Begun)
-        assert answered == [str((scene.session_dir / journal.JOURNAL).stat().st_size)]
+        assert len(answered) == 1 and answered == journalled
 
     def test_a_collector_that_does_not_drain_in_time_is_late(self, scene: Scene, lock_held: None) -> None:
         scene.holding()
