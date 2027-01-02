@@ -103,6 +103,7 @@ def test_the_latch_key_is_in_the_ad_hoc_metadata_namespace():
     assert CAP_LATCH_KEY == 'x_unblock_auto_cap'
 
 
+@pytest.mark.asyncio
 class TestUnderTheCaps:
     async def test_a_task_under_both_caps_is_investigated_and_leaves_no_trace(self, scene: CapScene):
         await scene.investigated(14, cost_usd=0.2, at=NOW - timedelta(hours=1))
@@ -119,6 +120,7 @@ class TestUnderTheCaps:
         assert await scene.block() is False
 
 
+@pytest.mark.asyncio
 class TestTrip:
     async def test_the_fifteenth_investigation_in_a_day_latches_the_task(self, scene: CapScene):
         await scene.investigated(15, cost_usd=0.1, at=NOW - timedelta(hours=1))
@@ -200,6 +202,7 @@ class TestTrip:
         assert scene.latch['cost_usd'] == pytest.approx(12.0)
 
 
+@pytest.mark.asyncio
 class TestLatchedTask:
     @pytest.mark.parametrize('ledger_readable', [True, False])
     async def test_a_later_block_is_refused_without_a_second_record(
@@ -218,6 +221,7 @@ class TestLatchedTask:
         assert [refusal['data']['tripped'] for refusal in scene.refusals()] == [True, False]
 
 
+@pytest.mark.asyncio
 class TestDegradedCollaborators:
     async def test_an_unreadable_ledger_lets_the_investigation_run(
         self, scene: CapScene, caplog: pytest.LogCaptureFixture,
