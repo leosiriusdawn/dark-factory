@@ -6,7 +6,6 @@ Every record is written by its real writer, or is that writer's JSON edited wher
 
 from __future__ import annotations
 
-import asyncio
 import json
 import os
 from collections.abc import Callable, Mapping
@@ -67,7 +66,7 @@ from orchestrator.verify_cache.stage1_report_checks import (
 from orchestrator.verify_cache.stage1_report_limits import FILING_CAP
 from orchestrator.verify_cache.stage1_states import SectionState
 
-pytestmark = pytest.mark.medium
+pytestmark = [pytest.mark.medium, pytest.mark.usefixtures('loop_clock_held')]
 
 RAN_AT = datetime(2026, 12, 14, 6, 0, tzinfo=UTC)
 NOTHING_FILED = Filed((), server_answered=True, lookup_failure=None, submitted=0)
@@ -492,9 +491,10 @@ class TestCli:
         _, note = _note(result.stdout)
         return note
 
-    def test_check_passes(self, repo: FixtureRepo, monkeypatch: pytest.MonkeyPatch) -> None:
+    @pytest.mark.asyncio
+    async def test_check_passes(self, repo: FixtureRepo, monkeypatch: pytest.MonkeyPatch) -> None:
         _write_report(repo.checkout)
-        asyncio.run(_answered_attempt(repo.checkout))
+        await _answered_attempt(repo.checkout)
         before = _snapshot(repo.checkout / 'data')
 
         note = self._answered(self._invoke(monkeypatch, repo.checkout, '--check'), 0)

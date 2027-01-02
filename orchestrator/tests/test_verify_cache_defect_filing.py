@@ -42,7 +42,7 @@ from orchestrator.verify_cache.defect_filing import (
 )
 from orchestrator.verify_cache.modes import TestUnitClass
 
-pytestmark = pytest.mark.medium
+pytestmark = [pytest.mark.medium, pytest.mark.usefixtures('loop_clock_held')]
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 _MEMBERS = ('orchestrator', 'fused-memory', 'shared')

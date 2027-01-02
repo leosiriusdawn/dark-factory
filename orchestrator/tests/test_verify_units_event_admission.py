@@ -235,6 +235,7 @@ class TestAdmissionAfterTheMergeVerifyRow:
         assert await access.store.recordings([_UNIT]) == {}
 
 
+@pytest.mark.usefixtures('loop_clock_held')
 class TestADivergenceIsFiled:
     @pytest.mark.asyncio
     async def test_the_verdict_does_not_wait_for_the_task_its_divergence_files(self, tmp_path, store):

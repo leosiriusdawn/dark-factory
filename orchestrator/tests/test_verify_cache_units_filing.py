@@ -20,6 +20,7 @@ from shared.project_id import project_id_for_root
 from shared.project_layout import KNOWN_PROJECT_ROOTS_ENV, CheckoutRootError
 from shared.testing_sockets import refused_port
 
+from orchestrator.verify_cache.task_server import SERVER_DEADLINE_SECS
 from orchestrator.verify_cache.units import documents as docs
 from orchestrator.verify_cache.units import parts, pins
 from orchestrator.verify_cache.units.evidence import EvidenceFiles
@@ -30,7 +31,7 @@ from orchestrator.verify_cache.units.filing import (
 )
 from orchestrator.verify_cache.units.store import TestUnitStore
 
-pytestmark = [pytest.mark.medium, pytest.mark.asyncio]
+pytestmark = [pytest.mark.medium, pytest.mark.asyncio, pytest.mark.usefixtures('loop_clock_held')]
 
 K = docs.DivergenceKind
 _UNIT = rust_unit('beam::cantilever')
@@ -296,6 +297,27 @@ class TestAFilingThatFails:
         await dispatcher.verify()
 
         assert (await dispatcher.tasks())[_UNIT] is not None
+
+
+class TestTheHeldLoopClock:
+    """Guards this module's loop_clock_held mark: on a running clock the pass files nothing, and the next tries again."""
+
+    async def test_a_stall_past_every_deadline_of_a_pass_costs_none_of_its_calls_an_answer(
+        self, dispatcher: _Dispatcher, tasks: FakeTaskServer, monkeypatch: pytest.MonkeyPatch,
+    ):
+        loop_class = type(asyncio.get_running_loop())
+        running = loop_class.time
+        await dispatcher.diverge(_missed())
+
+        with tasks.holding() as holds_a_call:
+            filing = asyncio.create_task(dispatcher.filing.run_pass('verify-run-1'))
+            await asyncio.to_thread(holds_a_call.wait)
+            monkeypatch.setattr(loop_class, 'time', lambda loop: running(loop) + SERVER_DEADLINE_SECS)
+            await asyncio.sleep(0)
+        await filing
+
+        [task] = tasks.created_tasks()
+        assert await dispatcher.tasks() == {_UNIT: _ref(task)}
 
 
 class TestAfterTheTaskClosed:

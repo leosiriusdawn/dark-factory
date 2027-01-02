@@ -14,12 +14,14 @@ unambiguous across the whole workspace.
 
 from __future__ import annotations
 
+from collections.abc import AsyncIterator
 from contextlib import AsyncExitStack
 from pathlib import Path
 
 import pytest
 import pytest_asyncio
 from shared.cost_store import CostStore
+from shared.testing_held_loop_clock import held_loop_clock
 
 from orchestrator.artifacts import TaskArtifacts
 
@@ -54,3 +56,13 @@ async def _cost_store_factory(tmp_path: Path):
             return store
 
         yield _open
+
+
+@pytest_asyncio.fixture
+async def loop_clock_held() -> AsyncIterator[None]:
+    """Holds the test loop's clock, so no deadline of the code under test falls due however long the host stalls.
+
+    For a test whose server answers every call and whose subject is no deadline.
+    """
+    with held_loop_clock():
+        yield
