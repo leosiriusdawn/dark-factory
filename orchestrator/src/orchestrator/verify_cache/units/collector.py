@@ -106,6 +106,7 @@ _UNTRACED: Final = MappingProxyType({
     journal.UntracedReason.RETRY: NotRecordedReason.RETRY,
     journal.UntracedReason.CANARY_FAILED: NotRecordedReason.CANARY_FAILED,
     journal.UntracedReason.NEVER_TRACE: NotRecordedReason.NEVER_TRACE,
+    journal.UntracedReason.OFFLINE: NotRecordedReason.OFFLINE,
     journal.UntracedReason.NO_TRACER: NotRecordedReason.UNTRACED,
 })
 #: Every fault reading a unit's own files: it costs that unit's recording, never the collector.
