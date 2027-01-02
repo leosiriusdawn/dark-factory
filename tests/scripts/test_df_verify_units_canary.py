@@ -26,7 +26,7 @@ from verify_units_scene import (
     session_dir_of,
 )
 
-from df_child_trace import NotTracing
+from df_child_trace import STRACE, Compiled, NotTracing, Tracer, compile_c
 
 pytestmark = [pytest.mark.host, pytest.mark.whole_tree_guard]
 
@@ -105,6 +105,45 @@ def test_it_fails_naming_the_half_that_failed(
 
     assert ran.state is FAILED
     assert ran.why is not None and says in ran.why, ran
+
+
+#: Preloaded into strace: once, at the file DF_LAGGED, the tracer stands still for two seconds between
+#: reaping the process it was given and writing that it exited, by when the client has long come back.
+_LAGGING_TRACER = r"""
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <fcntl.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+pid_t wait4(pid_t pid, int *status, int options, struct rusage *usage) {
+    static pid_t given;
+    pid_t (*real)(pid_t, int *, int, struct rusage *) = dlsym(RTLD_NEXT, "wait4");
+    pid_t changed = real(pid, status, options, usage);
+    if (given == 0 && changed > 0) given = changed;
+    if (changed > 0 && changed == given && WIFEXITED(*status) && open(DF_LAGGED, O_CREAT | O_EXCL, 0600) >= 0)
+        sleep(2);
+    return changed;
+}
+"""
+
+
+@pytest.mark.defect('followup:15453:canary-kills-its-tracer')
+def test_a_tracer_still_writing_when_the_client_is_back_finishes_its_trace(
+    built: Built, directory: Path, tmp_path: Path,
+) -> None:
+    source, lagged = tmp_path / 'lag.c', tmp_path / 'lagged'
+    source.write_text(_LAGGING_TRACER)
+    lag = compile_c(source, tmp_path, flags=('-shared', '-fPIC'), defines={'DF_LAGGED': str(lagged)}, suffix='.so',
+                    libraries=('-ldl',))
+    assert isinstance(lag, Compiled), lag
+    lagging = Tracer(STRACE, Path(f'{lag.path}:{built.shim}'))
+
+    ran = canary.run_canary(directory, built.client, dataclasses.replace(_seams(built), probe=lambda _shim: lagging))
+
+    assert lagged.exists()
+    assert ran == canary.CanaryRun(PASSED, None)
+    assert _processes_naming(directory) == []
 
 
 def test_a_client_that_cannot_be_started_fails_it(built: Built, directory: Path, tmp_path: Path) -> None:
