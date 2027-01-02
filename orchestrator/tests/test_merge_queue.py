@@ -2324,9 +2324,10 @@ class TestSpeculativeMergeWorker:
         self, git_ops: GitOps, config: OrchestratorConfig, tmp_path: Path,
     ):
         """N+1 enqueued while N verifies alone is speculatively merged onto
-        N's commit, which emits speculative_merge. N's red verdict discards
-        that stack (speculative_discard, previous_failed). N+1 then re-merges
-        onto main and lands.
+        N's commit, which emits speculative_merge. N's red verdict records
+        that commit dead, so INV-3 voids the stack at N+1's dispatch
+        (verdict_voided, point dispatch; task 7250). N+1 then re-merges onto
+        main and lands.
         """
         store = EventBellStore(tmp_path / 'events.db', run_id='test-run')
         n1_stacked = store.bell(EventType.speculative_merge, 'ev-n1')
@@ -2373,10 +2374,11 @@ class TestSpeculativeMergeWorker:
         with contextlib.closing(sqlite3.connect(tmp_path / 'events.db')) as conn:
             rows = conn.execute(
                 "SELECT event_type, task_id, json_extract(data, '$.reason'), "
-                "json_extract(data, '$.base_sha') FROM events ORDER BY id"
+                "json_extract(data, '$.base_sha'), json_extract(data, '$.point'), "
+                "json_extract(data, '$.dead_link') FROM events ORDER BY id"
             ).fetchall()
         stacked_bases = [
-            base for kind, task, _, base in rows
+            base for kind, task, _, base, _, _ in rows
             if (kind, task) == ('speculative_merge', 'ev-n1')
         ]
         assert stacked_bases, f'No speculative_merge for ev-n1: {rows}'
@@ -2385,9 +2387,9 @@ class TestSpeculativeMergeWorker:
             cwd=git_ops.project_root,
         )
         assert rc == 0, f'ev-n1 was stacked on {stacked_bases[0]}, which lacks N: {rows}'
-        assert ('speculative_discard', 'ev-n1', 'previous_failed') in [
-            (kind, task, reason) for kind, task, reason, _ in rows
-        ], f'No previous_failed discard of ev-n1: {rows}'
+        assert ('verdict_voided', 'ev-n1', 'dispatch', stacked_bases[0]) in [
+            (kind, task, point, dead_link) for kind, task, _, _, point, dead_link in rows
+        ], f'ev-n1 was not voided at dispatch on its stacked base: {rows}'
 
         _, main_n1, _ = await _run(
             ['git', 'show', 'main:file_ev_n1.py'], cwd=git_ops.project_root,

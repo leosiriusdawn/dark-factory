@@ -363,6 +363,7 @@ from orchestrator.merge_lane.types import (
     lease_activity,
     own_verify_passed,
     package_default_lane_timing,
+    rests_on_base,
 )
 from orchestrator.merge_lane.verify_base_detector import (
     alarm_verify_base_divergence,
@@ -7277,10 +7278,11 @@ class SpeculativeMergeWorker:
         CAS-rebase path still handles it — only a genuinely orphaned base breaks
         the chain.
 
-        Only a :class:`RealMergeItem` carries a verified tree to adopt; a
-        :class:`DecidedItem` / passthrough returns None.  Pure / synchronous.
+        An item that does not rest on its base (:func:`rests_on_base`) returns
+        None; a conflict decided on a speculative base is judged by that base
+        like a real merge (task 7250).  Pure / synchronous.
         """
-        if not isinstance(item, RealMergeItem):
+        if not rests_on_base(item):
             return None
         base = item.base_sha.strip() if item.base_sha else ''
         if not base:
@@ -10889,8 +10891,9 @@ class SpeculativeMergeWorker:
         PREDICATE: not GroupMergeRequest AND not speculative AND
         outcome.status not in {'done','already_merged'}.
 
-        Speculative items can be discarded and re-merged by the verifier
-        (which may flip 'conflict' → 'done'), so they must never be
+        A speculative conflict whose base dies before its dispatch is re-merged
+        there (``verify_dispatch.py::VerifyDispatcher.dispatch``, task 7250),
+        which may flip 'conflict' → 'done', so a speculative outcome is never
         early-delivered.  Trains are excluded by the isinstance guard.
         'done'/'already_merged' are excluded because they are either never
         produced here or are already handled at the door.
@@ -11466,20 +11469,11 @@ class SpeculativeMergeWorker:
                         # is a no-op for the already-merged arm — identical to
                         # the old bare-put that skipped the call entirely.
                         _already = self._oob_deliver(req, result.outcome, speculative=speculative)
-                        # base_sha=base_for_merge is used uniformly for EVERY
-                        # Decided arm here (branch-presence / rev-parse-failure
-                        # / already-merged included) — pre-kappa, those three
-                        # arms used actual_main while only conflict/failure/drop
-                        # used base_for_merge.  Confirmed inert for this
-                        # immediate_outcome (terminal) item: _finalize_inflight's
-                        # PASSTHROUGH branch resolves purely from
-                        # entry.passthrough_outcome and never reads
-                        # item.base_sha (:8381), VerifyDispatcher.dispatch's Mechanism-2
-                        # staleness check explicitly excludes
-                        # item.immediate_outcome is not None (:8901), and
-                        # detect_verify_base_divergence returns None for
-                        # any DecidedItem.
-                        # So this divergence has no observable effect.
+                        # base_sha=base_for_merge in every Decided arm.  At
+                        # dispatch INV-3 judges only a speculative conflict by
+                        # it, re-merging one whose base died; a screen bounce or
+                        # drop-guard block depends on it too but is delivered
+                        # (types.py::rests_on_base, task 7250).
                         _decided_item = DecidedItem(
                             request=req,
                             base_sha=base_for_merge, speculative=speculative,
@@ -12465,6 +12459,23 @@ class SpeculativeMergeWorker:
                     self._inflight_appendleft(head)
                     continue
 
+                # INV-3 dangling-successor-edge fix (task 2885 step-10,
+                # enforcement point (c) — PRD §3.3 prompt-invalidation): a head
+                # that did not advance leaves its merge commit orphaned (it will
+                # never be on main).  Record it dead whether or not successors
+                # are in flight, so an item built on it OUTSIDE self._inflight —
+                # a straggler BUILT-AWAITING-HOST (the exact 5260 gap), or a
+                # conflict decided on it, even when the head failed with nothing
+                # in flight (task 7250) — is caught by the dispatch-time
+                # dead-base re-check (enforcement (a)).  *doomed* keeps the
+                # merger's re-anchor (D2) off every successor the cascade below
+                # tears down; each one's OLD commit is recorded dead there, as
+                # that entry is parked or re-merged.
+                if not _head_advanced:
+                    self._record_item_commit_dead(
+                        head.item, DeadBaseSite.HEAD_FAILED, doomed=self._cascade_doomed_commits(),
+                    )
+
                 # HEAD-FAILURE CASCADE (γ step-20): when the head fails, abort
                 # all downstream in-flight verifies and park each item on the
                 # redispatch park for strictly-ordered re-dispatch.  A follower
@@ -12484,18 +12495,6 @@ class SpeculativeMergeWorker:
                     _downstream = list(self._inflight)
                     self._lineage_shadow.on_cascade(head, _downstream)
                     self._inflight_clear()
-
-                    # INV-3 dangling-successor-edge fix (task 2885 step-10,
-                    # enforcement point (c) — PRD §3.3 prompt-invalidation): the
-                    # FAILED head's merge commit is now orphaned (it will never be
-                    # on main).  Record it dead so a straggler that was BUILT-
-                    # AWAITING-HOST — parked on the redispatch park, NOT in self._inflight,
-                    # so INVISIBLE to this _inflight-only cascade (the exact 5260
-                    # gap) — is caught by the dispatch-time dead-base re-check
-                    # (enforcement (a)) instead of verifying against it.  Each
-                    # downstream entry's OLD commit is recorded dead below, as
-                    # that entry is parked or re-merged.
-                    self._record_item_commit_dead(head.item, DeadBaseSite.HEAD_FAILED)
 
                     # Detect whether the head failure was due to operator halt
                     # (REQUEUED sentinel).  In that case downstream tasks will
@@ -12874,7 +12873,7 @@ class SpeculativeMergeWorker:
         )
         return claim
 
-    def _dispatch_anchor(self, item: RealMergeItem, main_sha: str) -> DispatchAnchor:
+    def _dispatch_anchor(self, item: SpeculativeItem, main_sha: str) -> DispatchAnchor:
         """The base policy's anchor for *item* at dispatch, and whether its
         tree lacks it.  Never awaits, acquires or releases: the re-merge's
         own :meth:`_claim_remerge_base` takes the permit (D1)."""
@@ -14696,11 +14695,11 @@ class SpeculativeMergeWorker:
                 # PRD boundary row "Tip fail ⇒ chain discarded, zero queue
                 # mutation, head path unaffected" describes the CHAIN, not this
                 # downstream bookkeeping).  Per deep round, once cap > 0:
-                #   * the next speculative dispatch takes the `previous_failed`
-                #     branch, discards its already-built speculative merge and
-                #     re-merges -- observable 1:1 as a `speculative_discard`
-                #     event with reason='previous_failed', correlated with that
-                #     round's `chain_items >= 2` merge_verify;
+                #   * the next dispatch of a speculative merge built on this
+                #     item's commit, which the loop records dead (HEAD_FAILED),
+                #     is voided by INV-3 and re-merged -- observable 1:1 as a
+                #     `verdict_voided` event at point='dispatch', correlated
+                #     with that round's `chain_items >= 2` merge_verify;
                 #   * if downstream entries remain in `_inflight`, the
                 #     head-failure cascade fires with `_head_was_requeued`
                 #     True, so those verifies are cancelled and their requests

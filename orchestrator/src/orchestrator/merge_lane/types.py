@@ -1529,6 +1529,22 @@ def item_merge_wt(item: SpeculativeItem) -> Path | None:
             assert_never(item)
 
 
+def rests_on_base(item: SpeculativeItem) -> bool:
+    """Whether INV-3 judges *item* by its ``base_sha`` (task 7250): a real merge, or a conflict decided on a speculative base.
+
+    It does not name every verdict that depends on its base.  A merge-screen
+    bounce and a drop-guard block are read off the speculative merge commit
+    too, and are still delivered when that base died.
+    """
+    match item:
+        case RealMergeItem():
+            return True
+        case DecidedItem():
+            return item.speculative and item.immediate_outcome.status == 'conflict'
+        case _:
+            assert_never(item)
+
+
 def carry_cas_retries(replacement: SpeculativeItem, *, prior: SpeculativeItem) -> SpeculativeItem:
     """A re-merge of *prior*'s request keeps the CAS retries that request already spent.
 
@@ -2385,10 +2401,10 @@ class ParkedDispatch:
     """
 
     reason: ClassVar[str]
-    item: RealMergeItem
+    item: SpeculativeItem
 
     def __post_init__(self) -> None:
-        if self.item.cap_permit is not None:
+        if isinstance(self.item, RealMergeItem) and self.item.cap_permit is not None:
             raise ValueError(
                 f'{type(self).__name__}.item must hold no cap_permit: dispatch released it; got '
                 f'task={self.item.request.task_id!r} cap_permit={self.item.cap_permit!r}',
@@ -2397,9 +2413,11 @@ class ParkedDispatch:
 
 @dataclass(frozen=True)
 class NoHost(ParkedDispatch):
-    """``VerifyDispatcher.dispatch`` found no free verify host: park ``item``."""
+    """``VerifyDispatcher.dispatch`` found no free verify host: park ``item``,
+    a built merge, since a decided item needs no host."""
 
     reason = 'no_host'
+    item: RealMergeItem
 
 
 @dataclass(frozen=True)

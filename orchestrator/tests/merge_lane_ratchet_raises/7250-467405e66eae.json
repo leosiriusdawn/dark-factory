@@ -1,0 +1,36 @@
+{
+  "task_id": "7250",
+  "reason": "Review defect review:7250:07a5edde1c78: VerifyDispatcher._dispatch_decided gains one guard that parks a conflict decided on a dead base while its live anchor is still building its chain, as a built item already parks, and ParkedDispatch.__post_init__ gains an isinstance guard because a parked item may now be a DecidedItem, which has no cap_permit.",
+  "measures": [
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/types.py",
+      "baseline": 139,
+      "current": 140
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/types.py::ParkedDispatch::__post_init__",
+      "baseline": 1,
+      "current": 2
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/verify_dispatch.py",
+      "baseline": 74,
+      "current": 75
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/verify_dispatch.py::VerifyDispatcher::_dispatch_decided",
+      "baseline": 4,
+      "current": 5
+    },
+    {
+      "measure": "total:cognitive",
+      "key": "<cluster>",
+      "baseline": 7298,
+      "current": 7300
+    }
+  ]
+}

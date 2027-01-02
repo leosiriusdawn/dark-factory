@@ -593,3 +593,111 @@ class TestADispatchBesideAnUnbuiltChainAnchorsOnItsTip:
             assert await landed_task_files(scene.repo) == ['H', 'F1', 'F2', 'S']
             assert local.verified.count('S') == 1
             assert scene.events.of(EventType.merge_verify_cancelled, 'H') == []
+
+
+class TestAConflictOnADeadBaseWaitsForTheChainBesideIt:
+    """Tasks 7250 and 12569: S conflicts with P alone, and its conflict was
+    decided on Q's commit, which holds P's. P fails, so Q is re-merged onto
+    main and dispatched alone on head-host, where its chain build stalls in
+    its first merge. S's base is now dead and local is free, but Q's successor
+    base is undecided, so S waits with no lease and no merge, is woken by the
+    build's decision, and is merged once, onto Q's chain tip.
+
+    Q's re-merge hands its permit to one of the followers, so three are
+    submitted to leave at least one buffered for Q's chain. S's verify is held
+    until Q has landed: a green S on the chain tip first would adopt Q (task
+    10995), a different landing path.
+    """
+
+    @pytest.mark.defect('review:7250:07a5edde1c78')
+    async def test_it_is_remerged_once_onto_the_built_chain_tip(self, tmp_path: Path) -> None:
+        scene = _scene(tmp_path, merge_deep=MergeDeepConfig(
+            chain_cap=0, chain_build_timeout_secs=300,
+            chain_reservation_timeout_secs=1e9,
+        ))
+        p = await scene.request('P', filename='shared.txt')
+        q = await scene.request('Q')
+        s = await scene.request('S', filename='shared.txt')
+        f1, f2, f3 = [await scene.request(name) for name in ('F1', 'F2', 'F3')]
+        behind_p = (q, s, f1, f2, f3)
+        build_entered, release_build = asyncio.Event(), asyncio.Event()
+        q_entered, release_q = asyncio.Event(), asyncio.Event()
+        s_entered, release_s = asyncio.Event(), asyncio.Event()
+        local = _ScriptsPerTask({'S': [hangs_until(release_s, entered=s_entered)]})
+        async with _running(
+            scene, local, release_build, release_q, release_s,
+            head_verdict=fails(category='test_failure', summary='P is red').result,
+            remote_after_head=[hangs_until(release_q, entered=q_entered)],
+        ) as run:
+            lane = run.lane
+            lane.verify_dispatch.VERIFY_ABANDON_POLL_SECS = 0.02
+            allocator = lane.ensure_host_allocator(scene.config)
+            local_lease = allocator.acquire_local(lambda: None)
+            assert local_lease is not None
+            await run.head_verifying(p)
+            run.put(q)
+            await run.reaches(
+                scene.events.recorded(EventType.merge_dequeued, 'Q'), 'Q dequeued behind P',
+                p, *behind_p,
+            )
+            run.put(s)
+            await run.reaches(
+                scene.events.recorded(EventType.merge_attempt, 'S'), "S decided on Q's commit",
+                p, *behind_p,
+            )
+            for follower in (f1, f2, f3):
+                run.put(follower)
+            await run.lane_run.until(
+                lambda: (
+                    lane_state(lane, f1.request_id) in _BUILT_AWAITING_A_HOST
+                    and lane.unfrozen_suffix() == (f2.request_id, f3.request_id)
+                ),
+                label='F1 built, F2 and F3 buffered', unresolved=(p, *behind_p),
+            )
+
+            scene.config.merge_deep.chain_cap = 3
+            scene.git_ops.hold_next_chain_merge(build_entered, release_build)
+            run.release_a.set()
+            await run.reaches(build_entered, "Q's chain build stalled in its first merge", *behind_p)
+            s_merges = scene.git_ops.merges['task/S']
+            await allocator.release(local_lease)
+            await run.lane_run.until(
+                lambda: s_entered.is_set() or parked_behind_a_build(lane) > 0,
+                label="S's dispatch on the freed host met Q's undecided build",
+                unresolved=behind_p,
+            )
+            lane.verify_dispatch.VERIFY_ABANDON_POLL_SECS = 3600
+
+            assert slot_states(lane)['local'] == 'free'
+            assert scene.git_ops.merges['task/S'] == s_merges
+            assert scene.events.of(EventType.verdict_voided, 'S') == []
+
+            release_build.set()
+            await run.reaches(q_entered, "Q's chain tip verifying on head-host", *behind_p)
+            await run.reaches(s_entered, 'S verifying on local, woken by the build', *behind_p)
+
+            assert await _contains(scene.git_ops, local.worktree_of('S'), run.remote.calls[1]), (
+                "S was not built on Q's chain tip"
+            )
+            assert scene.git_ops.merges['task/S'] == s_merges + 1
+            [voided] = scene.events.of(EventType.verdict_voided, 'S')
+            assert voided['data']['anchor_reason'] == 'live_tip'
+            assert scene.events.of(EventType.speculative_discard, 'S') == []
+            assert run.divergence_alarms() == []
+            run.assert_accounting_clean()
+
+            release_q.set()
+            await run.lane_run.until(
+                q.result.done, label='Q landed on its own verdict', unresolved=(s,),
+            )
+            release_s.set()
+            await run.lane_run.until(
+                lambda: all(req.result.done() for req in behind_p), label='everything behind P landed',
+            )
+
+        assert p.result.result().status == 'blocked'
+        assert {req.task_id: req.result.result().status for req in behind_p} == dict.fromkeys(
+            ('Q', 'S', 'F1', 'F2', 'F3'), 'done',
+        )
+        landed = await landed_task_files(scene.repo)
+        assert landed[0] == 'Q' and sorted(landed) == ['F1', 'F2', 'F3', 'Q', 'shared']

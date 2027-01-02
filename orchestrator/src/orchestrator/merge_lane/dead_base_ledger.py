@@ -18,7 +18,7 @@ from orchestrator.merge_lane.types import RemergeBase
 class DeadBaseSite(StrEnum):
     """The worker site whose lane event recorded a commit dead."""
 
-    #: The head-failure cascade's failed head.
+    #: A head that left the frontier without landing, successors in flight or not.
     HEAD_FAILED = 'head_failed'
     #: A downstream entry the head-failure cascade re-merged.
     CASCADE_REMERGE = 'cascade_remerge'
