@@ -423,6 +423,42 @@ class TestABuildWhoseRecordingHeld:
         assert (wrong.kind, wrong.run_observations) == (DivergenceKind.WRONG_BUILD, None)
 
 
+class TestPassesBegunBeforeAnyIsOpened:
+    @staticmethod
+    def _begin_both(scene: _Pass) -> None:
+        for program in PROGRAMS:
+            scene.pass_of(program)
+            scene.begun()
+
+    def test_each_compare_their_builds_with_what_their_own_begin_found(self, scene: _Pass) -> None:
+        scene.holding()
+        self._begin_both(scene)
+
+        scene.open({PROGRAM: IDENTITY})
+        first = scene.saved()
+        scene.open({OTHER: 'identity-2'})
+        second = scene.saved()
+
+        assert (first.checked_builds, first.divergences) == ((PROGRAM,), ())
+        assert second.checked_builds == (OTHER,)
+        assert [(found.kind, found.subject) for found in second.divergences] == [(DivergenceKind.WRONG_BUILD, OTHER)]
+        report = scene.report()
+        assert report.checked_builds == (PROGRAM, OTHER)
+        assert report.held_programs == {PROGRAM}
+
+    def test_compare_a_program_begin_left_out_that_was_built_anyway(self, scene: _Pass) -> None:
+        scene.holding(classes=RUST_ON)
+        self._begin_both(scene)
+        scene.open({PROGRAM: IDENTITY})
+
+        answer = scene.open({OTHER: 'identity-2'})
+
+        assert answer == docs.BuildAnswer((OTHER,), (), ())
+        report = scene.report()
+        assert report.left_out == ()
+        assert [(found.kind, found.subject) for found in report.divergences] == [(DivergenceKind.WRONG_BUILD, OTHER)]
+
+
 class TestABuildThatIsNotCompared:
     def test_is_one_open_is_told_of_under_another_selection(self, scene: _Pass) -> None:
         scene.holding()
