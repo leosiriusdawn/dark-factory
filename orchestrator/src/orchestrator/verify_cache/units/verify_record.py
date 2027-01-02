@@ -150,11 +150,13 @@ class LegSession:
 
     @property
     def cache_use(self) -> CacheUse:
-        """Whether this session used the cache. One whose canary failed, or that ran a unit without a
-        tracer, could not, its report notwithstanding."""
+        """Whether this session used the cache. Its report notwithstanding, it could not when its canary
+        failed, when no call of it ended its canary (then no conf was written, so nothing was decided,
+        traced or recorded), or when it ran a unit without a tracer."""
         if self.report is not None:
+            never_ended = self.report.canary is CanaryState.DUE
             untraced = self.report.not_recorded.get(NotRecordedReason.UNTRACED, 0)
-            return CacheUse.UNUSABLE if self.canary_failed or untraced else CacheUse.USED
+            return CacheUse.UNUSABLE if self.canary_failed or never_ended or untraced else CacheUse.USED
         unusable = (
             self.use is SessionUse.UNREPORTED
             or self.use is SessionUse.UNUSED and bool(self.faults)
