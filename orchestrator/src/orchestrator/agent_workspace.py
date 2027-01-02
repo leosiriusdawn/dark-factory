@@ -28,6 +28,7 @@ from orchestrator import agent_preparation
 from orchestrator.agent_execution import AgentAttemptSpec, AttemptContext
 from orchestrator.agent_protocol import InputKind, RequestRef, pins_of
 from orchestrator.agent_pytest_runs import open_record_dir, record_dirs
+from orchestrator.agent_tool_relay import RelayedServers
 from orchestrator.agent_worker_profiles import WorkerProfile
 from orchestrator.agents.invocation_scope import InvocationScope
 from orchestrator.agents.sandbox_dispatch import SandboxUnavailable
@@ -56,6 +57,8 @@ class AgentWorkspace:
         self.spec = spec
         self.profile = profile
         self.worktree = directory / task_id
+        self.tool_link_dir = directory
+        """Where the worker answers this attempt's tool servers (``agent_tool_link.py``)."""
         try:
             self.artifacts = TaskArtifacts.for_task(self.worktree, task_id)
         except ValueError as malformed:
@@ -109,6 +112,7 @@ class AgentWorkspace:
         """The machine half of the launch, or ``WorkspaceRefused``; without a *credential* it only proves it can."""
         await asyncio.to_thread(self._require_as_dispatched)
         launch = self.spec.launch
+        relayed = self.profile.relayed
         try:
             prepared = await agent_preparation.prepare_launch(
                 self.profile.role,
@@ -117,7 +121,8 @@ class AgentWorkspace:
                     claude_md_in_system_prompt=launch.claude_md_in_system_prompt, codex_auth=launch.codex_auth,
                 ),
                 worktree=self.worktree, task_id=self.spec.identity.task_id, task_root=self.artifacts.task_root,
-                cli_backend=launch.backend.value, declared_files=None, mcp=None, escalation_url=None,
+                cli_backend=launch.backend.value, declared_files=None,
+                mcp=RelayedServers(tuple(relayed), self.tool_link_dir) if relayed else None, escalation_url=None,
             )
             config_dir = await asyncio.to_thread(
                 TaskConfigDir, self.spec.identity.task_id, base_dir=self._lane)

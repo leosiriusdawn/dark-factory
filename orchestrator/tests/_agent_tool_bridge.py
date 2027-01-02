@@ -106,7 +106,8 @@ class ToolScene:
     async def start(self) -> None:
         ledger = self.ledger()
         record = await ledger.acquire(self.spec, binding(), slots=1)
-        await self.happened(workspace_ready(record), StartIntended(), StartConfirmed())
+        await self.happened(
+            workspace_ready(record, input_digest=record.pins.input_digest), StartIntended(), StartConfirmed())
 
     @property
     def attempt(self) -> RequestRef:

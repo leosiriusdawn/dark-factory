@@ -52,7 +52,7 @@ from orchestrator.agent_tool_link import SOCKET_NAME
 from orchestrator.agent_worker_profiles import profile_for
 
 pytestmark = [
-    pytest.mark.medium, pytest.mark.asyncio, pytest.mark.real_mcp_session,
+    pytest.mark.medium, pytest.mark.asyncio, pytest.mark.real_mcp_session, pytest.mark.spawns_agent_cli,
     pytest.mark.skipif(skip_without_landlock(), reason=LANDLOCK_SKIP_REASON),
 ]
 
