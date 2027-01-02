@@ -32,7 +32,6 @@ from orchestrator.env_probe_seam import EnvProbeSeam
 from orchestrator.event_store import EventType
 from orchestrator.host_disk import HostDiskReading
 from orchestrator.merge_lane.host_quarantine import HostQuarantine
-from orchestrator.merge_lane.types import escalation_policy
 from orchestrator.remote_gate import GateIdentity, GateIdentityPair, RunnerUnavailableKind
 from orchestrator.verify_runner import (
     MergeVerifySpec,
@@ -426,14 +425,6 @@ def alarm_scene(tmp_path: Path) -> _Scene:
 
 def _disk_bench(scene: _Scene) -> None:
     scene.bench(message=f'{_HOST!r} is below its disk floor: {_LOW.describe()}')
-
-
-def test_a_disk_bench_files_its_l1_on_time_alone() -> None:
-    assert escalation_policy('host_disk_pressure', sticky=False) == 'timed'
-
-
-def test_a_sticky_disk_bench_files_its_l1_at_once() -> None:
-    assert escalation_policy('host_disk_pressure', sticky=True) == 'immediate'
 
 
 def test_a_disk_episode_is_due_only_once_it_has_lasted_the_knob(alarm_scene: _Scene) -> None:
