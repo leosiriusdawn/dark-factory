@@ -58,6 +58,12 @@ class _Identities(Asker):
 class _Pass(Scene):
     """The scene after begin: the pass's build and open."""
 
+    def pass_of(self, *programs: str) -> None:
+        """What begin is asked about from now on: a pass of *programs* alone."""
+        every = programs_document()
+        named = [entry for entry in every['programs'] if entry['program'] in programs]
+        write(self.programs, json.dumps({**every, 'programs': named}))
+
     def open(self, built: Mapping[str, str | None], **overrides: Any) -> docs.BuildAnswer:
         """open, told that the programs of *built* were built, each to the content identity it gives (None:
         what was built is no program); *overrides* are put over every entry."""
@@ -294,6 +300,28 @@ class TestAnAbsenceTheLeftOutUnitsRelyOn:
 
         assert answer.left_out == _tests(OTHER)
         assert self._diverged(scene) == []
+
+
+class TestAPassAfterOneWhoseOpenFailed:
+    @pytest.mark.defect('review:15454:c177d1d56eb2')
+    def test_has_nothing_to_say_of_the_programs_that_pass_then_built_and_ran(self, scene: _Pass) -> None:
+        scene.holding(classes=RUST_ON)
+        scene.pass_of(PROGRAM)
+        assert scene.begun().answer.left_out == _tests(PROGRAM)
+        with pytest.raises(docs.DocumentError, match='tests'):
+            scene.open({PROGRAM: IDENTITY}, tests='no list')
+        write(scene.root / 'target/debug/deps/libfoo.so', 'built')
+        for unit in _units(PROGRAM):
+            scene.entered(unit)
+        scene.pass_of(OTHER)
+        scene.begun()
+
+        answer = scene.open({OTHER: IDENTITY})
+
+        assert answer == docs.BuildAnswer((OTHER,), (), ())
+        assert scene.saved().divergences == ()
+        report = scene.report()
+        assert (report.left_out, report.void) == ((), False)
 
 
 class TestABuildWhoseRecordingHeld:
