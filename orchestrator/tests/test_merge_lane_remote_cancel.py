@@ -124,7 +124,7 @@ class _Laptop:
 
 
 class _SceneTimedClock(FakeClock):
-    """A healthy verify's clock whose ``now()`` moves only when the scene moves ``wall``.
+    """A healthy verify's clock whose ``now()`` moves only when the scene moves ``time``.
 
     ``FakeClock.sleep`` moves ``now()`` too, so on a started lane a verify's
     duration would be however many of the lane's periodic sleeps happened to
@@ -133,10 +133,11 @@ class _SceneTimedClock(FakeClock):
 
     def __init__(self) -> None:
         super().__init__(content_mtime=1.0, content_tick=1.0)
-        self.wall = self.time
 
-    def now(self) -> float:
-        return self.wall
+    async def sleep(self, secs: float) -> None:
+        self.sleeps.append(secs)
+        self.mono += secs
+        await asyncio.sleep(min(secs, self.sleep_cap))
 
 
 @dataclass(frozen=True)
@@ -307,7 +308,7 @@ class TestAnAdoptedRemoteVerify:
         clock = _SceneTimedClock()
 
         async def takes_40s(*_args: Any, **_options: Any) -> VerifyResult:
-            clock.wall += 40.0
+            clock.time += 40.0
             return passes().result
 
         s = _scene(
@@ -325,7 +326,7 @@ class TestAnAdoptedRemoteVerify:
                 assert warm_up_out.status == 'done', warm_up_out
                 head = await s.submit('rc-head')
                 await run.reaches(head_entered, label='the head verifying on local', unresolved=[head])
-                clock.wall += 10.0
+                clock.time += 10.0
                 follower = await s.submit('rc-follower')
                 outcomes: list[MergeOutcome] = [await run.outcome(req) for req in (head, follower)]
             finally:
