@@ -38,8 +38,8 @@ from orchestrator.restart_register import (
 ORCHESTRATOR = 'orchestrator/src/orchestrator/'
 
 PIN_PHASE = NotSchedulingState('held by one pin phase and dropped with it; no decision across phases reads it')
-HELD_KEY_INDEX = NotSchedulingState(
-    'a lookup view of ModuleLockTable._held, rewritten by the same call that writes it, so what a restart rebuilds there it rebuilds here')
+LOOKUP_VIEW = NotSchedulingState(
+    "a lookup view of a component's own state, rewritten by the same call that writes that state, so what a restart rebuilds there it rebuilds here")
 LAST_TICK_ANSWER = NotSchedulingState("the last tick's answer, which every tick resets before the run loop reads it")
 LAST_PASS_ROWS = NotSchedulingState(
     "compared with this pass's rows only to release parks this process installed, and a restarted process has installed none")
@@ -128,11 +128,11 @@ ENTRIES: Entries = (
         ELIGIBILITY, 'TestSeed::test_a_restarted_clock_reads_the_marker_and_the_seeded_stamps'))),
     *_held('eligibility_clock.py', 'EligibilityClockStore', ('db_path',), WIRED),
     *_held('eligibility_clock.py', 'FirstEligibleAlreadySeeded', ('project_root', 'seeded_at'), VALUE),
-    *_held('held_key_index.py', 'HeldKeyIndex', ('_at', '_below'), HELD_KEY_INDEX),
     *_held('hold_history.py', 'HoldHistory', ('_min_samples_source', '_stale_open_secs', '_window'), WIRED),
     *_held('hold_history.py', 'HoldHistory', ('_open', '_samples', '_seeded'), Rebuilt('lock acquire and release events in runs.db', RestartTest(
         SCENES, 'test_a_restarted_scheduler_predicts_holds_from_the_previous_run_s_lock_events'))),
     *_held('hold_report.py', 'HoldReportLimiter', ('_last',), OBSERVED),
+    *_held('lock_key_index.py', 'LockKeyIndex', ('_at', '_below'), LOOKUP_VIEW),
     *_held('lock_table.py', 'ModuleLockTable', ('_attempts', '_config', '_depends_on', '_on_held_change', '_wall_time_source'), WIRED),
     *_held('lock_table.py', 'ModuleLockTable', ('_limits',), CACHE),
     *_held('lock_table.py', 'ModuleLockTable', ('_held',), HELD_LOCKS),

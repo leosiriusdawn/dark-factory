@@ -29,8 +29,8 @@ from shared.locking import modules_conflict, normalize_lock
 
 from orchestrator.attempt_register import AttemptId, AttemptRegister, AttemptState, AttemptView
 from orchestrator.config import OrchestratorConfig
-from orchestrator.held_key_index import HeldKeyIndex
 from orchestrator.id_tie_break import id_tie_break
+from orchestrator.lock_key_index import LockKeyIndex
 from orchestrator.pin_reservation import (
     Blocker,
     BlockerKind,
@@ -179,7 +179,7 @@ class ModuleLockTable:
         # task_id -> set of held modules; written only by _write_held, which also
         # keeps _held_index, the view _conflicting_holders reads.
         self._held: dict[str, set[str]] = {}
-        self._held_index = HeldKeyIndex()
+        self._held_index = LockKeyIndex()
         # task_id -> the edges of its live attempt, ordered by built-on attempt.
         self._edges: dict[str, tuple[Edge, ...]] = {}
         self._attempts: AttemptView = attempts if attempts is not None else AttemptRegister()
@@ -222,7 +222,7 @@ class ModuleLockTable:
         self, module: str, exclude_task: str | None = None
     ) -> set[str]:
         """The *other* tasks holding a lock that conflicts with ``module``."""
-        return self._held_index.holders_conflicting_with(module) - {exclude_task}
+        return self._held_index.members_conflicting_with(module) - {exclude_task}
 
     def _count_against(
         self,
