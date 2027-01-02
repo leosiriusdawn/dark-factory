@@ -1,9 +1,9 @@
 """The build recording of one built program (plans/verify-result-cache-prd-a8-recorded-runs.md A8.3
 Builds): what the program was built from, read after its build.
 
-``open`` records each built program of a pass with record_build. Leaf C1's ``begin`` asks the same
-inputs again, through observations.input_file and input_tree, to tell whether a build would make
-the same program. Paths in the programs document are resolved against the checkout's root.
+``open`` records each built program of a pass with record_build. ``begin`` asks the same inputs again,
+through observations.input_file and input_tree, to tell whether a build would make the same program;
+is_build_of says which recordings are of that build at all. Paths in the programs document are resolved against the checkout's root.
 """
 from __future__ import annotations
 
@@ -19,6 +19,14 @@ from orchestrator.verify_cache.units.documents import (
 )
 from orchestrator.verify_cache.units.observations import Moment, input_file, input_tree
 from orchestrator.verify_cache.units.parts import ObservationSet
+
+
+def is_build_of(build: RecordedBuild, entry: ProgramEntry, unit_class: TestUnitClass) -> bool:
+    """Whether *build* was made of *entry*'s program under its selection and facts, in a pass of *unit_class*."""
+    return (
+        build.program == entry.program and build.unit_class is unit_class and build.selection == entry.selection
+        and dict(build.facts) == dict(entry.facts)
+    )
 
 
 def record_build(

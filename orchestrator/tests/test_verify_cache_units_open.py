@@ -16,7 +16,12 @@ from typing import Any, BinaryIO
 import df_verify_units
 import pytest
 from _verify_cache_test_units import NOW, run, session
-from _verify_cache_units_fixture_project import FIXTURE_TESTS, FixtureProject, read_report
+from _verify_cache_units_fixture_project import (
+    FIXTURE_TESTS,
+    FixtureProject,
+    begin_answer,
+    read_report,
+)
 from df_child_trace import NotTracing
 
 from orchestrator.verify_cache.units import (
@@ -424,11 +429,16 @@ def _journalled(session_dir: Path, kind: type[journal.Entered] | type[journal.Re
     return sorted(record.test_unit for record in records if isinstance(record, kind))
 
 
+def _built_and_left_out(session_dir: Path) -> tuple[list[str], list[str]]:
+    report = read_report(session_dir)
+    return sorted(entry.program for entry in report.built), sorted(entry.program for entry in report.left_out)
+
+
 _RUST_ON = frozenset({TestUnitClass.RUST})
 
 
 @pytest.mark.host
-def test_the_fixtures_verify_records_then_would_replay_then_replays_then_runs_what_no_longer_holds(
+def test_the_fixtures_verify_records_then_would_replay_then_builds_and_runs_only_what_no_longer_holds(
     fixture_project: FixtureProject,
 ) -> None:
     first = fixture_project.verified()
@@ -446,20 +456,60 @@ def test_the_fixtures_verify_records_then_would_replay_then_replays_then_runs_wh
 
     third = fixture_project.verified(_RUST_ON)
     assert _decisions(third) == {unit: (TestUnitDecision.REPLAY, DecisionReason.HELD) for unit in _RUST_UNITS}
-    assert _journalled(third, journal.Replayed) == sorted(_RUST_UNITS)
-    assert _journalled(third, journal.Entered) == []
+    assert _built_and_left_out(third) == ([], sorted(_RUST_PROGRAMS))
+    assert _journalled(third, journal.Replayed) == _journalled(third, journal.Entered) == []
+
+    tools = fixture_project.checkout / 'crates/tools/src/lib.rs'
+    tools.write_text(tools.read_text() + '\n// an edit that changes no code\n')
+    fourth = fixture_project.verified(_RUST_ON)
+    libraries = ['fixture-core@debug', 'fixture-tools@debug']
+    assert _built_and_left_out(fourth) == (libraries, ['fixture-core::reads_data@debug'])
+    assert read_report(fourth).checked_builds == ('fixture-core@debug',), 'begin left it out and cargo built it with the other'
+    assert _decisions(fourth) == _decisions(third)
+    assert _journalled(fourth, journal.Replayed) == sorted(set(_RUST_UNITS) - {_READS})
 
     greeting = fixture_project.checkout / 'crates/core/data/greeting.txt'
     greeting.write_text('hello \n')
-    fourth = fixture_project.verified(_RUST_ON)
+    fifth = fixture_project.verified(_RUST_ON)
     expected = {unit: (TestUnitDecision.REPLAY, DecisionReason.HELD) for unit in _RUST_UNITS}
     expected[_READS] = (TestUnitDecision.RUN, DecisionReason.NOT_HELD)
-    assert _decisions(fourth) == expected
-    assert _journalled(fourth, journal.Entered) == [_READS]
+    assert _decisions(fifth) == expected
+    assert _built_and_left_out(fifth) == (['fixture-core::reads_data@debug'], libraries)
+    assert _journalled(fifth, journal.Entered) == [_READS]
 
-    fifth = fixture_project.verified(_RUST_ON, extra={'DF_FIXTURE_UNNAMED': 'set'})
-    assert _decisions(fifth) == {unit: (TestUnitDecision.RUN, DecisionReason.COMMAND_DIFFERS) for unit in _RUST_UNITS}
-    assert {unit.differed for unit in _units(fifth).values()} == {('DF_FIXTURE_UNNAMED',)}
+    sixth = fixture_project.verified(_RUST_ON, extra={'DF_FIXTURE_UNNAMED': 'set'})
+    assert _decisions(sixth) == {unit: (TestUnitDecision.RUN, DecisionReason.COMMAND_DIFFERS) for unit in _RUST_UNITS}
+    assert {unit.differed for unit in _units(sixth).values()} == {('DF_FIXTURE_UNNAMED',)}
+
+
+def _without_open(project: FixtureProject) -> None:
+    """Gives *project* a client that fails every open and is the real one for all else. It is no shell
+    script: a shell adds variables of its own to the launch."""
+    client = Path(project.client)
+    failing = client.with_name('client-without-open')
+    failing.write_text(
+        f'#!{sys.executable} -I\nimport os, sys\n'
+        f'sys.exit(1) if sys.argv[1] == "open" else os.execv({str(client)!r}, [{str(client)!r}, *sys.argv[1:]])\n')
+    failing.chmod(0o755)
+    project.client = str(failing)
+
+
+@pytest.mark.host
+def test_when_open_fails_after_programs_were_left_out_the_fixture_builds_and_runs_them_all(
+    fixture_project: FixtureProject,
+) -> None:
+    fixture_project.verified()
+    _without_open(fixture_project)
+    fixture_project.session(_RUST_ON)
+
+    verified = fixture_project.verify()
+
+    assert verified.returncode == 0, (verified.stdout, verified.stderr)
+    assert sorted(entry.program for entry in begin_answer(verified).left_out) == sorted(_RUST_PROGRAMS)
+    session_dir = fixture_project.sessions[-1]
+    assert _journalled(session_dir, journal.Entered) == sorted(_RUST_UNITS)
+    assert _built_and_left_out(session_dir) == ([], [])
+    assert {reason for _, reason in _decisions(session_dir).values()} == {DecisionReason.UNDECIDED}
 
 
 @pytest.mark.host

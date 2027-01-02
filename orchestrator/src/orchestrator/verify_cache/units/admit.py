@@ -4,8 +4,8 @@ R2, R3, A8.6, A8.8 row 9a): what a verify's complete session reports change in t
 admit_reports is that sequence. Each step runs over every report before the next starts: the subject
 of every divergence, of whatever kind and whether its class is in log or on, is evicted and pinned;
 the recordings the reports mark of no use to begin are marked; then each report's runs and builds are
-recorded citing the verify event and run, under the report's own host; last, the units whose
-recordings the reports bore out are noted held, which only a pinned unit keeps. The evictions come first, so a recording a diverged unit
+recorded citing the verify event and run, under the report's own host; last, the units and the
+programs whose recordings the reports bore out are noted held, which only a pinned one keeps. The evictions come first, so a recording a diverged unit
 brings is kept, under its pin. A unit's pass stands alone, so a red verify, or one with no verdict,
 still admits (R3). An incomplete report changes nothing. The private store's ``close``
 (df_verify_units.py) calls it alone.
@@ -69,4 +69,7 @@ async def admit_reports(
     diverged = {divergence.subject for divergence in divergences}
     await store.note_held(PinSubject.TEST_UNIT, {
         test_unit for report in complete for test_unit in report.held_units if test_unit not in diverged
+    })
+    await store.note_held(PinSubject.PROGRAM, {
+        program for report in complete for program in report.held_programs if program not in diverged
     })

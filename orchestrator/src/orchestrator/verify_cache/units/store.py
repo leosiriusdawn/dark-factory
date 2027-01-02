@@ -36,6 +36,7 @@ from orchestrator.verify_cache.recording import RECORDING_MAX_AGE
 from orchestrator.verify_cache.registry import in_transaction, read_only, registry_db_path
 from orchestrator.verify_cache.units import economics, economics_rows, state, state_rows
 from orchestrator.verify_cache.units.documents import (
+    BuildCitation,
     Citation,
     CitedBuild,
     CitedRun,
@@ -44,6 +45,7 @@ from orchestrator.verify_cache.units.documents import (
     DivergenceKind,
     RecordedBuild,
     RecordedRun,
+    ReplayCitation,
     SessionRecordings,
     TestUnitClass,
 )
@@ -184,6 +186,10 @@ class BuildRecording:
     def __post_init__(self) -> None:
         _require_admitted(f'build recording {self.build_id}', self.build_id, self.host, self.evidence_event_id,
                           self.run_id, self.recorded_at)
+
+    @property
+    def citation(self) -> BuildCitation:
+        return BuildCitation(self.build_id, self.evidence_event_id)
 
 
 def _require_provenance(where: str, host: str, evidence_event_id: int, run_id: str, recorded_at: datetime) -> None:
@@ -460,9 +466,9 @@ class TestUnitStore:
         """Forget the notice *notice_id*, which has been filed."""
         await self._call(lambda conn: state_rows.remove_notice(conn, notice_id))
 
-    async def backed(self, citations: Iterable[Citation]) -> frozenset[Citation]:
-        """Those of *citations* that name a live recording by both its id and its verify event (R2),
-        in one read; reads only, so a missing file or table backs none and no citation opens no store."""
+    async def backed(self, citations: Iterable[ReplayCitation]) -> frozenset[ReplayCitation]:
+        """Those of *citations* that name a live recording, or a live build recording, by both its id and its
+        verify event (R2), in one read; reads only, so a missing file or table backs none and no citation opens no store."""
         cited = tuple(dict.fromkeys(citations))
         if not cited:
             return frozenset()
@@ -487,7 +493,7 @@ class TestUnitStore:
             return SessionRecordings((), ())
         return read_only(self._db_path, self._busy_timeout_ms, lambda conn: _snapshot(conn, cutoff))
 
-    def _backed(self, citations: tuple[Citation, ...], cutoff: datetime) -> frozenset[Citation]:
+    def _backed(self, citations: tuple[ReplayCitation, ...], cutoff: datetime) -> frozenset[ReplayCitation]:
         if not self._db_path.exists():
             return frozenset()
         return read_only(self._db_path, self._busy_timeout_ms, lambda conn: _backed(conn, citations, cutoff))
@@ -652,20 +658,32 @@ def _recordings(
     return MappingProxyType({unit: tuple(found[unit]) for unit in test_units if unit in found})
 
 
-def _backed(conn: sqlite3.Connection, citations: tuple[Citation, ...], cutoff: datetime) -> frozenset[Citation]:
-    tables = {name for (name,) in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
-    if 'test_unit_recordings' not in tables:
-        return frozenset()
-    live: set[Citation] = set()
-    for chunk in _chunks(tuple(dict.fromkeys(citation.recording_id for citation in citations))):
-        live.update(
-            Citation(recording_id, evidence_event_id) for recording_id, evidence_event_id in conn.execute(
-                f'SELECT recording_id, evidence_event_id FROM test_unit_recordings WHERE recording_id IN '
-                f'({_placeholders(chunk)}) AND julianday(ran_at) >= julianday(?)',
-                (*chunk, cutoff.isoformat()),
-            )
+def _backed(
+    conn: sqlite3.Connection, citations: tuple[ReplayCitation, ...], cutoff: datetime,
+) -> frozenset[ReplayCitation]:
+    runs = [cited.recording_id for cited in citations if isinstance(cited, Citation)]
+    builds = [cited.build_id for cited in citations if isinstance(cited, BuildCitation)]
+    live = {
+        *(Citation(*row) for row in _live_rows(conn, PinSubject.TEST_UNIT, runs, cutoff)),
+        *(BuildCitation(*row) for row in _live_rows(conn, PinSubject.PROGRAM, builds, cutoff)),
+    }
+    return frozenset(cited for cited in citations if cited in live)
+
+
+def _live_rows(
+    conn: sqlite3.Connection, subject_kind: PinSubject, row_ids: Iterable[int], cutoff: datetime,
+) -> Iterator[tuple[int, int]]:
+    """The id and verify event of each of *row_ids* that is a live recording of a *subject_kind*; none in a
+    registry without their table."""
+    where = _RECORDED_IN[subject_kind]
+    if conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", (where.table,)).fetchone() is None:
+        return
+    for chunk in _chunks(tuple(dict.fromkeys(row_ids))):
+        yield from conn.execute(
+            f'SELECT {where.row_id}, evidence_event_id FROM {where.table} WHERE {where.row_id} IN '
+            f'({_placeholders(chunk)}) AND julianday({where.made_at}) >= julianday(?)',
+            (*chunk, cutoff.isoformat()),
         )
-    return frozenset(citation for citation in citations if citation in live)
 
 
 def _test_unit_recording(row: tuple[Any, ...], contents: _ContentsReader) -> TestUnitRecording:
@@ -790,17 +808,18 @@ def _build_recording(row: tuple[Any, ...], contents: _ContentsReader) -> BuildRe
 
 
 class _RecordedIn(NamedTuple):
-    """Where the recordings of one kind of pinned subject are: the table, the column naming the
-    subject, and the column of the instant they were made at."""
+    """Where the recordings of one kind of pinned subject are: the table, the column of their ids, the
+    column naming the subject, and the column of the instant they were made at."""
 
     table: str
+    row_id: str
     subject: str
     made_at: str
 
 
 _RECORDED_IN: Final[Mapping[PinSubject, _RecordedIn]] = MappingProxyType({
-    PinSubject.TEST_UNIT: _RecordedIn('test_unit_recordings', 'test_unit', 'ran_at'),
-    PinSubject.PROGRAM: _RecordedIn('test_unit_builds', 'program', 'built_at'),
+    PinSubject.TEST_UNIT: _RecordedIn('test_unit_recordings', 'recording_id', 'test_unit', 'ran_at'),
+    PinSubject.PROGRAM: _RecordedIn('test_unit_builds', 'build_id', 'program', 'built_at'),
 })
 
 

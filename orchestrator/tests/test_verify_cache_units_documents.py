@@ -151,7 +151,8 @@ def _report(**changes: Any) -> dict[str, Any]:
         'host': 'runner-1',
         'ending': 'closed',
         'built': [{'program': _PROGRAM, 'tests': ['free_vibration::cantilever']}],
-        'left_out': [{'program': 'reify-core::lib@debug', 'tests': ['parse::empty']}],
+        'left_out': [{'program': 'reify-core::lib@debug', 'tests': ['parse::empty'],
+                      'cites': {'build_id': 9, 'evidence_event_id': 71}}],
         'units': [
             _unit_report(),
             _unit_report(test_unit='scripts/check.sh', **{'class': 'infra'}, decision='run', reason='no_recording',
@@ -161,6 +162,7 @@ def _report(**changes: Any) -> dict[str, Any]:
         'parts': _parts(),
         'recordings': [_recorded_run()],
         'builds': [_recorded_build()],
+        'checked_builds': [_PROGRAM],
         'not_recorded': {'live': 2},
         'divergences': [],
         'drawn': ['reify-core::lib@debug'],
@@ -528,6 +530,43 @@ class TestReport:
     def test_a_wrong_build_names_a_program(self):
         _refused(docs.load_report, _report(divergences=[_divergence('wrong_build')]), _UNIT)
 
+    def test_a_wrong_build_carries_what_came_out_of_both_builds(self):
+        outcomes = {'recorded': {'identity': 'identity-1', 'tests': ['beam::a', 'beam::b']},
+                    'built': {'identity': 'identity-2', 'tests': ['beam::a']}}
+
+        report = docs.load_report(_text(_report(divergences=[{**_divergence('wrong_build', _PROGRAM), 'outcomes': outcomes}])))
+
+        [found] = report.divergences
+        assert found.outcomes == docs.OutcomesDiffer(
+            docs.BuildOutcome('identity-1', frozenset({'beam::b', 'beam::a'})),
+            docs.BuildOutcome('identity-2', frozenset({'beam::a'})),
+        )
+        assert docs.load_report(docs.dump_report(report)) == report
+
+    def test_only_a_wrong_build_carries_the_outcomes_of_builds_and_they_differ(self):
+        one = {'identity': 'identity-1', 'tests': ['beam::a']}
+        other = {'identity': 'identity-2', 'tests': ['beam::a']}
+
+        _refused(docs.load_report, _report(
+            divergences=[{**_divergence('missed_input'), 'outcomes': {'recorded': one, 'built': other}}]), 'missed_input')
+        _refused(docs.load_report, _report(
+            divergences=[{**_divergence('wrong_build', _PROGRAM), 'outcomes': {'recorded': one, 'built': one}}]), 'outcomes')
+
+    def test_a_program_left_out_cites_the_build_recording_it_was_left_out_on(self):
+        report = docs.load_report(_text(_report()))
+
+        assert report.left_out == (
+            docs.LeftOutProgram('reify-core::lib@debug', ('parse::empty',), docs.BuildCitation(9, 71)),)
+        _refused(docs.load_report, _report(left_out=[{'program': 'reify-core::lib@debug', 'tests': []}]), 'left_out', 'cites')
+
+    def test_a_program_whose_build_was_checked_was_built(self):
+        _refused(docs.load_report, _report(checked_builds=['reify-core::lib@debug']), 'checked_builds', 'reify-core::lib@debug')
+
+    def test_a_held_program_is_a_checked_one_that_no_wrong_build_names(self):
+        assert docs.load_report(_text(_report())).held_programs == {_PROGRAM}
+        wrong = _report(divergences=[_divergence('wrong_build', _PROGRAM)])
+        assert docs.load_report(_text(wrong)).held_programs == frozenset()
+
     def test_a_divergence_carries_what_the_recording_and_the_run_observed_and_how_the_later_runs_ended(self):
         recorded = _recorded_run()
         unmatched = parts.ObservationSet((parts.Observation(parts.ObservationKind.FILE, '/etc/hosts', 'sha256:bb'),))
@@ -717,6 +756,13 @@ class TestRecordings:
         assert [recordings.cited_run(recording_id) for recording_id in (1, 2, 3)] == list(recordings.runs)
         assert recordings.cited_run(4) is None
 
+    def test_a_build_is_found_by_its_id(self):
+        recordings = docs.load_recordings(_text(_recordings()))
+
+        assert recordings.cited_build(9) == recordings.builds[0]
+        assert recordings.builds[0].cites == docs.BuildCitation(9, 71)
+        assert recordings.cited_build(1) is None
+
     def test_runs_of_reads_the_index_made_once_and_never_walks_the_runs_again(self):
         loaded = docs.load_recordings(_text(_recordings()))
         walked = _WalkCounted(loaded.runs)
@@ -758,6 +804,7 @@ def _pass(**changes: Any) -> dict[str, Any]:
     raw: dict[str, Any] = {
         'schema': docs.PASS_SCHEMA, 'class': 'rust', 'parts': _parts(), 'launch': 0,
         'programs': [program, {**program, 'program': 'reify-core::lib@debug', 'identity': None, 'build': None}],
+        'checked_builds': [_PROGRAM], 'divergences': [_divergence('wrong_build', _PROGRAM)],
     }
     raw.update(changes)
     return raw
@@ -769,6 +816,8 @@ class TestThePass:
 
         assert docs.load_pass(docs.dump_pass(saved)) == saved
         assert [program.identity for program in saved.programs] == ['identity-1', None]
+        assert saved.checked_builds == (_PROGRAM,)
+        assert [(found.kind, found.subject) for found in saved.divergences] == [(docs.DivergenceKind.WRONG_BUILD, _PROGRAM)]
 
     def test_a_mistyped_field_is_refused_as_a_document_naming_it(self):
         programs = _pass()['programs']
@@ -874,6 +923,15 @@ class TestEachRepeatedPartIsWrittenOnce:
         _refused(docs.load_report, _report(parts=held), 'report.parts.variables[0]')
         _refused(docs.load_recordings, _recordings(parts=held), 'recordings.parts.variables[0]')
         _refused(docs.load_pass, _pass(parts=held), 'pass.parts.variables[0]')
+
+
+class TestTheOutcomeOfABuild:
+    def test_it_is_the_content_and_the_tests_in_no_order(self):
+        made = build()
+
+        assert replace(made, tests=made.tests[::-1]).outcome == made.outcome
+        assert replace(made, tests=made.tests[:1]).outcome != made.outcome
+        assert replace(made, identity='identity-2').outcome != made.outcome
 
 
 class TestTheTreeObservation:

@@ -4,10 +4,11 @@
 The journal is JSON lines, one record per line, its kind under the key ``record``. Every append is a
 single O_APPEND write of one whole line, so concurrent writers never interleave and a reader that
 meets a partial last line (a writer killed mid-write) stops before it. Python appends FirstUse
-records, an Opened record for each pass ``open`` decides, a LaterRunGranted for each later run of a
-failed unit it grants, and Fault records for faults it meets
-itself; the C client df_verify_units_client.c writes Preparing, Entered, Ended, Replayed, LaterRunEnded
-and Fault records in this same format, with the same append discipline. The host tests in
+records, a Begun record for what ``begin`` hands on of a pass, an Opened record for each pass
+``open`` decides, a LaterRunGranted for each later run of a failed unit it grants, and Fault records
+for faults it meets itself; the C client df_verify_units_client.c writes Preparing, Entered, Ended,
+Replayed, LaterRunEnded and Fault records in this same format, with the same append discipline. The
+host tests in
 tests/scripts/test_df_verify_units_run.py and test_df_verify_units_later_runs.py pin that agreement.
 Both writers put the record key first, by which later_run_records passes over a line of another kind
 without parsing it. read_lines keeps a complete
@@ -44,6 +45,8 @@ COLLECTOR_STOP: Final = 'collector.stop'
 COLLECTOR_STATE: Final = 'collector.json'
 DRAIN_REQUEST: Final = 'drain.request'
 DRAIN_DONE: Final = 'drain.done'
+#: What begin handed on of each pass (leave_out.py), each document named as its Begun record says.
+BEGUN_DIR: Final = 'begun'
 #: open's saved pass documents, each named as its Opened record says.
 PASSES_DIR: Final = 'passes'
 #: One directory per decided unit, named by its key: Python's decision, and for a held unit the
@@ -269,6 +272,26 @@ class Fault:
 
 
 @dataclass(frozen=True)
+class Begun:
+    """What ``begin`` handed on of a pass before it answered, by its document's name under BEGUN_DIR."""
+
+    kind: ClassVar[str] = 'begun'
+    keys: ClassVar[frozenset[str]] = frozenset({'document'})
+
+    document: str
+
+    def __post_init__(self) -> None:
+        _require_plain_name('begun.document', self.document)
+
+    def to_wire(self) -> dict[str, Any]:
+        return {_RECORD_KEY: self.kind, 'document': self.document}
+
+    @classmethod
+    def from_wire(cls, fields: Mapping[str, object]) -> Begun:
+        return cls(_text(fields, 'document', cls.kind))
+
+
+@dataclass(frozen=True)
 class Opened:
     """A pass ``open`` decided: the instant, its document's name under PASSES_DIR, and the absolute
     path of each program the pass built."""
@@ -409,10 +432,12 @@ class LaterRunEnded:
 
 
 LaterRun: TypeAlias = LaterRunGranted | LaterRunEnded
-Record: TypeAlias = FirstUse | Preparing | Entered | Ended | Fault | Opened | Replayed | LaterRun
+Record: TypeAlias = FirstUse | Preparing | Entered | Ended | Fault | Begun | Opened | Replayed | LaterRun
 _KINDS: Final[Mapping[str, type[Record]]] = {
     record.kind: record
-    for record in (FirstUse, Preparing, Entered, Ended, Fault, Opened, Replayed, LaterRunGranted, LaterRunEnded)
+    for record in (
+        FirstUse, Preparing, Entered, Ended, Fault, Begun, Opened, Replayed, LaterRunGranted, LaterRunEnded,
+    )
 }
 
 
@@ -500,6 +525,11 @@ def read_journal(session_dir: Path, offset: int = 0) -> tuple[tuple[Record, ...]
     return tuple(records), after
 
 
+def readable_records(session_dir: Path) -> tuple[Record, ...]:
+    """Every record of the session's journal, in order; a line that is no record is passed over."""
+    return tuple(line.record for line in read_lines(session_dir)[0] if not isinstance(line.record, JournalError))
+
+
 def later_run_records(session_dir: Path) -> tuple[LaterRun, ...]:
     """The records of the session's later runs, in order; a line that is no record is passed over. Each
     failed unit asks for its runs one call at a time, and the journal of one pass can hold tens of
@@ -529,12 +559,22 @@ def units_given_up(records: Sequence[Record]) -> tuple[str, ...]:
     return tuple(dict.fromkeys(unit for unit in waited if unit not in came))
 
 
+def units_entered_or_replayed(records: Sequence[Record]) -> frozenset[str]:
+    """Each unit the client entered or replayed."""
+    return frozenset(record.test_unit for record in records if isinstance(record, (Entered, Replayed)))
+
+
 def units_fell_back(records: Sequence[Record]) -> tuple[str, ...]:
     """Each unit whose every `run` met a fault before the client entered or replayed it and so started the
     test itself, untraced (R1): named by a fault and by no Entered or Replayed record."""
-    begun = {record.test_unit for record in records if isinstance(record, (Entered, Replayed))}
+    begun = units_entered_or_replayed(records)
     faulted = (record.test_unit for record in records if isinstance(record, Fault) and record.test_unit is not None)
     return tuple(dict.fromkeys(unit for unit in faulted if unit not in begun))
+
+
+def units_started(records: Sequence[Record]) -> frozenset[str]:
+    """Each unit that has its result from a `run` of this session: entered, replayed or fallen back."""
+    return units_entered_or_replayed(records) | frozenset(units_fell_back(records))
 
 
 def _record(line: bytes, offset: int, path: Path) -> Record | JournalError:

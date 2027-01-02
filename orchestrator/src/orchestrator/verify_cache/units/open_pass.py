@@ -6,8 +6,15 @@ reads every program's content identity, several at a time since their content is
 reads, records each built program (build_recording.py), unless the session does not list the pass's
 class, and the session's launch (launch.py), decides each unit <program>$<test> (decide.py) with its
 program's identity as its code, saves the pass document under PASSES_DIR, journals Opened naming it
-and the programs' absolute paths, and
-answers that every program is built: a program built although begin left it out counts as built.
+and the programs' absolute paths, and answers.
+
+Every program of its document was built, and is built in its answer, whatever begin had answered. Left
+out are those begin left out that are not in it and that the project has not run since, as it does after
+an open that failed (leave_out.py). The absences their units rely on in places a verify can write are
+asked again, since the build may have ended one. What came out of each build is compared with the
+recordings that held when begin asked. What either finds goes with the pass document into the session's
+report. An open that cannot read what begin handed on fails, and the project then builds and runs
+everything.
 
 The project treats a begin or open that has not answered within CALL_DEADLINE_SECONDS as late, and
 builds and runs everything (A8.12 item 4, decided by leaf C2).
@@ -27,7 +34,14 @@ from typing import Final
 from df_child_trace import NotTracing, Tracer
 from shared.safe_io import atomic_write_text
 
-from orchestrator.verify_cache.units import client_setup, collector, decide, journal
+from orchestrator.verify_cache.units import (
+    client_setup,
+    collector,
+    decide,
+    divergence,
+    journal,
+    leave_out,
+)
 from orchestrator.verify_cache.units.build_recording import record_build
 from orchestrator.verify_cache.units.client_setup import CanaryRun
 from orchestrator.verify_cache.units.content_identity import ElfError
@@ -38,6 +52,7 @@ from orchestrator.verify_cache.units.documents import (
     Policy,
     ProgramEntry,
     ProgramsCall,
+    ProgramTests,
     SavedPass,
     SavedProgram,
     Session,
@@ -75,14 +90,17 @@ class Seams:
 
 
 def open_pass(session_dir: Path, programs_path: Path, policy_path: Path, seams: Seams) -> BuildAnswer:
-    """Decides every unit of the pass *programs_path* describes and answers its build. A document,
-    policy or file that cannot be read raises before any decision is written."""
+    """Decides every unit of the pass *programs_path* describes, and answers what was built and what was
+    left out. A document, policy or file that cannot be read raises before any decision is written."""
     programs = load_programs(programs_path.read_bytes(), ProgramsCall.OPEN)
     conf = client_setup.prepare(
         session_dir, policy_path, shim=seams.shim, probe=seams.probe, spawn_collector=seams.spawn_collector,
         host=seams.host, clock=seams.clock, top_level=seams.top_level, canary=seams.canary,
     )
     session = load_session((session_dir / journal.SESSION_FILE).read_bytes())
+    recordings = decide.session_recordings(session)
+    records = journal.readable_records(session_dir)
+    begun = leave_out.handed_on(session_dir, records, recordings)
     policy = load_policy(Path(os.path.join(os.getcwd(), policy_path)).read_text())
     checkout = collector.checkout_from_conf(session_dir, conf.name)
     asker = seams.make_asker(checkout.object_format)
@@ -91,15 +109,24 @@ def open_pass(session_dir: Path, programs_path: Path, policy_path: Path, seams: 
     paths = tuple(_path_of(entry, moment) for entry in programs.programs)
     with ThreadPoolExecutor(IO_THREADS) as pool:
         identities = tuple(pool.map(lambda path: _identity(asker, path), paths))
+        built = tuple(
+            _saved(entry, path, identity, programs.unit_class, moment, session, policy, now)
+            for entry, path, identity in zip(programs.programs, paths, identities, strict=True)
+        )
+        left_out = leave_out.stays_left_out(
+            begun.since_open, built=frozenset(program.program for program in built),
+            started=journal.units_started(records),
+        )
+        gone = leave_out.with_changed_answers(left_out, lambda _conf: moment.ask_stored, leave_out.ABSENCES)
+        compared = leave_out.compare_builds(begun.every, programs.unit_class, zip(programs.programs, built, strict=True))
         saved = SavedPass(
             programs.unit_class,
             recorded_launch(programs.launch, moment, process_start_now(
                 policy, os.environ, dispatcher_variables=session.dispatcher_variables,
             )),
-            tuple(_saved(entry, path, identity, programs.unit_class, moment, session, policy, now)
-                  for entry, path, identity in zip(programs.programs, paths, identities, strict=True)),
+            built, compared.checked, (*compared.wrong, *(divergence.of_replay(run) for run in gone)),
         )
-        decisions = _decisions(saved, session, decide.session_recordings(session), decide.Changes(moment.ask_stored))
+        decisions = _decisions(saved, session, recordings, decide.Changes(moment.ask_stored))
         for _written in pool.map(lambda decided: decide.write_decision(session_dir, decided), decisions):
             pass
     pass_name = f'{secrets.token_hex(8)}.json'
@@ -107,7 +134,10 @@ def open_pass(session_dir: Path, programs_path: Path, policy_path: Path, seams: 
     passes.mkdir(exist_ok=True)
     atomic_write_text(passes / pass_name, dump_pass(saved))
     journal.append(session_dir, journal.Opened(now, pass_name, tuple(program.path for program in saved.programs)))
-    return BuildAnswer(tuple(program.program for program in saved.programs), (), ())
+    return BuildAnswer(
+        tuple(program.program for program in built),
+        tuple(ProgramTests(program.program, program.build.build.tests) for program in left_out), (),
+    )
 
 
 def _built(entry: ProgramEntry) -> BuiltProgram:

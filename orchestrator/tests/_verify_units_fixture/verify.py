@@ -3,9 +3,11 @@
 Without $DF_VERIFY_UNITS it runs the workspace's tests with ``cargo nextest run`` and exits with its
 status. In a test-unit cache session (plans/verify-result-cache-prd-a8-recorded-runs.md A8.4 The
 calls) it makes the calls a project makes: it asks ``begin`` which programs to build and writes its
-answer on stderr, builds the tests, lists them, tells ``open`` the pass, runs each test as nextest
-would start it under ``$DF_VERIFY_UNITS run``, and always calls ``close``. Its one ``cargo build``
-builds every program together whatever begin answered, which A8.4 allows: open counts each as built.
+answer on stderr, builds and lists those, tells ``open`` what was built, runs each test of it as nextest
+would start it under ``$DF_VERIFY_UNITS run``, and always calls ``close``. It builds the workspace's
+libraries together, so one that begin left out may be built with another, which A8.4 allows: open
+counts it as built. When begin gives no answer, or open gives none after programs were left out, it
+builds and runs everything (R1).
 
 It uses the standard library only, as a project's own verify would: it knows the calls, not the
 cache's code.
@@ -18,6 +20,7 @@ import os
 import subprocess
 import sys
 import tempfile
+from collections.abc import Iterable
 from pathlib import Path
 
 CHECKOUT = Path(__file__).resolve().parent
@@ -25,6 +28,8 @@ POLICY = CHECKOUT / 'policy.toml'
 BUILD_PASS = 'debug'
 #: The nextest filter every verify runs: none, so every test.
 STANDING_FILTER: tuple[str, ...] = ()
+#: The cargo options that select every test program.
+EVERY_TARGET = ['--tests']
 #: How long begin or open may take before every unit just runs: units/open_pass.py::CALL_DEADLINE_SECONDS.
 CALL_DEADLINE_SECONDS = 120
 #: What this verify writes on stderr before begin's answer.
@@ -39,30 +44,47 @@ def main() -> int:
         return subprocess.run(['cargo', 'nextest', 'run', '--locked', *STANDING_FILTER], cwd=CHECKOUT).returncode
     try:
         return _verify_in_session(client)
+    except subprocess.CalledProcessError as failed:
+        sys.stderr.write(failed.stderr or '')
+        return failed.returncode
     finally:
         subprocess.run([client, 'close'], cwd=CHECKOUT)
 
 
 def _verify_in_session(client: str) -> int:
+    targets, left_out = EVERY_TARGET, []
     answer = _call(client, 'begin', _begin_document())
     if answer is not None:
         print(f'{BEGIN_ANSWERED}{answer.strip()}', file=sys.stderr)
-    built = subprocess.run(['cargo', 'build', '--tests', '--locked'], cwd=CHECKOUT)
-    if built.returncode != 0:
-        return built.returncode
-    listed = subprocess.run(
-        ['cargo', 'nextest', 'list', '--locked', '--message-format', 'json', *STANDING_FILTER],
-        cwd=CHECKOUT, capture_output=True, text=True,
-    )
-    if listed.returncode != 0:
-        sys.stderr.write(listed.stderr)
-        return listed.returncode
-    suites = json.loads(listed.stdout)['rust-suites'].values()
-    _call(client, 'open', _programs_document(suites))
+        begun = json.loads(answer)
+        targets, left_out = _targets(begun['build']), begun['left_out']
+    suites = _built(targets)
+    if _call(client, 'open', _programs_document(suites)) is None and left_out:
+        suites = _built(EVERY_TARGET)
     failed = [unit for suite in suites for unit in _matching_tests(suite) if not _ran(client, suite, unit)]
     for test in failed:
         print(f'verify.py: {test} failed', file=sys.stderr)
     return 1 if failed else 0
+
+
+def _targets(programs: Iterable[str]) -> list[str]:
+    """The cargo options that select *programs*: every library of the workspace for a library's, and for an
+    integration test's that test."""
+    tests = [program.removesuffix(f'@{BUILD_PASS}').partition('::')[2] for program in programs]
+    return [*(['--lib'] if '' in tests else []), *(option for test in tests if test for option in ('--test', test))]
+
+
+def _built(targets: list[str]) -> list:
+    """Builds the test programs *targets* select in the workspace, and gives nextest's listing of each;
+    nothing for no target."""
+    if not targets:
+        return []
+    subprocess.run(['cargo', 'test', '--no-run', '--locked', '--workspace', *targets], cwd=CHECKOUT, check=True)
+    listed = subprocess.run(
+        ['cargo', 'nextest', 'list', '--locked', '--workspace', *targets, '--message-format', 'json', *STANDING_FILTER],
+        cwd=CHECKOUT, capture_output=True, text=True, check=True,
+    )
+    return list(json.loads(listed.stdout)['rust-suites'].values())
 
 
 def _begin_document() -> dict:

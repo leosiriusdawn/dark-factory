@@ -1,5 +1,6 @@
 """What is kept of a divergence for the agent that fixes it (plans/verify-result-cache-prd-a8-recorded-runs.md
-A8.6 step 3): what its recording and its run observed, and how the later runs ended.
+A8.6 step 3): what its recording and its run observed, and how the later runs ended; for a wrong build
+what came out of the recorded build and of this one, and the inputs of both.
 
 A divergence evicts its recording at once and its session's directory goes with the verify, so the
 evidence is written before the pin and outlives both: a filing that is tried again still carries it.
@@ -22,6 +23,7 @@ from orchestrator.verify_cache.units.documents import (
     Divergence,
     DivergenceKind,
     LaterRunOutcome,
+    OutcomesDiffer,
     TestUnitClass,
     loaded,
 )
@@ -56,6 +58,8 @@ class Evidence:
             'recorded': _lines(divergence.recorded_observations),
             'ran': _lines(divergence.run_observations),
         }
+        if divergence.outcomes is not None:
+            fields['outcomes'] = canonical_json(divergence.outcomes.to_wire())
         return '{\n' + ',\n'.join(f'"{name}": {text}' for name, text in fields.items()) + '\n}\n'
 
     @classmethod
@@ -64,14 +68,14 @@ class Evidence:
 
     @classmethod
     def _from_wire(cls, raw: object) -> Evidence:
-        fields = Fields(raw, 'divergence', _KEYS)
+        fields = Fields(raw, 'divergence', _KEYS, ('outcomes',))
         if (schema := fields.text('schema')) != SCHEMA:
             raise ValueError(f'{fields.at("schema")} is {schema!r}, expected {SCHEMA!r}')
         later_runs = fields.objects('later_runs', lambda raw, where: member(LaterRunOutcome, str(raw), where))
         return cls(
             Divergence(
                 fields.choice('kind', DivergenceKind), fields.text('subject'), fields.choice('class', TestUnitClass),
-                _observations(fields, 'recorded'), _observations(fields, 'ran'), later_runs,
+                _observations(fields, 'recorded'), _observations(fields, 'ran'), later_runs, OutcomesDiffer.of(fields),
             ),
             fields.instant('at'),
         )
@@ -146,9 +150,23 @@ def _told(evidence: Evidence) -> str:
         else f'Its recording observed {len(recorded)} things.',
         'There is no run to compare with it.' if ran is None else f'The run observed {len(ran)} things.',
     ]
+    if divergence.outcomes is not None:
+        lines += [*_outcomes(divergence.outcomes), 'What the two sides observed are the inputs of the two builds.']
     if recorded is not None and ran is not None:
         lines += _differences(recorded, ran)
     return '\n'.join(lines)
+
+
+def _outcomes(outcomes: OutcomesDiffer) -> list[str]:
+    """How what came out of a build differs from what its recording says."""
+    recorded, built = outcomes.recorded, outcomes.built
+    content = (f'Its content came out as recorded, `{built.identity}`.' if recorded.identity == built.identity
+               else f'Its content is `{recorded.identity}` in the recording and came out as `{built.identity}`.')
+    return [
+        content,
+        *_listed('Only the recording lists the tests', [f'`{test}`' for test in sorted(recorded.tests - built.tests)]),
+        *_listed('Only the build lists the tests', [f'`{test}`' for test in sorted(built.tests - recorded.tests)]),
+    ]
 
 
 def _differences(recorded: ObservationSet, ran: ObservationSet) -> list[str]:

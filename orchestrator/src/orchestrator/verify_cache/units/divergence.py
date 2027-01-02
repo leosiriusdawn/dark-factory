@@ -6,9 +6,13 @@ the recording it held, and how its later runs ended (later_runs.py):
 - unstable result: it failed, and two later runs passed: the test itself is unstable;
 - unclassified: it failed, and the later runs did not settle it;
 - unstable observations: it passed, but read the content of a file its recording has no content of;
-- shared path: it replayed, and an answer about a place verifies can write had changed by the end.
+- shared path: it replayed, or its program was left out, and an answer about a place verifies can write
+  had changed by the end.
 
-The sixth kind, a wrong build, is found by comparing a build with its recording, which leaf G does.
+The sixth kind is of a program, not of a unit, and read from its build (leave_out.py says which are
+compared):
+
+- wrong build: a build recording held, the program was built anyway, and its content or tests differed.
 
 A kind is a working label, not a proof: a random test can fail three times. So each divergence keeps
 the evidence it was read from beside it (INV-2), and nothing here changes a verdict: the unit's first
@@ -16,14 +20,18 @@ failure is its result.
 """
 from __future__ import annotations
 
+from collections.abc import Iterable
 from functools import lru_cache
 from typing import Final
 
 from orchestrator.verify_cache.units.collector import CollectedUnit
 from orchestrator.verify_cache.units.documents import (
+    BuildOutcome,
     Divergence,
     DivergenceKind,
     LaterRunOutcome,
+    OutcomesDiffer,
+    RecordedBuild,
     RecordedRun,
     TestUnitEnding,
 )
@@ -66,6 +74,20 @@ def after_first_attempt(
 def of_replay(held: RecordedRun) -> Divergence:
     """The divergence of a unit that replayed *held*, a shared answer of which had changed by the end."""
     return Divergence(DivergenceKind.SHARED_PATH, held.test_unit, held.unit_class, held.observations, None)
+
+
+def after_build(
+    outcome: BuildOutcome, inputs: ObservationSet | None, held: Iterable[RecordedBuild],
+) -> Divergence | None:
+    """What a build that came out as *outcome*, of *inputs* (None: not given), shows about the recordings
+    of it that *held*: the first of them it differs from is the evidence. None when it bore them all out."""
+    differing = next((recorded for recorded in held if recorded.outcome != outcome), None)
+    if differing is None:
+        return None
+    return Divergence(
+        DivergenceKind.WRONG_BUILD, differing.program, differing.unit_class, differing.inputs, inputs,
+        outcomes=OutcomesDiffer(differing.outcome, outcome),
+    )
 
 
 def content_not_named(recorded: ObservationSet, ran: ObservationSet) -> tuple[Observation, ...]:

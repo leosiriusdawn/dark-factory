@@ -76,13 +76,13 @@ def report(
     *, host: str = 'runner-1', units: tuple[docs.TestUnitReport, ...] = (),
     recordings: tuple[docs.RecordedRun, ...] = (), builds: tuple[docs.RecordedBuild, ...] = (),
     divergences: tuple[docs.Divergence, ...] = (), built: tuple[docs.ProgramTests, ...] = (),
-    left_out: tuple[docs.ProgramTests, ...] = (), not_recorded: Mapping[docs.NotRecordedReason, int] | None = None,
-    canary: docs.CanaryState = docs.CanaryState.NOT_DUE, complete: bool = True,
+    left_out: tuple[docs.LeftOutProgram, ...] = (), not_recorded: Mapping[docs.NotRecordedReason, int] | None = None,
+    checked_builds: tuple[str, ...] = (), canary: docs.CanaryState = docs.CanaryState.NOT_DUE, complete: bool = True,
 ) -> docs.SessionReport:
     """A closed session's report; complete unless said otherwise."""
     return docs.SessionReport(
         host=host, ending=docs.SessionEnding.CLOSED, built=built, left_out=left_out, units=units,
-        recordings=recordings, builds=builds, not_recorded=dict(not_recorded or {}), divergences=divergences,
+        recordings=recordings, builds=builds, checked_builds=checked_builds, not_recorded=dict(not_recorded or {}), divergences=divergences,
         drawn=(), canary=canary, complete=complete,
     )
 

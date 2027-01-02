@@ -21,8 +21,9 @@ a kill that took the collector too, deletes the units' temporary directories its
 how the session ended (verify_record.LegSession) with the faults it journalled, since leaving the
 session removes its directory. A session that cannot be ended or read back is unreported, with what
 could be read of it, and never fails its command. The access's settle then gives the verify's record
-its no-verdict: R1 from the sessions alone, else R2, every replay's citation backed by the store in
-one read, and none of a session that is not trusted because its host's canary failed (state.py).
+its no-verdict: R1 from the sessions alone, else R2, every citation of a replay and of a program left
+out backed by the store in one read, and none of a session that is not trusted because its host's
+canary failed (state.py).
 Once the verify's event is emitted, the access's admit admits what it brought (admit.py), one verify
 at a time, files what the loop has to tell (notices.py), and asks for its divergences to be filed
 (filing.py) in the background.
@@ -565,7 +566,8 @@ class TestUnitsAccess:
 
     async def settle(self, record: TestUnitsRecord, *, passed: bool) -> TestUnitsRecord:
         """*record* with its no-verdict: R1's for a verify that *passed* or not, else R2's when a
-        replay's citation names no live recording, or a session that replayed is not trusted. A store
+        citation of a replay or of a program left out names no live recording, or a session that rests on
+        them is not trusted. A store
         that cannot be read backs nothing."""
         no_verdict = record.no_verdict_for(passed)
         if no_verdict is not None or not record.rests_on_replays:
