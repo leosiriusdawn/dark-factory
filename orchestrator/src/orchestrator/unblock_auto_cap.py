@@ -9,7 +9,9 @@ them the most was 7 investigations in a day and USD 5.15 in a lifetime.
 
 What stops the loop is a latch in the task's metadata, not the trip's
 escalation being open: the L1 watcher closes a stranded-blocked L1 within
-minutes as stale, and the loop would resume.
+minutes as stale, and the loop would resume. So only a human or an L2
+resolution releases the latch, and a release starts both counts afresh: a
+lifetime sum never falls, so without that the next block would trip again.
 
 The cap stops agent spend, not dispatch churn: the task may keep re-blocking
 (task 4082). Each refusal is one ``phase_skipped`` row, which keeps that loop
@@ -18,6 +20,7 @@ countable in runs.db. An investigation already running is never touched.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from collections.abc import Mapping
 from dataclasses import asdict, dataclass, fields, replace
@@ -25,6 +28,7 @@ from datetime import datetime, timedelta
 from typing import TYPE_CHECKING, Any, Final, Protocol
 
 from escalation.categories import EscalationCategory
+from escalation.classify import ATTENDED_SEAT, HUMAN_RULED, SeatTier, resolver_tier
 from escalation.filing import (
     EscalationDraft,
     EscalationFiler,
@@ -33,14 +37,17 @@ from escalation.filing import (
     ReservedId,
     TaskSubject,
 )
+from escalation.models import EscalationStatus
 from shared.roles import RoleName
 from shared.task_metadata_wire import MetadataMode
+from shared.transcript_fields import aware_timestamp
 
 from orchestrator.event_store import EventType
 from orchestrator.triage_text import clip_cause, clip_summary
 from orchestrator.workflow_types import WorkflowState
 
 if TYPE_CHECKING:
+    from escalation.models import Escalation
     from escalation.queue import EscalationQueue
     from shared.cost_store import CostStore, TaskRoleUsage
 
@@ -60,6 +67,7 @@ _WINDOW_HOURS: Final = WINDOW // timedelta(hours=1)
 _ROLE: Final = RoleName.UNBLOCK_AUTO.value
 _FILER_ROLE: Final = 'orchestrator-unblock-auto-cap'
 _HUMAN_REVIEW_REQUIRED: Final = 'human-review-required'
+_RELEASING_TIERS: Final = frozenset({HUMAN_RULED, ATTENDED_SEAT, SeatTier.CASCADE.value})
 _RUNBOOK: Final = 'OPERATIONS.md § "The unblock_auto per-task cap"'
 
 
@@ -96,6 +104,24 @@ class CapLatch:
 
     def to_metadata(self) -> dict[str, Any]:
         return asdict(self)
+
+    def baseline(self, now: datetime) -> datetime | None:
+        """When usage started counting afresh, or None when *cleared_at* names no past instant.
+
+        A mistyped future clearance would otherwise switch the cap off until then.
+        """
+        cleared_at = aware_timestamp(self.cleared_at)
+        return cleared_at if cleared_at is not None and cleared_at <= now else None
+
+
+def _releases(trip: Escalation) -> bool:
+    """Whether the close of *trip* is a human's or an L2's ruling to investigate again.
+
+    A dismissal is neither: it asks for no change.
+    """
+    return trip.status == EscalationStatus.RESOLVED and (
+        trip.level >= 2 or resolver_tier(trip) in _RELEASING_TIERS
+    )
 
 
 async def refuse_over_cap(
@@ -152,13 +178,51 @@ class _CapGate:
 
     async def refuses(self, latch: CapLatch | None) -> bool:
         if latch is not None and latch.latched:
-            self._count_refusal(latch, tripped=False)
-            return True
-        usage = await self._usage()
+            released = await self._release(latch)
+            if released is None:
+                self._count_refusal(latch, tripped=False)
+                return True
+            latch = released
+        usage = await self._usage(latch.baseline(self.now) if latch else None)
         if usage is None or not self._at_a_cap(usage):
             return False
         await self._trip(usage)
         return True
+
+    async def _release(self, latch: CapLatch) -> CapLatch | None:
+        """*latch* cleared by the close of its trip's escalation, or None while it holds.
+
+        A close stamped after this block began releases the next block: it is
+        no baseline for this one.
+        """
+        trip = await self._trip_record(latch)
+        if trip is None or not _releases(trip):
+            return None
+        released = replace(
+            latch,
+            latched=False,
+            cleared_at=trip.resolved_at or self.now.isoformat(),
+            cleared_by=(
+                f'l2:{trip.cascade_parent_id}' if trip.cascade_parent_id
+                else f'escalation:{trip.id}'
+            ),
+        )
+        if released.baseline(self.now) is None:
+            return None
+        written = await self._write({CAP_LATCH_KEY: released.to_metadata()}, 'merge')
+        return released if written else None
+
+    async def _trip_record(self, latch: CapLatch) -> Escalation | None:
+        if self.escalation_queue is None or latch.escalation_id is None:
+            return None
+        try:
+            return await asyncio.to_thread(self.escalation_queue.get, latch.escalation_id)
+        except Exception:
+            logger.warning(
+                'unblock_auto cap: reading the trip record %s of task %s failed; the cap holds',
+                latch.escalation_id, self.task_id, exc_info=True,
+            )
+            return None
 
     def _at_a_cap(self, usage: TaskRoleUsage) -> bool:
         return (
@@ -166,8 +230,8 @@ class _CapGate:
             or usage.cost_usd >= self.cfg.per_task_budget_usd
         )
 
-    async def _usage(self) -> TaskRoleUsage | None:
-        """The ledger's figures, or None when it has no answer, which never refuses.
+    async def _usage(self, baseline: datetime | None) -> TaskRoleUsage | None:
+        """The ledger's figures since *baseline*, or None when it has no answer, which never refuses.
 
         Failing closed would turn one runs.db hiccup into a fleet with no
         investigations, and a loop already caught is held by its latch.
@@ -175,10 +239,12 @@ class _CapGate:
         if self.cost_store is None:
             logger.debug('unblock_auto cap: no cost store, task %s is not checked', self.task_id)
             return None
+        window_start = self.now - WINDOW
         try:
             return await self.cost_store.task_role_usage(
                 self.project_id, self.task_id, _ROLE,
-                count_since=self.now - WINDOW, cost_since=None,
+                count_since=max(window_start, baseline) if baseline else window_start,
+                cost_since=baseline,
             )
         except Exception:
             logger.warning(
