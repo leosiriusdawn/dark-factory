@@ -11,7 +11,7 @@ from _verify_cache_test_units import NOW, PROGRAM, rust_unit
 from _verify_cache_units_sessions import divergence, report, reported, verify_record
 
 from orchestrator.verify_cache.units import documents as docs
-from orchestrator.verify_cache.units import pins, state
+from orchestrator.verify_cache.units import economics, pins, state
 from orchestrator.verify_cache.units.state import Condition, NoticeKind
 from orchestrator.verify_cache.units.verify_record import LegSession, OffReason
 from orchestrator.verify_evidence import Leg
@@ -279,6 +279,63 @@ class TestStorms:
 
         assert moved.record.state is LOG and moved.record.inhibitions == (_storm(NOW),)
         assert sorted(_kinds(moved)) == [NoticeKind.STATE_CHANGED, NoticeKind.STORM]
+
+
+def _days(count: int, cost: float, saving: float) -> tuple[economics.ClassDay, ...]:
+    """The last *count* days to NOW, each of this cost and saving."""
+    return tuple(
+        economics.ClassDay(NOW.date() - timedelta(days=ago), cost, saving, changed_units=0, recorded_units=1)
+        for ago in range(count))
+
+
+_PAYS, _DOES_NOT_PAY = _days(4, 1.0, 2.0), _days(4, 2.0, 1.5)
+#: The same figures over too few days to be judged.
+_TOO_FEW = _days(3, 1.0, 2.0), _days(3, 2.0, 1.5)
+
+
+def _unpaid(since: datetime) -> state.Inhibition:
+    return state.Inhibition(state.InhibitionReason.ECONOMICS, since)
+
+
+class TestPayingForItself:
+    def test_a_class_whose_week_does_not_pay_is_inhibited_and_told_once_with_its_figures(self):
+        record = _ready()
+
+        moved = state.moved(record, _facts(days=_DOES_NOT_PAY), NOW)
+
+        assert moved.record == dataclasses.replace(record, inhibitions=(_unpaid(NOW),))
+        [notice] = moved.notices
+        assert (notice.kind, notice.subject, notice.at) == (NoticeKind.NOT_PAYING, 'rust', NOW)
+        assert all(said in notice.text for said in ('8.0 s', '6.0 s', 'verify_cache.units_rust', 'off'))
+        assert state.moved(moved.record, _facts(days=_DOES_NOT_PAY), NOW + HOUR) == state.Moved(moved.record, ())
+
+    @pytest.mark.parametrize('days', [(), *_TOO_FEW, _PAYS], ids=['none', 'three', 'three-that-cost', 'pays'])
+    def test_any_other_week_lets_it_turn_on(self, days):
+        assert state.moved(_ready(), _facts(days=days), NOW).record.state is ON
+
+    def test_a_class_that_is_on_returns_to_log_with_it(self):
+        moved = state.moved(_on(), _facts(days=_DOES_NOT_PAY), NOW)
+
+        assert moved.record.state is LOG and moved.record.inhibitions == (_unpaid(NOW),)
+        assert sorted(_kinds(moved)) == [NoticeKind.NOT_PAYING, NoticeKind.STATE_CHANGED]
+
+    @pytest.mark.parametrize('days', [(), *_TOO_FEW, _DOES_NOT_PAY], ids=['none', 'three', 'three-that-cost', 'still-not'])
+    def test_it_lasts_until_a_week_pays(self, days):
+        record = _ready(inhibitions=(_unpaid(NOW - 8 * DAY),))
+
+        assert state.moved(record, _facts(days=days), NOW) == state.Moved(record, ())
+
+    def test_a_later_week_that_pays_ends_it_and_the_class_turns_on(self):
+        moved = state.moved(_ready(inhibitions=(_unpaid(NOW - 8 * DAY),)), _facts(days=_PAYS), NOW)
+
+        assert moved.record.inhibitions == () and moved.record.state is ON
+        assert _kinds(moved) == [NoticeKind.STATE_CHANGED]
+
+    def test_a_week_that_pays_ends_no_storm(self):
+        record = _ready(filings=_capped(0), inhibitions=(_storm(NOW - DAY), _unpaid(NOW - 8 * DAY)))
+
+        assert state.moved(record, _facts(days=_PAYS), NOW) == state.Moved(
+            dataclasses.replace(record, inhibitions=(_storm(NOW - DAY),)), ())
 
 
 #: Its canary failed an hour ago and has passed since, in a session that started half an hour ago and was admitted now.

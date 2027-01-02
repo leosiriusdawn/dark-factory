@@ -215,6 +215,29 @@ class TestTurningOn:
         assert (await dispatcher.rust()).state is ON
 
 
+class TestPayingForItself:
+    """A8.5: a class is inhibited once its week cost more than it saved, until a later one does not."""
+
+    @pytest.mark.asyncio
+    async def test_four_days_that_cost_inhibit_it_and_a_later_week_that_saves_ends_it(self, dispatcher):
+        ran = report(units=(unit_report(_UNIT, tracer_cpu_seconds=3.0),))
+        held = report(units=(unit_report(
+            _UNIT, decision=docs.TestUnitDecision.WOULD_REPLAY, cites=docs.Citation(1, 1), cpu_seconds=8.0,
+            tracer_cpu_seconds=3.0),))
+        inhibited = []
+
+        for left in (*(ran,) * 4, *(held,) * 3):
+            await dispatcher.verify(left)
+            inhibited.append([inhibition.reason for inhibition in (await dispatcher.rust()).inhibitions])
+            dispatcher.now += _DAY
+            dispatcher.restart()
+
+        economics = [state.InhibitionReason.ECONOMICS]
+        assert inhibited == [[], [], [], economics, economics, economics, []]
+        told = [pending.notice.kind for pending in await dispatcher.store.pending_notices()]
+        assert told == [state.NoticeKind.NOT_PAYING]
+
+
 class TestReturningToLog:
     """Row 18."""
 
