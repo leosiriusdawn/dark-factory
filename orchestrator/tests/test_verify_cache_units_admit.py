@@ -102,6 +102,22 @@ async def test_a_pinned_unit_that_a_run_bore_out_is_noted_held_unless_any_report
 
 
 @pytest.mark.asyncio
+async def test_a_pinned_program_whose_build_held_is_noted_held_unless_any_report_calls_it_a_wrong_build(
+    store: units.TestUnitStore,
+):
+    programs = tuple(f'fixture::{name}@debug' for name in ('held', 'wrong', 'unchecked'))
+    await store.record_divergences([divergence(K.WRONG_BUILD, program) for program in programs])
+    built = tuple(docs.ProgramTests(program, ()) for program in programs)
+
+    await _admit(
+        store, report(built=built, checked_builds=programs[:2]),
+        report(host='ws-2', divergences=(divergence(K.WRONG_BUILD, programs[1]),)),
+    )
+
+    assert {pin.subject: pin.history.held_at for pin in await store.pins()} == dict(zip(programs, (NOW, None, None), strict=True))
+
+
+@pytest.mark.asyncio
 async def test_the_citations_of_no_use_to_begin_are_marked(store):
     marked, _ = await _earlier(store, run(_UNIT), run(_OTHER))
     differed = unit_report(_UNIT, cites=marked.citation, of_no_use_to_begin=True)

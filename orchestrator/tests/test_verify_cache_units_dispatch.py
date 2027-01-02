@@ -3,6 +3,7 @@ verify's test and lint commands are handed sessions, and what each session.json 
 session, A8.6 switches, R5, R9)."""
 from __future__ import annotations
 
+import dataclasses
 import fcntl
 import logging
 import os
@@ -14,12 +15,13 @@ from pathlib import Path
 from typing import TypedDict, Unpack
 
 import pytest
-from _verify_cache_test_units import NOW, PROGRAM, run, rust_unit
+from _verify_cache_test_units import NOW, PROGRAM, build, run, rust_unit
 from _verify_cache_units_sessions import (
     CLIENT,
     DEPLOYED,
     ClientBuilds,
     class_record,
+    divergence,
     ended,
     entered,
     first_use,
@@ -939,6 +941,24 @@ class TestSettlingAVerifysRecord:
 
         assert settled.no_verdict is NoVerdict.UNBACKED
         assert settled.unbacked == (stray,)
+
+    @pytest.mark.parametrize('evicted', [True, False])
+    @pytest.mark.asyncio
+    async def test_a_pass_that_left_a_program_out_on_a_build_a_wrong_build_evicted_is_no_verdict(self, tmp_path, evicted):
+        access = units_access(tmp_path)
+        [recording] = await access.store.record_runs([run(_UNIT)], host='ws-1', evidence_event_id=7, run_id='r0')
+        [made] = await access.store.record_builds([build()], host='ws-1', evidence_event_id=7, run_id='r0')
+        if evicted:
+            await access.store.record_divergences([divergence(docs.DivergenceKind.WRONG_BUILD, PROGRAM)])
+        left_out = docs.LeftOutProgram(PROGRAM, made.build.tests, made.citation)
+        session = _replaying(recording.citation)
+        assert session.report is not None
+        session = dataclasses.replace(session, report=dataclasses.replace(session.report, left_out=(left_out,)))
+
+        settled = await access.settle(_record(session), passed=True)
+
+        assert (settled.no_verdict, settled.unbacked) == (
+            (NoVerdict.UNBACKED, (made.citation,)) if evicted else (None, ()))
 
     @pytest.mark.asyncio
     async def test_the_citations_are_backed_in_one_read(self, tmp_path):

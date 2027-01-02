@@ -981,6 +981,24 @@ class TestBacked:
         assert backed == frozenset({first.citation, second.citation})
 
     @pytest.mark.asyncio
+    async def test_a_build_citation_is_backed_by_a_live_build_recording_alone(self, store):
+        [recorded] = await _record(store, run())
+        made, gone = await _record_build(store, build(), build('reify-core::lib@debug'))
+        await store.record_divergences([divergence(WRONG_BUILD, gone.build.program)])
+        other_event = docs.BuildCitation(made.build_id, made.evidence_event_id + 1)
+        no_build = docs.BuildCitation(made.build_id + 100, made.evidence_event_id)
+
+        backed = await store.backed([recorded.citation, made.citation, gone.citation, other_event, no_build])
+
+        assert backed == frozenset({recorded.citation, made.citation})
+
+    @pytest.mark.asyncio
+    async def test_a_unit_citation_is_not_backed_by_a_build_with_its_ids(self, store):
+        [made] = await _record_build(store, build())
+
+        assert await store.backed([docs.Citation(made.build_id, made.evidence_event_id), made.citation]) == {made.citation}
+
+    @pytest.mark.asyncio
     async def test_an_evicted_recording_backs_nothing(self, store):
         [recorded] = await _record(store, run())
         await store.record_divergences([divergence(MISSED_INPUT, recorded.run.test_unit)])

@@ -229,6 +229,13 @@ class TestWhatAVerifyRestsOn:
 
         assert record.replay_citations == (docs.Citation(3, 7),)
 
+    def test_the_replay_citations_cover_the_builds_programs_were_left_out_on(self):
+        replayed = unit_report(_ADDS, decision=_DECISION.REPLAY, cites=docs.Citation(3, 7))
+        left_out = docs.LeftOutProgram('fixture-core@debug', ('tests::adds',), docs.BuildCitation(3, 7))
+        record = _record(_session(report_=report(units=(replayed,), left_out=(left_out,))))
+
+        assert record.replay_citations == (docs.Citation(3, 7), docs.BuildCitation(3, 7))
+
     def test_a_leg_rests_on_replays_when_a_unit_replayed_or_a_program_was_left_out(self):
         replayed = unit_report(_ADDS, decision=_DECISION.REPLAY, cites=docs.Citation(3, 7))
         would = unit_report(_PLATE, decision=_DECISION.WOULD_REPLAY, cites=docs.Citation(4, 7))
@@ -247,7 +254,7 @@ class TestWhatAVerifyRestsOn:
 
 
 class TestEventFields:
-    def test_counts_every_complete_report_of_the_verify(self):
+    def test_counts_every_complete_report_of_the_verify_and_names_the_programs_left_out(self):
         cited = docs.Citation(3, 7)
         test = report(
             units=(
@@ -257,7 +264,9 @@ class TestEventFields:
             ),
             recordings=(run(_BEAM),),
             built=(docs.ProgramTests('reify-eval::harness_modal@debug', ('beam::cantilever',)),),
-            left_out=(docs.LeftOutProgram('fixture-core@debug', ('tests::adds',), docs.BuildCitation(5, 7)),),
+            left_out=tuple(docs.LeftOutProgram(program, ('tests::adds',), docs.BuildCitation(5, 7))
+                           for program in ('fixture-tools@debug', 'fixture-core@debug')),
+            checked_builds=('reify-eval::harness_modal@debug',),
             not_recorded={docs.NotRecordedReason.FAILED: 1},
         )
         lint = report(
@@ -287,7 +296,8 @@ class TestEventFields:
             'replayed': 1, 'would_replay': 1, 'ran': 2,
             'ran_because': {'no_recording': 1, 'pinned': 1},
             'not_recorded': {'failed': 3, 'live': 1},
-            'recordings': 1, 'builds': 0, 'programs_built': 1, 'programs_left_out': 1,
+            'recordings': 1, 'builds': 0, 'programs_built': 1,
+            'programs_left_out': ['fixture-core@debug', 'fixture-tools@debug'], 'contents_checked': 1,
             'checked': 1, 'divergences': {'missed_input': 1, 'wrong_build': 1}, 'saved_cpu_seconds': 3.5,
             'tracer_cpu_seconds': pytest.approx(test.tracer_cpu_seconds + lint.tracer_cpu_seconds),
             'no_verdict': None, 'second_run': False,
