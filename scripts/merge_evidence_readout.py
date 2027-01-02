@@ -3,24 +3,34 @@
 
 Reads a window of an orchestrator runs.db: the merge_observation,
 merge_batch_state, merge_scan, merge_verify_cancelled and merge_lineage_shadow
-rows, each through the decoder its writer owns, and the lane's verifies as
-scripts/_merge_verify_runs.py reads them. A landing's queue and verify rows are
-read from WAIT_LOOKBACK before the window, so that one early in the window
-finds them; every other figure reads the window alone. It also reads the
-known-red book's rows (plans/rotating-merge-test-schedule-prd.md §6.12 row 3):
-merge_verify's over_known_red, merge_main_red_release and merge_schedule_leak,
-decoded here into typed records. It prints the figures PRD section 9 names, the known-red
-figures, then the lineage shadow's (task 13293), which price option C of
-plans/merge-lane-verify-base-class-2026-12-08.md for gate task 11058; each
-lineage section opens with its counting rule. A section with no rows of its
-kind prints ``no <kind> rows yet``, which is not a zero count.
+rows, each through the decoder its writer owns, the lane's verifies as
+scripts/_merge_verify_runs.py reads them, and the known-red book's rows
+(plans/rotating-merge-test-schedule-prd.md §6.12 row 3), decoded here into
+typed records. The batch caps come from the project's own config. A landing's
+queue and verify rows are read from WAIT_LOOKBACK before the window, so that
+one early in the window finds them; every other figure counts the window's rows.
+
+It prints, in this order:
+- the figures PRD section 9 names;
+- what the re-read of gate 11058 (task 15776) reads beside them: waiting, depth
+  at dispatch and the cap share, what the fallback cost, and verify seconds by
+  ending and by host. The triggers these are compared with are in
+  plans/merge-batches-phase2-decision-2026-12-31.md;
+- the known-red figures;
+- the lineage shadow's (task 13293), which price option C of
+  plans/merge-lane-verify-base-class-2026-12-08.md, and the verifies a cascade
+  cancelled or threw away.
+
+A figure whose count is not plain from its title opens with its counting rule.
+A section with no rows of its kind prints ``no <kind> rows yet``, which is not
+a zero count.
 
 Usage:
     merge_evidence_readout.py [--window SPEC] [--project-root ROOT] [--db PATH]
 
 SPEC is the shared grammar scripts/_report_stats.py::WINDOW_GRAMMAR. One run
-reads one project's runs.db, so a per-project figure is one run per
---project-root: gate 11058 runs it once for dark-factory and once for reify.
+reads one project, so a per-project figure is one run per --project-root: the
+re-read runs it once for dark-factory and once for reify.
 
 STRICTLY READ-ONLY: the db is opened through a ``mode=ro`` URI, so a write
 fails and a wrong path raises instead of creating a db.
@@ -650,7 +660,7 @@ def cleared_later_culprit(rows: EvidenceRows) -> list[str]:
 
 
 def verify_seconds(rows: EvidenceRows) -> list[tuple[int, float, bool]]:
-    """(own-member count, seconds, torn down by a cascade) of each verdict and each timed cancel whose size is recorded."""
+    """(own-member count, seconds, cancelled by a cascade) of each verdict and each timed cancel whose size is recorded."""
     verified = [
         (size, row.record.facts.duration_secs, False)
         for row in rows.observations if (size := own_member_count(row.record)) is not None
@@ -663,10 +673,12 @@ def verify_seconds(rows: EvidenceRows) -> list[tuple[int, float, bool]]:
     return verified + cancelled
 
 
-def torn_down(rows: EvidenceRows) -> list[str]:
+def cascade_cancelled_by_size(rows: EvidenceRows) -> list[str]:
     """Per batch size, the verify seconds a head-failure cascade cancelled over all verify seconds spent at that size.
 
-    With no cancel of a recorded size the torn-down seconds are unknown, not zero, so no share is printed.
+    The size is the cancelled verify's own; no cancel row records how many
+    requests the failed head held. With no cancel of a recorded size the
+    cancelled seconds are unknown, not zero, so no share is printed.
     """
     if not rows.cancels:
         return no_rows('merge_verify_cancelled')
@@ -676,13 +688,13 @@ def torn_down(rows: EvidenceRows) -> list[str]:
         return no_rows('sized merge_verify_cancelled') + unsized
     spent = verify_seconds(rows)
     lines = []
-    for size in sorted({size for size, _secs, _torn in spent}):
-        of_size = [(secs, torn) for at_size, secs, torn in spent if at_size == size]
-        total = sum(secs for secs, _torn in of_size)
-        torn = sum(secs for secs, was_torn in of_size if was_torn)
+    for size in sorted({size for size, _secs, _by_cascade in spent}):
+        of_size = [(secs, by_cascade) for at_size, secs, by_cascade in spent if at_size == size]
+        total = sum(secs for secs, _by_cascade in of_size)
+        cancelled = sum(secs for secs, by_cascade in of_size if by_cascade)
         lines.append(
-            f'{INDENT}{size} own members: {torn:.1f}s of {total:.1f}s torn down '
-            f'({f"{torn / total:.2f}" if total else "-"}), n {len(of_size)}'
+            f'{INDENT}{size} own members: {cancelled:.1f}s of {total:.1f}s cancelled by a cascade '
+            f'({f"{cancelled / total:.2f}" if total else "-"}), n {len(of_size)}'
         )
     return lines + unsized
 
@@ -1214,7 +1226,7 @@ SECTIONS = (
     Section('predicted pass against verdict', predicted_pass),
     Section('culprits returned unchanged and passed', culprits_returned),
     Section('cleared members later named culprit', cleared_later_culprit),
-    Section('verify time torn down behind a red batch, by batch size', torn_down),
+    Section("verify time a cascade cancelled, by the cancelled batch's own size", cascade_cancelled_by_size),
     Section('builds cut short', builds_cut_short),
     Section('queue depth by day', queue_depth_by_day),
     Section('queued to first verify, by day of landing', counted_section(RULE_TO_FIRST_VERIFY, queued_to_first_verify)),
