@@ -13,7 +13,8 @@ a unit's decision does (decide.py), and the session's recordings hold the rest.
 - with_changed_answers asks the units of those again about places a verify can write: open their
   absences, which the build may have ended, and the report everything, as for a unit that replayed.
 - compare_builds holds what open was told of each built program against its builds that had held. They
-  are those begin found to hold, since the build itself may change what open reads of its inputs.
+  are those begin found to hold, since the build itself may change what open reads of its inputs, and
+  of every begin of the session, since a project may begin several passes before it opens the first.
 """
 from __future__ import annotations
 
@@ -160,18 +161,29 @@ def _begun_pass(path: Path, recordings: SessionRecordings | None) -> BegunPass:
     return loaded(f'begun {path}', lambda: BegunPass.from_wire(json.loads(text), recordings))
 
 
-def begun_since_open(
+@dataclass(frozen=True)
+class HandedOn:
+    """What the begins of a session handed on by the time a pass is opened: of *every* pass begun, and of
+    those begun *since_open*, since a pass was last opened. The latter are the pass being opened, any
+    before it whose open failed, and any begun already that is opened later."""
+
+    every: tuple[BegunPass, ...]
+    since_open: tuple[BegunPass, ...]
+
+
+def handed_on(
     session_dir: Path, records: Iterable[journal.Record], recordings: SessionRecordings | None,
-) -> tuple[BegunPass, ...]:
-    """What begin handed on since the session last opened a pass, by its journal's *records*: of the pass
-    that open is called for, and of any pass before it whose open failed."""
-    unopened: list[journal.Begun] = []
+) -> HandedOn:
+    """What begin handed on by the session's journal's *records*, read as begun_passes does."""
+    begun: list[journal.Begun] = []
+    before_open = 0
     for record in records:
         if isinstance(record, journal.Opened):
-            unopened.clear()
+            before_open = len(begun)
         elif isinstance(record, journal.Begun):
-            unopened.append(record)
-    return begun_passes(session_dir, unopened, recordings)
+            begun.append(record)
+    every = begun_passes(session_dir, begun, recordings)
+    return HandedOn(every, every[before_open:])
 
 
 @dataclass(frozen=True)

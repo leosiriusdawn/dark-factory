@@ -251,11 +251,14 @@ without the cache (R1) among them. `open` and the report go by this same rule. S
 after programs were left out, the report still names every test nobody ran, and a project that fell back to building and
 running everything has nothing to report, nor has the `open` of its next pass. An absence that `open` found gone counts
 only for the units not started since: a project may open its passes before it runs any unit, and a unit that then runs
-has a result of its own.
+has a result of its own. `open` cannot tell which pass a program it is not told of belongs to, so it answers for all
+that was left out since the last `open`, a pass begun already and not built yet included; only the report's list is of
+the whole session.
 
 **Comparing builds.** `open` compares what came out of a build, the content and the set of tests, with every build
 recording that held when `begin` asked. It goes by what held then, because a build can change an input of its own,
-such as a file a build script writes, and the recording would no longer hold for the wrong reason. A verify whose
+such as a file a build script writes, and the recording would no longer hold for the wrong reason. What every `begin`
+of the session found counts, so a project may begin several passes before it opens the first. A verify whose
 `target/` may become the warm base compares too. A retry does not, nor a session whose canary failed, nor one in
 which `begin` gave no answer. A program with a policy row against build recordings has none that counts, those made
 before the row included.

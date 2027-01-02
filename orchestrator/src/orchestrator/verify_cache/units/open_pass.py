@@ -100,7 +100,7 @@ def open_pass(session_dir: Path, programs_path: Path, policy_path: Path, seams: 
     session = load_session((session_dir / journal.SESSION_FILE).read_bytes())
     recordings = decide.session_recordings(session)
     records = journal.readable_records(session_dir)
-    begun = leave_out.begun_since_open(session_dir, records, recordings)
+    begun = leave_out.handed_on(session_dir, records, recordings)
     policy = load_policy(Path(os.path.join(os.getcwd(), policy_path)).read_text())
     checkout = collector.checkout_from_conf(session_dir, conf.name)
     asker = seams.make_asker(checkout.object_format)
@@ -114,11 +114,11 @@ def open_pass(session_dir: Path, programs_path: Path, policy_path: Path, seams: 
             for entry, path, identity in zip(programs.programs, paths, identities, strict=True)
         )
         left_out = leave_out.stays_left_out(
-            begun, built=frozenset(program.program for program in built),
+            begun.since_open, built=frozenset(program.program for program in built),
             started=journal.units_started(records),
         )
         gone = leave_out.with_changed_answers(left_out, lambda _conf: moment.ask_stored, leave_out.ABSENCES)
-        compared = leave_out.compare_builds(begun, programs.unit_class, zip(programs.programs, built, strict=True))
+        compared = leave_out.compare_builds(begun.every, programs.unit_class, zip(programs.programs, built, strict=True))
         saved = SavedPass(
             programs.unit_class,
             recorded_launch(programs.launch, moment, process_start_now(
