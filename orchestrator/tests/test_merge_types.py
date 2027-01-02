@@ -58,10 +58,11 @@ def test_merge_types_exports_moved_public_symbols() -> None:
 class TestRestsOnBase:
     """``rests_on_base`` names the items INV-3 judges by their base (task 7250).
 
-    A real merge always rests on the tree its ``base_sha`` roots. A decided item
-    does only when it is a conflict decided on a speculative base: a conflict
-    decided against main, and every other verdict, holds whatever that base's
-    owner later does.
+    A real merge always does. A decided item does only when it is a conflict
+    decided on a speculative base: main never dies under a conflict decided
+    against it, and an already-merged verdict holds whatever that base's owner
+    later does. A speculative ``blocked`` is left out although a merge-screen
+    bounce or a drop-guard block also depends on its base.
     """
 
     @pytest.mark.parametrize('speculative', [False, True], ids=['on-main', 'speculative'])

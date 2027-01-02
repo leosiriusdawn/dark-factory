@@ -11469,10 +11469,11 @@ class SpeculativeMergeWorker:
                         # is a no-op for the already-merged arm — identical to
                         # the old bare-put that skipped the call entirely.
                         _already = self._oob_deliver(req, result.outcome, speculative=speculative)
-                        # base_sha=base_for_merge in every Decided arm.  Only a
-                        # speculative conflict rests on it: INV-3 judges that
-                        # one by it at dispatch (types.py::rests_on_base, task
-                        # 7250), and a base that died re-merges it.
+                        # base_sha=base_for_merge in every Decided arm.  At
+                        # dispatch INV-3 judges only a speculative conflict by
+                        # it, re-merging one whose base died; a screen bounce or
+                        # drop-guard block depends on it too but is delivered
+                        # (types.py::rests_on_base, task 7250).
                         _decided_item = DecidedItem(
                             request=req,
                             base_sha=base_for_merge, speculative=speculative,

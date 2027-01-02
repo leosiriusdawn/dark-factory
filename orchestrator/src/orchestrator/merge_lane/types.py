@@ -1530,7 +1530,12 @@ def item_merge_wt(item: SpeculativeItem) -> Path | None:
 
 
 def rests_on_base(item: SpeculativeItem) -> bool:
-    """True when *item*'s outcome holds only for the tree its ``base_sha`` roots, so INV-3 judges it by that base (task 7250)."""
+    """Whether INV-3 judges *item* by its ``base_sha`` (task 7250): a real merge, or a conflict decided on a speculative base.
+
+    It does not name every verdict that depends on its base.  A merge-screen
+    bounce and a drop-guard block are read off the speculative merge commit
+    too, and are still delivered when that base died.
+    """
     match item:
         case RealMergeItem():
             return True
