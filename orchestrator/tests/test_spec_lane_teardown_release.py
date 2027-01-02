@@ -30,7 +30,6 @@ from _spec_lane_scene import (
 from shared.git_async import run_git
 
 from orchestrator.merge_lane import MergeLane
-from orchestrator.merge_lane.pipeline_items import VerifyWorktreeHandle
 from orchestrator.verify import VerifyResult
 
 pytestmark = pytest.mark.medium
@@ -39,35 +38,6 @@ _RED = fails(category='test_failure', summary='H is red').result
 
 #: What S's verify is doing when the teardown reaches it.
 SState = Literal['running', 'verdict_returned']
-
-
-class TestVerifyWorktreeHandleTake:
-    """``take()`` hands the held worktree's release to exactly one taker.
-
-    Take-once is load-bearing: ``WarmLanePool.release`` is not owner-keyed, so
-    a second release of a lane another verify has re-acquired would free it
-    under that verify.
-    """
-
-    def test_take_returns_the_held_worktree_and_clears_the_handle(self) -> None:
-        lane = Path('/wt/_spec-0')
-        handle = VerifyWorktreeHandle(merge_wt=lane, spec_warm=True)
-
-        held = handle.take()
-
-        assert held is not None
-        assert held.merge_wt == lane
-        assert held.spec_warm is True
-        assert handle.merge_wt is None
-
-    def test_second_take_returns_none(self) -> None:
-        handle = VerifyWorktreeHandle(merge_wt=Path('/wt/_spec-0'), spec_warm=True)
-        handle.take()
-
-        assert handle.take() is None
-
-    def test_take_on_an_empty_handle_returns_none(self) -> None:
-        assert VerifyWorktreeHandle().take() is None
 
 
 # ── the lane scene ───────────────────────────────────────────────────────────

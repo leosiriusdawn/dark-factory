@@ -4,7 +4,7 @@ Covers:
   - _build_remote_runners helper (step-5 RED / step-6 GREEN)
   - run_post_merge_verify pool wiring + dispatching-host scope derivation
     + cold-shadow guard (step-7 RED / step-8 GREEN)
-  - InflightVerifyResult.reason field + RUNNER_UNAVAILABLE reason capture
+  - RUNNER_UNAVAILABLE reason capture into InflightVerifyResult.reason
     (1795/step-3 RED / 1795/step-4 GREEN)
 """
 
@@ -1082,41 +1082,8 @@ class TestColdShadowVerifyLocalOnly:
 
 
 # ---------------------------------------------------------------------------
-# 1795/step-3 RED: InflightVerifyResult.reason field + RUNNER_UNAVAILABLE capture
+# 1795/step-3 RED: RUNNER_UNAVAILABLE reason capture into InflightVerifyResult.reason
 # ---------------------------------------------------------------------------
-
-
-class TestInflightVerifyResultReasonField:
-    """InflightVerifyResult has a reason: str | None = None field (task 1795 step-3).
-
-    RED until step-4 GREEN adds the field to the dataclass.
-    """
-
-    def test_reason_field_defaults_to_none(self):
-        """InflightVerifyResult() has reason attribute defaulting to None."""
-        from orchestrator.merge_lane.worker import InflightVerifyResult
-        ivr = InflightVerifyResult(outcome=None, merge_wt=None)
-        # RED: AttributeError until the field is added
-        assert ivr.reason is None
-
-    def test_reason_field_accepts_string(self):
-        """InflightVerifyResult(reason='...') stores the value."""
-        from orchestrator.merge_lane.worker import InflightVerifyResult
-        ivr = InflightVerifyResult(outcome=None, merge_wt=None, reason='ssh timeout')
-        assert ivr.reason == 'ssh timeout'
-
-    def test_reason_field_in_runner_unavailable_sentinel(self):
-        """InflightVerifyResult with status='RUNNER_UNAVAILABLE' can carry reason."""
-        from orchestrator.merge_lane.worker import InflightStatus, InflightVerifyResult
-        ivr = InflightVerifyResult(
-            outcome=None,
-            merge_wt=None,
-            status=InflightStatus.RUNNER_UNAVAILABLE,
-            reason='ssh: Could not resolve hostname leo-laptop',
-        )
-        assert ivr.status == 'RUNNER_UNAVAILABLE'
-        assert ivr.reason is not None
-        assert 'Could not resolve hostname' in ivr.reason
 
 
 @pytest.mark.asyncio

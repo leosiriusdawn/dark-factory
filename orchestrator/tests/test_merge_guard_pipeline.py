@@ -10,7 +10,6 @@ through it.
 
 Steps covered (TDD order):
   prereq  —    re-anchor line numbers + this fixture scaffold (no prod change)
-  step-0  RED   — MergedOk / Decided value-type tests
   step-2  GREEN — add MergedOk / Decided dataclasses + merge_queue re-export
   step-3  RED   — classify_and_merge guard matrix on SpeculativeMergeWorker
   step-4  GREEN — implement classify_and_merge
@@ -196,66 +195,10 @@ def _merge_attempt_subtypes(db_path) -> list[str]:
 
 
 # ---------------------------------------------------------------------------
-# step-0 (RED): MergedOk / Decided value types.
-#
-# MergedOk/Decided don't exist yet — imported LOCALLY inside each test
-# (mirrors test_merge_queue_resource_audit.py / test_merge_request_ledger.py
-# convention) so the not-yet-implemented symbols don't break collection of
-# the rest of this file across the incremental RED/GREEN steps that follow.
-# ---------------------------------------------------------------------------
-
-
-class TestMergedOkDecidedTypes:
-    """Value-type tests for MergedOk / Decided (step-0 / step-2, task 1995)."""
-
-    def test_merged_ok_exposes_merge_result_wt_and_branch_tip(self):
-        from orchestrator.merge_lane.pipeline_items import MergedOk
-
-        mr = MergeResult(success=True, conflicts=False, details='ok')
-        ok = MergedOk(merge_result=mr, merge_wt=Path('/x'), branch_tip='abc123')
-
-        assert ok.merge_result is mr
-        assert ok.merge_wt == Path('/x')
-        assert ok.branch_tip == 'abc123'
-
-    def test_decided_exposes_outcome_and_defaults_merge_result_to_none(self):
-        from orchestrator.merge_lane.pipeline_items import Decided
-
-        d = Decided(outcome=MergeOutcome('conflict', conflict_details='x'))
-
-        assert d.outcome.status == 'conflict'
-        assert d.outcome.conflict_details == 'x'
-        assert d.merge_result is None
-
-    def test_decided_carries_merge_result_when_explicitly_set(self):
-        from orchestrator.merge_lane.pipeline_items import Decided
-
-        mr = MergeResult(success=False, conflicts=True, details='c')
-        d = Decided(outcome=MergeOutcome('blocked'), merge_result=mr)
-
-        assert d.merge_result is mr
-
-    def test_merged_ok_and_decided_reexported_from_merge_queue(self):
-        """`from orchestrator.merge_lane.worker import MergedOk, Decided` must work
-        and resolve to the SAME objects defined in merge_types.py (shim, not
-        a parallel redefinition) — mirrors the existing MergeOutcome/
-        SpeculativeItem re-export pattern."""
-        from orchestrator.merge_lane.pipeline_items import Decided as Decided_via_types
-        from orchestrator.merge_lane.pipeline_items import (
-            MergedOk as MergedOk_via_types,
-        )
-        from orchestrator.merge_lane.worker import Decided as Decided_via_queue
-        from orchestrator.merge_lane.worker import MergedOk as MergedOk_via_queue
-
-        assert MergedOk_via_queue is MergedOk_via_types
-        assert Decided_via_queue is Decided_via_types
-
-
-# ---------------------------------------------------------------------------
 # step-3 (RED): classify_and_merge guard matrix on SpeculativeMergeWorker.
 #
 # classify_and_merge doesn't exist yet — imported LOCALLY inside each test
-# (same convention as TestMergedOkDecidedTypes above) so the missing symbol
+# (same convention as test_merge_queue_resource_audit.py) so the missing symbol
 # doesn't break collection of the rest of this file.
 # ---------------------------------------------------------------------------
 

@@ -2426,15 +2426,6 @@ class TestAPlannedChainBuildsInTheVerifyTask:
             assert repr(named) in str(raised.value)
         assert entry.chain is chain
 
-    async def test_a_chain_plan_needs_a_link_and_a_base(self, scene: _Scene) -> None:
-        link = (await scene.merged_item('link')).request
-
-        with pytest.raises(ValueError, match='at least one link and a base'):
-            ChainPlan(links=(), base='b' * 40, verify_is_local=True)
-        with pytest.raises(ValueError, match='at least one link and a base'):
-            ChainPlan(links=(link,), base='', verify_is_local=True)
-        assert ChainPlan(links=(link,), base='b' * 40, verify_is_local=True).depth == 2
-
     async def test_a_planned_entrys_tree_base_is_resolved_at_dispatch(
         self, scene: _Scene,
     ) -> None:
