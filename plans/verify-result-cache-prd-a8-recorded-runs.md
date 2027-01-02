@@ -381,11 +381,11 @@ with one batched read (I7).
   and counts. So the reports have to show the change: the first thing that kept the recording from holding lies
   outside the checkout, `/tmp` excepted, or is the processor count, affinity or a limit; or it is the program, and
   that was built with facts, other than `packages` and `features`, that none of its last four earlier build
-  recordings has: a unit keeps four recordings (A8.12 item 2). A variable that differs is not counted. A day's units are counted once however many verifies it had, and against
-  the units that had a recording that day, so a morning in which everything missed is not hidden by an afternoon in
-  which everything held. Something that keeps one unit from holding on one host on two days of the week varies and
-  did not change. It counts on neither, or a class whose recordings never hold for such a reason would never be
-  judged.
+  recordings has: a unit keeps four recordings (A8.12 item 2). A variable that differs is not counted. A day's
+  units are counted once however many verifies it had, and against the units that had a recording that day, so a
+  morning in which everything missed is not hidden by an afternoon in which everything held. Something that keeps
+  one unit from holding on one host on two days of the week varies and did not change. It counts on neither, or a
+  class whose recordings never hold for such a reason would never be judged.
 
 ## A8.6 The loop
 
