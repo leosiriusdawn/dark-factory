@@ -5,15 +5,23 @@ from __future__ import annotations
 
 from collections.abc import Iterable, Mapping
 from datetime import timedelta
+from pathlib import Path
 
 import pytest
-from _verify_cache_test_units import BUILD_FACTS, NOW, PROGRAM, build, rust_unit
-from _verify_cache_units_sessions import report, reported, unit_report, verify_record
+from _verify_cache_test_units import BUILD_FACTS, NOW, PROGRAM, build, run, rust_unit
+from _verify_cache_units_sessions import (
+    divergence,
+    report,
+    reported,
+    unit_report,
+    verify_record,
+)
 
 from orchestrator.verify_cache.units import documents as docs
 from orchestrator.verify_cache.units import economics
 from orchestrator.verify_cache.units.economics import ChangedMiss, ClassDay, Spent, Verdict
 from orchestrator.verify_cache.units.parts import ObservationKind
+from orchestrator.verify_cache.units.store import TestUnitStore
 from orchestrator.verify_cache.units.verify_record import TestUnitsRecord
 
 RUST, INFRA, GUI = docs.TestUnitClass
@@ -205,3 +213,144 @@ class TestAMissForAChange:
 
         assert economics.changed_misses(verify, RUST, lambda program: ()) == (
             ChangedMiss(_UNIT, 'ws-1', _LIBC), ChangedMiss(_UNIT, 'ws-2', _LIBC))
+
+
+class _Days:
+    """A registry whose clock a test moves by days, and the verifies counted in it, each an event of its own."""
+
+    def __init__(self, tmp_path: Path) -> None:
+        self.now = NOW
+        self._path = tmp_path / 'verify_cache.db'
+        self._event = 0
+
+    @property
+    def store(self) -> TestUnitStore:
+        """A fresh store over the one file, as a restarted dispatcher has."""
+        return TestUnitStore(self._path, clock=lambda: self.now)
+
+    async def verify(self, *units: docs.TestUnitReport, host: str = 'runner-1', facts: Mapping[str, str] | None = None) -> None:
+        """Counts a verify of *host* that reported *units*, after admitting the build it made with *facts*."""
+        self._event += 1
+        builds = () if facts is None else (build(built_at=self.now, facts=facts),)
+        await self.store.record_builds(builds, host=host, evidence_event_id=self._event, run_id='r')
+        await self.store.count_verify(
+            _verify(report(host=host, units=units, builds=builds)), evidence_event_id=self._event)
+
+    async def record(self, *test_units: str) -> None:
+        await self.store.record_runs(
+            [run(unit, ran_at=self.now) for unit in test_units], host='runner-1', evidence_event_id=1, run_id='r')
+
+    async def days(self, unit_class: docs.TestUnitClass = RUST) -> dict[int, ClassDay]:
+        """The days of *unit_class*'s week, by how many days ago they were."""
+        week = (await self.store.summary()).classes[unit_class].economics(self.now)
+        return {(self.now.date() - day.day).days: day for day in week.days}
+
+    async def changed(self) -> dict[int, int]:
+        """How many units missed for a change on each day, by how many days ago."""
+        return {ago: day.changed_units for ago, day in (await self.days()).items()}
+
+
+@pytest.fixture
+def days(tmp_path: Path) -> _Days:
+    return _Days(tmp_path)
+
+
+def _held(test_unit: str = _UNIT) -> docs.TestUnitReport:
+    return unit_report(test_unit, decision=docs.TestUnitDecision.WOULD_REPLAY, cites=_CITES)
+
+
+def _missing(test_unit: str, path: str = _LIBC) -> docs.TestUnitReport:
+    return unit_report(test_unit, unheld=docs.Unheld(ObservationKind.FILE, path))
+
+
+_DAY = timedelta(days=1)
+
+
+class TestTheDaysOfAClass:
+    @pytest.mark.asyncio
+    async def test_the_verifies_of_a_day_add_up_and_the_next_day_starts_again(self, days):
+        await days.record(_UNIT, _OTHER)
+        await days.verify(_held(), _missing(_OTHER))
+        await days.verify(_held())
+        days.now += _DAY
+        await days.verify(unit_report(_UNIT))
+
+        assert await days.days() == {
+            1: ClassDay(TODAY, 0.75, 1.0, changed_units=1, recorded_units=2),
+            0: ClassDay(TODAY + _DAY, 0.25, 0.0, changed_units=0, recorded_units=2),
+        }
+
+    @pytest.mark.asyncio
+    async def test_an_allowed_class_gets_no_day_from_a_verify_without_a_unit_of_it(self, days):
+        await days.verify(_held())
+        await days.verify()
+
+        assert await days.days(INFRA) == {}
+
+    @pytest.mark.asyncio
+    async def test_a_class_has_the_most_recordings_it_had_that_day(self, days):
+        await days.record(_UNIT, _OTHER)
+        await days.verify(_held())
+        await days.store.record_divergences([divergence(docs.DivergenceKind.MISSED_INPUT, _OTHER)])
+        await days.verify(_held())
+
+        assert (await days.days())[0].recorded_units == 2
+
+    @pytest.mark.asyncio
+    async def test_a_day_out_of_the_window_is_deleted(self, days):
+        await days.verify(_held())
+        days.now += 7 * _DAY
+        await days.verify(_held())
+        days.now -= _DAY
+
+        assert set(await days.days()) == set()
+
+
+class TestTheUnitsAChangeMadeMiss:
+    @pytest.mark.asyncio
+    async def test_are_counted_once_over_the_verifies_of_a_day(self, days):
+        await days.verify(_missing(_UNIT))
+        await days.verify(_missing(_UNIT), _missing(_OTHER))
+        await days.verify(_held(_UNIT), host='runner-2')
+
+        assert await days.changed() == {0: 2}
+
+    @pytest.mark.asyncio
+    async def test_a_morning_of_misses_leaves_the_day_out_however_many_verifies_hold_after_it(self, days):
+        await days.record(_UNIT, _OTHER)
+        await days.verify(_missing(_UNIT), _missing(_OTHER))
+        for _ in range(5):
+            await days.verify(_held(_UNIT), _held(_OTHER))
+
+        assert (await days.days())[0].left_out
+
+    @pytest.mark.asyncio
+    async def test_a_path_that_keeps_a_unit_from_holding_on_two_days_varies_and_is_no_change(self, days):
+        await days.verify(_missing(_UNIT))
+        assert await days.changed() == {0: 1}
+        days.now += 2 * _DAY
+        await days.verify(_missing(_UNIT))
+
+        assert await days.changed() == {2: 0, 0: 0}
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('second', [
+        {'units': (_missing(_UNIT, '/usr/bin/jq'),)},
+        {'units': (_missing(_UNIT),), 'host': 'runner-2'},
+        {'units': (_missing(_OTHER),)},
+    ], ids=['another-path', 'another-host', 'a-unit-the-first-day-did-not-ask'])
+    async def test_a_second_change_or_more_of_the_first_counts_on_its_own_day(self, days, second):
+        await days.verify(_missing(_UNIT))
+        days.now += _DAY
+        await days.verify(*second['units'], host=second.get('host', 'runner-1'))
+
+        assert await days.changed() == {1: 1, 0: 1}
+
+    @pytest.mark.asyncio
+    async def test_a_program_counts_on_each_day_a_new_compiler_first_built_it(self, days):
+        newer = {**BUILD_FACTS, 'rustc': '1.94.0'}
+        for facts in (BUILD_FACTS, BUILD_FACTS, _NEW_COMPILER, _NEW_COMPILER, newer):
+            await days.verify(_REBUILT, facts=facts)
+            days.now += _DAY
+
+        assert await days.changed() == {5: 0, 4: 0, 3: 1, 2: 0, 1: 1}
