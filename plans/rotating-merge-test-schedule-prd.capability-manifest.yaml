@@ -306,7 +306,7 @@ tasks:
       kind: grep
       pattern: MAIN_RED_RELEASE
       paths:
-      - orchestrator/src/orchestrator/merge_lane/types.py
+      - orchestrator/src/orchestrator/merge_lane/pipeline_items.py
       expect: present
   - name: cover-subtraction
     binding: built here — verify_known_red.py subtraction, VerifyResult.over_known_red and breadth, MergeVerifySpec.known_red
