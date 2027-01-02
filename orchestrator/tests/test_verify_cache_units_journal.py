@@ -179,11 +179,16 @@ REPLAYED = journal.Replayed(test_unit='scripts/probe.sh', unit_class=TestUnitCla
 
 
 class TestOpenedAndReplayed:
-    def test_an_opened_and_a_replayed_record_come_back_as_appended(self, tmp_path: Path) -> None:
-        for record in (OPENED, ENTERED, ENDED, REPLAYED):
+    def test_a_begun_an_opened_and_a_replayed_record_come_back_as_appended(self, tmp_path: Path) -> None:
+        begun = journal.Begun('0123.json')
+        for record in (begun, OPENED, ENTERED, ENDED, REPLAYED):
             journal.append(tmp_path, record)
 
-        assert journal.read_journal(tmp_path)[0] == (OPENED, ENTERED, ENDED, REPLAYED)
+        assert journal.read_journal(tmp_path)[0] == (begun, OPENED, ENTERED, ENDED, REPLAYED)
+
+    def test_a_begun_record_names_a_document_and_no_path(self) -> None:
+        with pytest.raises(ValueError, match='document'):
+            journal.Begun('../0123.json')
 
     def test_an_opened_record_at_a_naive_instant_is_refused(self) -> None:
         with pytest.raises(ValueError, match='at'):
