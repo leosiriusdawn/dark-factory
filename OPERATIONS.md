@@ -2665,6 +2665,39 @@ Each project has its own queue, so for the fleet:
 5. Ends with a mandatory `/reflect` — decisions and discoveries from the
    unblock session get written to memory before the session closes.
 
+### The unblock_auto per-task cap
+
+A task that keeps blocking buys one `unblock_auto` investigation per block. Two
+green-tier keys stop the runaway: `unblock_auto.per_task_max_investigations_24h`
+(default 15, rolling 24 h) and `unblock_auto.per_task_budget_usd` (default 12.0,
+counted since the cap was last cleared, or else over the task's lifetime). A
+task that reaches either gets no NEW investigation; one already running is never
+touched. Why the stop is a latch is in
+`orchestrator/src/orchestrator/unblock_auto_cap.py`.
+
+A trip leaves four things:
+
+- `metadata.x_unblock_auto_cap`, the latch: `latched`, the count and USD at the
+  trip, the last block reason and the `escalation_id`;
+- a `cap_exceeded` entry in `metadata.dry_run_proposals`, labelled
+  `human-review-required`, so `b3_gate` never acts on it;
+- one blocking L1, `unblock_auto_cap_exceeded`. Later refusals file nothing;
+- a `phase_skipped` row in `runs.db` with `data.reason='dry_run_cap_exceeded'`.
+  Every later refusal adds one too, so they count a loop that now costs nothing.
+
+Find out why the task keeps blocking, then clear the cap in one of two ways:
+
+- resolve the trip's escalation with `resume` or `restart`, from a human seat or
+  at L2. `close_only` and `abandon` dismiss the record, which keeps the latch,
+  and so does an automated close at L1;
+- write the key whole with `update_task(..., metadata_mode='merge')`:
+  `{"x_unblock_auto_cap": {"latched": false, "cleared_at": "<now, ISO-8601 UTC>", "cleared_by": "human:<who>"}}`.
+  A `cleared_at` that is missing, has no UTC offset or is in the future counts
+  lifetime USD, so the cap can trip again at once.
+
+Both counts restart from the clearance, which takes effect at the task's next
+block. Until then the metadata still shows `latched: true` after a resolution.
+
 ### A task waiting on a peer's park (`park_refused`, task 6328)
 
 Only the scored scan's top candidate earns skips. A task
