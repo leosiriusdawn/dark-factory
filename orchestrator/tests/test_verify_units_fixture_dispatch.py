@@ -14,7 +14,8 @@ user-observable signal). One task is filed for it, into dark-factory, and the pi
 user-observable signal).
 
 The first verify also runs the host's canary. A merge verify that meets the last conditions turns the
-class on, and Leo gets one record of it (A8 E3, the user-observable signal).
+class on, and Leo gets one record of it (A8 E3, the user-observable signal). `units status` prints what the
+class cost and saved, as those verifies' rows have it (A8 H1, the user-observable signal).
 """
 from __future__ import annotations
 
@@ -281,6 +282,7 @@ async def test_a_merge_verify_that_meets_the_last_conditions_turns_rust_on_and_l
     assert first.passed, first.summary
     _, fields = await dispatcher.recorded(first)
     assert fields['recordings'] == len(_RUST_UNITS), fields
+    cost, saving = fields['tracer_cpu_seconds'], fields['saved_cpu_seconds']
     [host] = await store.host_records()
     assert host.canary_passed_at is not None and host.canary_failing_since is None, (host, fields)
     almost = (await store.class_records())[docs.TestUnitClass.RUST]
@@ -296,6 +298,10 @@ async def test_a_merge_verify_that_meets_the_last_conditions_turns_rust_on_and_l
     assert rust.startswith('rust: on since '), shown
     for condition in state.Condition:
         assert any(line.startswith(f'{condition}: met, ') for line in shown), (condition, shown)
+    cost, saving = cost + fields['tracer_cpu_seconds'], saving + fields['saved_cpu_seconds']
+    assert cost > 0 and saving > 0, fields
+    economics = f'economics: not enough days, cost {cost:.1f} s and saving {saving:.1f} s of CPU on '
+    assert any(line.startswith(economics) for line in shown), (economics, shown)
     [told] = dispatcher.escalations.get_pending()
     assert (told.level, told.category) == (2, EscalationCategory.TEST_UNIT_CACHE_STATE), told
     assert 'rust is on' in told.summary and '10 merge verifies' in told.detail, told
