@@ -704,6 +704,22 @@ class UnblockAutoConfig(BaseModel):
     attended_b3_enabled: bool = Field(default=False)
     b3_merge_cap_per_24h: int = Field(default=6)
     b3_proposal_keep_last: int = Field(default=5)
+    per_task_max_investigations_24h: int = Field(
+        default=15,
+        ge=1,
+        description=(
+            'Per-task runaway cap: investigations in a rolling 24 h '
+            '(orchestrator/src/orchestrator/unblock_auto_cap.py::refuse_over_cap)'
+        ),
+    )
+    per_task_budget_usd: float = Field(
+        default=12.0,
+        gt=0,
+        description=(
+            'Per-task runaway cap: investigation USD since the cap latch was last cleared, '
+            'else lifetime (orchestrator/src/orchestrator/unblock_auto_cap.py::refuse_over_cap)'
+        ),
+    )
 
 
 class ReviewConfig(BaseModel):

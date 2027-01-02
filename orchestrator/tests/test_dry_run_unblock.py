@@ -153,7 +153,8 @@ def _make_config(*, enabled=True, budget_usd=5.0, timeout_seconds=600.0,
                  attended_b3_enabled=False, b3_merge_cap_per_24h=6,
                  b3_proposal_keep_last=5, working_idle_secs=1800.0,
                  invocation_timeout=7200.0, project_root=None,
-                 transcript_archive=None, main_branch='main', sandbox_enabled=False):
+                 transcript_archive=None, main_branch='main', sandbox_enabled=False,
+                 per_task_max_investigations_24h=15, per_task_budget_usd=12.0):
     cfg = MagicMock(spec_set=pydantic_spec(OrchestratorConfig))
     cfg.git.main_branch = main_branch
     cfg.sandbox.enabled = sandbox_enabled
@@ -167,6 +168,8 @@ def _make_config(*, enabled=True, budget_usd=5.0, timeout_seconds=600.0,
     cfg.unblock_auto.attended_b3_enabled = attended_b3_enabled
     cfg.unblock_auto.b3_merge_cap_per_24h = b3_merge_cap_per_24h
     cfg.unblock_auto.b3_proposal_keep_last = b3_proposal_keep_last
+    cfg.unblock_auto.per_task_max_investigations_24h = per_task_max_investigations_24h
+    cfg.unblock_auto.per_task_budget_usd = per_task_budget_usd
     # task 2360: working-regime progress-extension params threaded into
     # dry_run_unblock's _one_attempt invoke_with_cap_retry call.
     cfg.timeouts.working_idle_secs = working_idle_secs
