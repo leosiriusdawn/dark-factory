@@ -8921,15 +8921,34 @@ offline-lane command instead, which the project adds to
 
 ```yaml
 - name: verify-units-record-infra
-  command: 'PROJECT_ROOT="$PWD" uv run --project orchestrator orchestrator verify-cache units record --class infra --config dark-factory-orchestrator.yaml -- <the command that runs the infra units>'
+  command: 'PROJECT_ROOT="$PWD" uv run --project /home/leo/src/dark-factory/orchestrator orchestrator verify-cache units record --class infra --config dark-factory-orchestrator.yaml -- <the command that runs the infra units>'
   names_tests: false
 ```
+
+The command records the checkout that the configuration's `project_root` names,
+and the lane runs it in its own worktree of the landed head. So the project's
+configuration must let the entry move `project_root` there:
+
+- `project_root` is templated on the variable the entry sets, as dark-factory's
+  own is: `project_root: "${PROJECT_ROOT:/home/leo/src/<project>}"`.
+- No `fused_memory.project_id` is declared. The id is derived from
+  `project_root`, and a declared one that disagrees with the worktree's is
+  refused when the configuration loads.
+- `uv run --project` names the dark-factory checkout, which another project's
+  worktree does not contain. In dark-factory's own entry a relative
+  `--project orchestrator` runs the code of the landed head instead.
+
+When it is not run in the checkout `project_root` names, it starts nothing and
+exits 1, naming both. So an entry whose configuration still names the main
+checkout fails, and does not record that checkout.
 
 Do not set `DF_VERIFY_CACHE=off` on it, as the audit's entry does: it would then
 record nothing. It exits 0 when it recorded, also when a unit failed; 77 (no
 verdict) when there was nothing to do, because the class is off or not listed or
 the cache is off by rule; and 1 when it was to record and could not, which its
-printed lines explain. The project command's own output is in
+printed lines explain. That includes a run in which units passed and none was
+recorded, unless the policy never traces them; the lines count the units that
+were not recorded by reason. The project command's own output is in
 `data/orchestrator/verify_units/offline-<class>.log` of the main checkout,
 replaced at each run.
 

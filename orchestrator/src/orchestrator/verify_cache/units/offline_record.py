@@ -36,6 +36,7 @@ from orchestrator.verify_cache.observed_pass import say
 from orchestrator.verify_cache.units.dispatch import Off, TestUnitsAccess, VerifySessions
 from orchestrator.verify_cache.units.documents import (
     NotRecordedReason,
+    SessionReport,
     TestUnitClass,
     TestUnitDecision,
     TestUnitEnding,
@@ -46,6 +47,12 @@ from orchestrator.verify_evidence import Leg
 #: How much of the lane's own limit on a run its command may take: the rest is for stopping the collector
 #: and admitting what it recorded.
 TIME_LIMIT_SHARE: Final = 0.9
+
+#: Why a unit that ran is rightly not recorded, which is no fault of the cache's: it failed, the policy
+#: never traces it, or it is of another class.
+_RIGHTLY_NOT_RECORDED: Final = frozenset({
+    NotRecordedReason.FAILED, NotRecordedReason.NEVER_TRACE, NotRecordedReason.CLASS_OFF,
+})
 
 
 @dataclass(frozen=True)
@@ -179,7 +186,24 @@ def _why_failed(ran: _Ended, unit_class: TestUnitClass) -> str | None:
         return f'the command ran no {unit_class.value} unit'
     if ran.exit_status != 0 and not session.failed_units:
         return f'the command exited {ran.exit_status} though no unit failed'
-    return None
+    return _why_none_recorded(session.report, unit_class)
+
+
+def _why_none_recorded(report: SessionReport, unit_class: TestUnitClass) -> str | None:
+    """Why *report* brought nothing of *unit_class* though units of it passed: no recording, and none that
+    replayed. None when it brought something, or when nothing that passed was to be recorded."""
+    passed = sum(1 for unit in report.units if unit.unit_class is unit_class and unit.ended is TestUnitEnding.PASSED)
+    replayed = any(unit.decision is TestUnitDecision.REPLAY for unit in report.units)
+    if report.recordings or replayed or not passed:
+        return None
+    if report.not_recorded and report.not_recorded.keys() <= _RIGHTLY_NOT_RECORDED:
+        return None
+    return f'none of the {passed} {unit_class.value} units that passed was recorded ({_not_recorded(report)})'
+
+
+def _not_recorded(report: SessionReport) -> str:
+    counts = ', '.join(f'{reason.value} {count}' for reason, count in sorted(report.not_recorded.items()))
+    return f'not recorded: {counts or "nothing says why"}'
 
 
 def _say_what_ran(what: OfflineRecording, ran: _Ended) -> None:
@@ -191,6 +215,8 @@ def _say_what_ran(what: OfflineRecording, ran: _Ended) -> None:
         failed = sum(1 for unit in report.units if unit.ended is TestUnitEnding.FAILED)
         say(f'{decided[TestUnitDecision.REPLAY]} replayed, {decided[TestUnitDecision.RUN]} ran, {failed} failed, '
             f'{len(report.recordings)} recorded, {len(report.divergences)} divergences')
+        if report.not_recorded:
+            say(_not_recorded(report))
     for fault in ran.session.faults:
         say(f'fault: {fault}')
 

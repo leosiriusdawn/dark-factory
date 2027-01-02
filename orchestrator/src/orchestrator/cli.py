@@ -634,8 +634,11 @@ def verify_cache_units_record_cmd(config: OrchestratorConfig, unit_class: str, c
     It starts nothing when verify_cache does not allow the class or does not list it there, under DF_VERIFY_CACHE=off
     and while the kill switch is on. It then exits 77 when the offline lane says it reads that status
     (DF_LANE_READS_NO_VERDICT=1, shared/src/shared/lane_probe.py::NO_VERDICT_EXIT_STATUS), else 0. Otherwise it exits
-    0 when the units ran and what they brought was recorded, and 1 when it could not record them. A unit that fails
-    changes neither: it is not recorded, and is a verify's to report.
+    0 when the units ran and what they brought was recorded, and 1 when it could not record them, as when units passed
+    and none of them was recorded. A unit that fails changes neither: it is not recorded, and is a verify's to report.
+
+    The tree recorded is the configuration's project_root, and it must be run in that checkout: it exits 1 when it is
+    run in another, so a lane's entry never records the main checkout instead of the lane's worktree.
     """
     from shared.lane_probe import lane_reads_no_verdict
 
@@ -657,6 +660,11 @@ def verify_cache_units_record_cmd(config: OrchestratorConfig, unit_class: str, c
         main_checkout = main_checkout_of(tree)
     except CheckoutRootError as exc:
         raise click.ClickException(f'cannot find the main checkout of {tree}: {exc}') from exc
+    cwd = Path.cwd()
+    if resolve_code_checkout(cwd) != tree.resolve():
+        raise click.ClickException(
+            f'the configuration\'s project_root is {tree}, and the command is run in {cwd}, which is not in that '
+            'checkout: nothing is run there')
     task_server_url = config.fused_memory.url
     access = TestUnitsAccess.on_dispatcher(
         main_checkout, registry=Registry(registry_db_path(main_checkout)), deployed=deployed,

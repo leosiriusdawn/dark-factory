@@ -24,11 +24,13 @@ pytestmark = pytest.mark.medium
 
 
 class _Lane:
-    """A lane worktree of a main checkout, with a config beside them whose project_root is the lane."""
+    """A lane worktree of a main checkout, in which the command is run, and a config beside them whose
+    project_root is the lane."""
 
     def __init__(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         self.checkout, self.tree = main_checkout_with_lane(tmp_path)
         monkeypatch.setenv('ORCH_PROJECT_ROOT', str(self.tree))
+        monkeypatch.chdir(self.tree)
         self.config = tmp_path / 'dark-factory-orchestrator.yaml'
         self.config.write_text(yaml.dump({
             'project_root': str(self.tree), 'verify_cache': {'units_infra': 'auto'},
@@ -94,6 +96,31 @@ def test_everything_after_the_dashes_is_the_projects_command_in_the_tree(lane, m
     assert what.timeout_secs == 1000 * offline_record.TIME_LIMIT_SHARE
     assert registry == registry_db_path(lane.checkout) and run_id.startswith('offline-record-')
     assert what.log_path.is_relative_to(lane.checkout / 'data')
+
+
+def test_it_may_be_run_below_the_root_of_its_tree(lane, monkeypatch):
+    below = lane.tree / 'scripts'
+    below.mkdir()
+    monkeypatch.chdir(below)
+
+    result = lane.record('--class', 'infra', '--', 'true')
+
+    assert 'units_offline_recording does not list infra' in result.output, result.output
+
+
+@pytest.mark.parametrize('elsewhere', ['the main checkout', 'no checkout'])
+def test_a_configuration_that_names_another_tree_than_it_is_run_in_is_an_error_that_names_both(
+    lane, tmp_path, monkeypatch, elsewhere,
+):
+    cwd = lane.checkout if elsewhere == 'the main checkout' else tmp_path
+    monkeypatch.chdir(cwd)
+    started = tmp_path / 'started'
+
+    result = lane.record('--class', 'infra', '--', 'touch', str(started))
+
+    assert result.exit_code == 1, result.output
+    assert f'project_root is {lane.tree}' in result.output and f'run in {cwd}' in result.output
+    assert not started.exists()
 
 
 def test_a_tree_in_no_checkout_is_an_error_that_names_it(tmp_path, monkeypatch):

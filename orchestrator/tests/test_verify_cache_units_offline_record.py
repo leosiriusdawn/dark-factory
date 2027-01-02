@@ -178,7 +178,30 @@ class TestWhatItRecords:
 
         assert await scene.record() is RecordOutcome.RECORDED
         assert len(await scene.stored()) == 1
-        assert '1 failed' in capsys.readouterr().out
+        out = capsys.readouterr().out
+        assert '1 failed' in out and 'not recorded: failed 1' in out
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(('units', 'not_recorded'), [
+        ((_ran(ended=docs.TestUnitEnding.FAILED),), {docs.NotRecordedReason.FAILED: 1}),
+        ((_ran(), _ran(_OTHER, ended=docs.TestUnitEnding.FAILED)),
+         {docs.NotRecordedReason.NEVER_TRACE: 1, docs.NotRecordedReason.FAILED: 1}),
+    ], ids=['every unit failed', 'the one that passed is never traced'])
+    async def test_what_was_not_to_be_recorded_changes_nothing(self, scene, units, not_recorded):
+        scene.command = _Command(
+            left=report(units=units, not_recorded=not_recorded),
+            records=(first_use(), entered(), ended(exit_code=1)), exit_status=1)
+
+        assert await scene.record() is RecordOutcome.RECORDED
+        assert len(scene.rows()) == 1
+
+    @pytest.mark.asyncio
+    async def test_a_unit_that_could_not_be_recorded_beside_one_that_replayed_is_only_said(self, scene, capsys):
+        scene.command.left = report(
+            units=(*_REPLAYED.units, _ran(_OTHER)), not_recorded={docs.NotRecordedReason.WROTE_OUTSIDE: 1})
+
+        assert await scene.record() is RecordOutcome.RECORDED
+        assert 'not recorded: wrote_outside 1' in capsys.readouterr().out
 
 
 class TestNothingToDo:
@@ -211,6 +234,10 @@ class TestNothingToDo:
         await self._nothing(scene, capsys, 'two leaks')
 
 
+def _unrecorded(not_recorded: dict[docs.NotRecordedReason, int], *units: docs.TestUnitReport) -> _Command:
+    return _Command(left=report(units=units or (_ran(),), not_recorded=not_recorded))
+
+
 _COULD_NOT: dict[str, tuple[Callable[[], _Command], str]] = {
     'never used the session': (lambda: _Command(left=None, records=()), 'never used'),
     'left no report': (lambda: _Command(left=None), 'no_report'),
@@ -222,6 +249,17 @@ _COULD_NOT: dict[str, tuple[Callable[[], _Command], str]] = {
         lambda: _Command(left=report(units=(_ran(),), not_recorded={docs.NotRecordedReason.UNTRACED: 1})), 'tracer'),
     'had a canary that failed': (
         lambda: _Command(left=report(units=(_ran(),), canary=docs.CanaryState.FAILED)), 'canary'),
+    'left no trace that could be read': (
+        lambda: _unrecorded({docs.NotRecordedReason.UNREADABLE_TRACE: 1}),
+        'none of the 1 infra units that passed was recorded (not recorded: unreadable_trace 1)'),
+    'left units whose files the collector could not read': (
+        lambda: _unrecorded({docs.NotRecordedReason.FAULT: 2}, _ran(), _ran(_OTHER)),
+        'none of the 2 infra units that passed was recorded (not recorded: fault 2)'),
+    'had one unit fail and none of the others recorded': (
+        lambda: _unrecorded(
+            {docs.NotRecordedReason.FAILED: 1, docs.NotRecordedReason.LIVE: 1},
+            _ran(), _ran(_OTHER, ended=docs.TestUnitEnding.FAILED)),
+        'none of the 1 infra units that passed was recorded (not recorded: failed 1, live 1)'),
 }
 
 
