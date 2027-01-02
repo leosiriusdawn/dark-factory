@@ -53,8 +53,9 @@ def _pin(kind: docs.DivergenceKind, subject: str = UNIT, unit_class: docs.TestUn
 
 
 def _facts(**changes: object) -> state.ClassFacts:
-    """A class of one recorded unit with no pins, on one host that passes its canary, with *changes*."""
-    facts = state.ClassFacts(pins=(), hosts=(_host(),), recorded_units=frozenset({UNIT}))
+    """A class of one recorded unit with no pins and no day counted, on one host that passes its canary,
+    with *changes*."""
+    facts = state.ClassFacts(pins=(), hosts=(_host(),), recorded_units=frozenset({UNIT}), days=())
     return dataclasses.replace(facts, **changes)
 
 

@@ -34,7 +34,7 @@ from typing import Any, Final, NamedTuple, TypeVar
 from orchestrator.verify_cache.instants import datetime_or_none, iso_or_none, require_aware, utc_now
 from orchestrator.verify_cache.recording import RECORDING_MAX_AGE
 from orchestrator.verify_cache.registry import in_transaction, read_only, registry_db_path
-from orchestrator.verify_cache.units import state, state_rows
+from orchestrator.verify_cache.units import economics, economics_rows, state, state_rows
 from orchestrator.verify_cache.units.documents import (
     Citation,
     CitedBuild,
@@ -143,7 +143,7 @@ CREATE TABLE IF NOT EXISTS test_unit_pins (
     PRIMARY KEY (subject_kind, subject)
 );
 """
-_SCHEMA = _RECORDINGS_SCHEMA + state_rows.SCHEMA
+_SCHEMA = _RECORDINGS_SCHEMA + state_rows.SCHEMA + economics_rows.SCHEMA
 
 
 @dataclass(frozen=True)
@@ -240,6 +240,10 @@ class ClassSummary:
     def conditions(self, now: datetime) -> tuple[ConditionStatus, ...]:
         """Every condition of its turning on, as the loop would judge it *now*."""
         return state.conditions(self.record or ClassRecord.started(self.unit_class, now), self.facts, now)
+
+    def week(self, now: datetime) -> economics.Week:
+        """What it cost and saved in the week that ends *now*, as the loop would judge it."""
+        return economics.week(self.facts.days, state.day_of(now))
 
 
 @dataclass(frozen=True)
@@ -429,7 +433,8 @@ class TestUnitStore:
 
     async def count_verify(self, verify: TestUnitsRecord, *, evidence_event_id: int) -> None:
         """Add what *verify*, event *evidence_event_id*, brought to the clean period of each class it
-        allowed, and keep what it showed of them on its host. With no report it opens no store."""
+        allowed, and what it spent on each to the class's day, and keep what it showed of them on its host.
+        With no report it opens no store."""
         host = verify.host
         if host is None or not verify.reports:
             return
@@ -878,19 +883,37 @@ def _note_hosts(conn: sqlite3.Connection, verify: TestUnitsRecord, name: str, no
 def _count_verify(
     conn: sqlite3.Connection, verify: TestUnitsRecord, host: str, evidence_event_id: int, now: datetime,
 ) -> None:
+    recorded = _recorded_units(conn, now - RECORDING_MAX_AGE)
     for unit_class in sorted(verify.classes):
         state_rows.write_class_record(conn, state.counted(_class_record(conn, unit_class, now), verify), now)
+        spent = economics.spent(verify, unit_class)
+        if spent is not None:
+            economics_rows.add_to_day(
+                conn, unit_class, state.day_of(now), spent, recorded_units=len(recorded.get(unit_class, ())),
+                misses=economics.changed_misses(
+                    verify, unit_class, lambda program: _facts_built_before(conn, program, evidence_event_id)),
+            )
     state_rows.write_sightings(conn, state.seen(verify, host, evidence_event_id, now))
+
+
+def _facts_built_before(conn: sqlite3.Connection, program: str, evidence_event_id: int) -> Iterator[Mapping[str, str]]:
+    """The facts of each build recording of *program* that the verify event *evidence_event_id* did not
+    make, most recent first, each read when it is asked for."""
+    for (facts,) in conn.execute(
+        'SELECT facts FROM test_unit_builds WHERE program = ? AND evidence_event_id <> ? ORDER BY build_id DESC',
+        (program, evidence_event_id),
+    ):
+        yield json.loads(facts)
 
 
 def _decide_states(
     conn: sqlite3.Connection, classes: Sequence[TestUnitClass], now: datetime,
 ) -> tuple[state.Notice, ...]:
-    pins, hosts = _pins(conn), state_rows.host_records(conn)
+    pins, hosts, days = _pins(conn), state_rows.host_records(conn), economics_rows.class_days(conn)
     recorded = _recorded_units(conn, now - RECORDING_MAX_AGE)
     notices: list[state.Notice] = []
     for unit_class in classes:
-        facts = _class_facts(unit_class, pins, hosts, recorded)
+        facts = _class_facts(unit_class, pins, hosts, recorded, days)
         record = _class_record(conn, unit_class, now)
         moved = state.moved(record, facts, now)
         if moved.record != record:
@@ -902,11 +925,13 @@ def _decide_states(
 
 def _class_facts(
     unit_class: TestUnitClass, pins: tuple[Pin, ...], hosts: tuple[HostRecord, ...],
-    recorded: Mapping[TestUnitClass, frozenset[str]],
+    recorded: Mapping[TestUnitClass, frozenset[str]], days: Mapping[TestUnitClass, tuple[economics.ClassDay, ...]],
 ) -> ClassFacts:
-    """What *unit_class* is judged by: its own of *pins*, every one of *hosts*, and its *recorded* units."""
+    """What *unit_class* is judged by: its own of *pins*, every one of *hosts*, and its *recorded* units and *days*."""
     return ClassFacts(
-        tuple(pin for pin in pins if pin.unit_class is unit_class), hosts, recorded.get(unit_class, frozenset()))
+        tuple(pin for pin in pins if pin.unit_class is unit_class), hosts, recorded.get(unit_class, frozenset()),
+        days.get(unit_class, ()),
+    )
 
 
 def _recorded_units(conn: sqlite3.Connection, cutoff: datetime) -> Mapping[TestUnitClass, frozenset[str]]:
@@ -1053,6 +1078,7 @@ def _summarize(path: Path, conn: sqlite3.Connection | None, cutoff: datetime) ->
         hosts=read('test_unit_hosts', state_rows.host_records, ()),
         recorded=read('test_unit_recordings', lambda conn: _recorded_units(conn, cutoff), {}),
         sightings=read('test_unit_sightings', state_rows.sightings, ()),
+        days=read('test_unit_days', economics_rows.class_days, {}),
     )
     return TestUnitSummary(path, True, _class_summaries(rows), rows.hosts)
 
@@ -1075,6 +1101,7 @@ class _Rows:
     hosts: tuple[HostRecord, ...] = ()
     recorded: Mapping[TestUnitClass, frozenset[str]] = field(default_factory=dict)
     sightings: tuple[Sighting, ...] = ()
+    days: Mapping[TestUnitClass, tuple[economics.ClassDay, ...]] = field(default_factory=dict)
 
 
 def _class_summaries(rows: _Rows) -> Mapping[TestUnitClass, ClassSummary]:
@@ -1082,7 +1109,7 @@ def _class_summaries(rows: _Rows) -> Mapping[TestUnitClass, ClassSummary]:
     for unit_class in TestUnitClass:
         recordings = rows.recordings.get(unit_class, _Counts())
         builds = rows.builds.get(unit_class, _Counts())
-        facts = _class_facts(unit_class, rows.pins, rows.hosts, rows.recorded)
+        facts = _class_facts(unit_class, rows.pins, rows.hosts, rows.recorded, rows.days)
         record = rows.records.get(unit_class)
         summaries[unit_class] = ClassSummary(
             unit_class=unit_class, record=record, recordings=recordings.live, builds=builds.live, facts=facts,

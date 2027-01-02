@@ -242,7 +242,7 @@ class _Days:
 
     async def days(self, unit_class: docs.TestUnitClass = RUST) -> dict[int, ClassDay]:
         """The days of *unit_class*'s week, by how many days ago they were."""
-        week = (await self.store.summary()).classes[unit_class].economics(self.now)
+        week = (await self.store.summary()).classes[unit_class].week(self.now)
         return {(self.now.date() - day.day).days: day for day in week.days}
 
     async def changed(self) -> dict[int, int]:

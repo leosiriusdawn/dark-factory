@@ -29,6 +29,7 @@ from orchestrator.verify_cache.units.documents import (
     TestUnitDecision,
     rust_unit_program,
 )
+from orchestrator.verify_cache.units.economics import ClassDay
 from orchestrator.verify_cache.units.pins import Pin, PinSubject
 from orchestrator.verify_cache.units.verify_record import LegSession, TestUnitsRecord
 
@@ -177,12 +178,13 @@ class HostRecord:
 
 @dataclass(frozen=True)
 class ClassFacts:
-    """What a class is judged by beside its own record: its pins, every host's record, and the units
-    of it that have a live recording."""
+    """What a class is judged by beside its own record: its pins, every host's record, the units of it
+    that have a live recording, and what it cost and saved on each day."""
 
     pins: tuple[Pin, ...]
     hosts: tuple[HostRecord, ...]
     recorded_units: frozenset[str]
+    days: tuple[ClassDay, ...]
 
 
 class SightingKind(StrEnum):
