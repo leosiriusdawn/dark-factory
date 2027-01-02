@@ -101,6 +101,7 @@ NO_ROWS_KIND_BY_SECTION = {
     'queue depth by day': 'merge_heartbeat',
     'queued to first verify, by day of landing': 'merge_finalized',
     'queued to landed, by day of landing': 'merge_finalized',
+    'requests available and taken at dispatch': 'chain_depth_reason merge_verify',
     'verifies that passed over a known red': 'over_known_red merge_verify',
     'known-red releases, by source and by release count': 'merge_main_red_release',
     'leaks by class': 'classified merge_schedule_leak',
@@ -111,6 +112,7 @@ NO_ROWS_KIND_BY_SECTION = {
 COUNTED_SECTIONS = frozenset({
     'queued to first verify, by day of landing',
     'queued to landed, by day of landing',
+    'requests available and taken at dispatch',
 })
 
 #: The lineage shadow's sections (task 13293), after the batch evidence's; each opens with its counting rule.
@@ -172,7 +174,9 @@ def assert_no_rows_report(out: str) -> None:
 def run_readout(
     db: Path, capsys: pytest.CaptureFixture[str], *, window: str = '7d', now: datetime | None = None,
 ) -> str:
-    code = readout.main(['--db', str(db), '--window', window], now=now or datetime.now(UTC))
+    code = readout.main(
+        ['--db', str(db), '--project-root', str(db.parent), '--window', window], now=now or datetime.now(UTC),
+    )
     captured = capsys.readouterr()
     assert code == 0, captured.err
     return captured.out
@@ -248,7 +252,9 @@ class TestRim:
     def test_a_missing_db_exits_2_naming_it_and_is_not_created(self, tmp_path, capsys):
         absent = tmp_path / 'absent.db'
 
-        code = readout.main(['--db', str(absent), '--window', '7d'], now=datetime.now(UTC))
+        code = readout.main(
+            ['--db', str(absent), '--project-root', str(tmp_path), '--window', '7d'], now=datetime.now(UTC),
+        )
 
         assert code == 2
         assert str(absent.resolve()) in capsys.readouterr().err
@@ -256,7 +262,10 @@ class TestRim:
 
     @pytest.mark.parametrize('window', ['7x', '0d', '2026-12-14..2026-12-01'])
     def test_a_malformed_window_exits_2(self, tmp_path, capsys, window):
-        code = readout.main(['--db', str(empty_events_db(tmp_path)), '--window', window], now=datetime.now(UTC))
+        code = readout.main(
+            ['--db', str(empty_events_db(tmp_path)), '--project-root', str(tmp_path), '--window', window],
+            now=datetime.now(UTC),
+        )
 
         assert code == 2
         assert window in capsys.readouterr().err
@@ -335,7 +344,10 @@ class TestRim:
         with closing(sqlite3.connect(db)) as conn, conn:
             conn.execute('UPDATE events SET timestamp=? WHERE id=?', ('2026-12-14T12:00:00+00:00 garbled', row_id))
 
-        code = readout.main(['--db', str(db), '--window', '7d'], now=datetime(2026, 12, 14, 13, 0, tzinfo=UTC))
+        code = readout.main(
+            ['--db', str(db), '--project-root', str(tmp_path), '--window', '7d'],
+            now=datetime(2026, 12, 14, 13, 0, tzinfo=UTC),
+        )
 
         err = capsys.readouterr().err
         assert code == 2

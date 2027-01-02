@@ -1286,7 +1286,9 @@ _KNOWN_RED_SECTIONS = frozenset({
 
 
 def _run_readout(db: Path, capsys: pytest.CaptureFixture[str]) -> str:
-    code = readout.main(['--db', str(db), '--window', '1d'], now=_a_minute_after_the_last_row(db))
+    code = readout.main(
+        ['--db', str(db), '--project-root', str(db.parent), '--window', '1d'], now=_a_minute_after_the_last_row(db),
+    )
     captured = capsys.readouterr()
     assert code == 0, captured.err
     return captured.out

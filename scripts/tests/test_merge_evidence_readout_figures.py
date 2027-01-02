@@ -12,8 +12,18 @@ from pathlib import Path
 
 import merge_evidence_readout as readout
 import pytest
-from merge_verify_rows import Row, cancelled, cascade, finalized, queued, verified
+from merge_verify_rows import (
+    Row,
+    cancelled,
+    cascade,
+    finalized,
+    observed,
+    plan_of,
+    queued,
+    verified,
+)
 from orchestrator.known_red_wire import CoveredCheck, covered_checks_field
+from orchestrator.merge_lane.batch_rule import Kind
 from orchestrator.merge_lane.verify_cancellation import VerifyCancelCause
 
 #: A Sunday, 2026-W51; the default window is the seven days that end a day later.
@@ -212,3 +222,91 @@ class TestWhatACascadeCost:
             '  finished or not started, no passing verify found: 2',
             '  elapsed not recorded: 1',
         ]
+
+
+def sized_dispatch(minute: float, available: int, kinds: dict[str, Kind]) -> list[Row]:
+    """A batch the rule planned as *kinds* from *available* requests: its verify row and its observation."""
+    requests, commit = list(kinds), f'{next(iter(kinds))}-batch'
+    return [
+        verified(f'task-of-{requests[0]}', requests, at(minute), 60.0, merge_sha=commit, available=available),
+        observed(requests, at(minute), merge_commit=commit, plan=plan_of(kinds)),
+    ]
+
+
+def new_members(*requests: str) -> dict[str, Kind]:
+    return dict.fromkeys(requests, Kind.NEW)
+
+
+class TestAvailableAndTaken:
+    TITLE = 'requests available and taken at dispatch'
+
+    def configure(self, project_root: Path, text: str) -> Path:
+        path = project_root / 'dark-factory-orchestrator.yaml'
+        path.write_text(text, encoding='utf-8')
+        return path
+
+    def test_a_dispatch_that_took_all_three_available_beside_one_that_had_one(self, report):
+        out = report([
+            *sized_dispatch(0, 3, new_members('mr-1', 'mr-2', 'mr-3')),
+            *sized_dispatch(10, 1, new_members('mr-4')),
+            *sized_dispatch(20, 1, new_members('mr-5')),
+            *sized_dispatch(30, 2, new_members('mr-6')),
+        ])
+
+        assert counted(out[self.TITLE]) == [
+            '  two or more available: 2 of 4 (50.0%)',
+            '  reached a cap (12 new, 24 in all): 0 of 4 (0.0%)',
+            '  available 1, taken 1: 2',
+            '  available 2, taken 1: 1',
+            '  available 3, taken 3: 1',
+        ]
+
+    def test_a_verify_the_rule_did_not_size_is_no_dispatch(self, report):
+        out = report([verified('t1', ['mr-1'], at(0), 60.0)])
+
+        assert counted(out[self.TITLE]) == ['  no chain_depth_reason merge_verify rows yet']
+
+    def test_a_sized_dispatch_with_no_observation_counts_as_available_and_not_in_the_cap_share(self, report):
+        out = report([
+            *sized_dispatch(0, 2, new_members('mr-1', 'mr-2')),
+            verified('t3', ['mr-3', 'mr-4'], at(10), 60.0, merge_sha='unobserved', available=2),
+        ])
+
+        assert counted(out[self.TITLE]) == [
+            '  two or more available: 2 of 2 (100.0%)',
+            '  reached a cap (12 new, 24 in all): 0 of 1 (0.0%)',
+            '  available 2, taken 2: 1',
+            '  plan not recorded: 1',
+        ]
+
+    def test_the_caps_are_the_projects_and_a_cleared_member_is_not_a_new_one(self, report, tmp_path):
+        self.configure(tmp_path, 'merge_evidence: {max_fresh: 3}\n')
+
+        out = report([
+            *sized_dispatch(0, 3, new_members('mr-1', 'mr-2', 'mr-3')),
+            *sized_dispatch(10, 3, {**new_members('mr-4', 'mr-5'), 'mr-6': Kind.CLEARED}),
+        ])
+
+        assert '  reached a cap (3 new, 24 in all): 1 of 2 (50.0%)' in out[self.TITLE]
+
+    def test_new_and_cleared_members_reach_the_cap_on_all_members_together(self, report, tmp_path):
+        self.configure(tmp_path, 'merge_evidence: {max_total: 3}\n')
+
+        out = report(sized_dispatch(0, 3, {**new_members('mr-1', 'mr-2'), 'mr-3': Kind.CLEARED}))
+
+        assert '  reached a cap (12 new, 3 in all): 1 of 1 (100.0%)' in out[self.TITLE]
+
+    @pytest.mark.parametrize(
+        'text', ['merge_evidence: {max_fresh: [', 'merge_evidence: {max_fresh: 0}\n'], ids=['does not parse', 'refused'],
+    )
+    def test_a_config_that_does_not_parse_or_is_refused_exits_2_naming_it(
+        self, make_runs_db, tmp_path, capsys, text,
+    ):
+        config = self.configure(tmp_path, text)
+
+        code = readout.main(['--db', str(make_runs_db()), '--project-root', str(tmp_path)], now=T0)
+
+        captured = capsys.readouterr()
+        assert code == 2
+        assert str(config) in captured.err
+        assert captured.out == ''

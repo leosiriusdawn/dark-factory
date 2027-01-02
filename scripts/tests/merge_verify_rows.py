@@ -12,6 +12,7 @@ from datetime import datetime
 from typing import Any
 
 import _checkout as _checkout
+from orchestrator.merge_lane.batch_rule import Candidate, Kind, RateCounts, Rates, RulePlan
 from orchestrator.merge_lane.lineage_shadow import (
     CascadeDifference,
     ShadowFinding,
@@ -19,12 +20,16 @@ from orchestrator.merge_lane.lineage_shadow import (
     ShadowSite,
     merge_lineage_shadow_data,
 )
+from orchestrator.merge_lane.observation import ChainBuild, merge_observation_data
+from orchestrator.merge_lane.tested_tree import TestedTree, TreeMember
 from orchestrator.merge_lane.verify_cancellation import (
     VerifyCancel,
     VerifyCancelCause,
     VerifyDurationWindow,
     merge_verify_cancelled_data,
 )
+from orchestrator.merge_verify_facts import ChainDepthReason
+from shared.merge_evidence import Check, CheckKind, Evidence, FailingChecks, VerdictFacts
 from shared.run_events import EventType
 
 Row = dict[str, Any]
@@ -44,12 +49,16 @@ def finalized(task: str, request: str, at: datetime, state: str = 'done') -> Row
 
 def verified(
     task: str, requests: Sequence[str], end: datetime, secs: float, *,
-    passed: bool = True, runner: str = 'local', merge_sha: str = 'c0' * 20, **extra: Any,
+    passed: bool = True, runner: str = 'local', merge_sha: str = 'c0' * 20, available: int | None = None, **extra: Any,
 ) -> Row:
-    """A completed verify of *requests*, owner first, that ran *secs* seconds and ended at *end*."""
+    """A completed verify of *requests*, owner first, that ran *secs* seconds and ended at *end*.
+
+    The batch rule sized it from *available* requests; None is a dispatch the rule was not asked about.
+    """
+    sized = None if available is None else ChainDepthReason.cost_rule(pass_estimate=0.9, queue_depth=available)
     return _row(EventType.merge_verify, end, task, {
         'runner': runner, 'merge_sha': merge_sha, 'passed': passed, 'duration_ms': round(secs * 1000),
-        'chain_request_ids': list(requests), **extra,
+        'chain_request_ids': list(requests), 'chain_depth_reason': None if sized is None else sized.wire(), **extra,
     })
 
 
@@ -81,3 +90,36 @@ def cascade(task: str, request: str, at: datetime, *, running: bool, elapsed_sec
     body = CascadeDifference('mr-head', ('dead' * 10,), request, task, running, elapsed_secs)
     row = ShadowRow(ShadowSite.CASCADE, ShadowFinding.DIFFERENCE, at.timestamp(), body)
     return _row(EventType.merge_lineage_shadow, at, None, merge_lineage_shadow_data(row))
+
+
+def plan_of(kinds: Mapping[str, Kind]) -> RulePlan:
+    """A batch rule's plan of the requests of *kinds*, front first."""
+    return RulePlan(
+        members=tuple(Candidate(request, kind) for request, kind in kinds.items()),
+        pass_chance=0.9, cost=1.0, converged=True, scanning=True,
+        rates=Rates(0.14, 0.01, 0.15, 0.05, n=RateCounts(0, 0, 0, 0)),
+    )
+
+
+def tree_of(requests: Sequence[str], merge_commit: str) -> TestedTree:
+    """*requests* merged onto main one after another, the last of them at *merge_commit*."""
+    commits = [*(f'{request}-merged' for request in requests[:-1]), merge_commit]
+    return TestedTree(base_commit='main0' * 8, root_commit='main0' * 8, members=tuple(
+        TreeMember(request, f'task-of-{request}', commit, tip=f'{request}-tip', own=True)
+        for request, commit in zip(requests, commits, strict=True)
+    ))
+
+
+def observed(
+    requests: Sequence[str], at: datetime, *, merge_commit: str, red: bool = False, plan: RulePlan | None = None,
+) -> Row:
+    """The merge_observation of a batch verified at *merge_commit*; its observation id is ``obs-<merge_commit>``."""
+    failing = FailingChecks((Check(CheckKind.TEST, None, 'tests/test_a.py::test_a'),), complete=True, blocker=None)
+    facts = VerdictFacts(
+        Evidence.RED if red else Evidence.PASS, None, failing if red else None, duration_secs=60.0, host='local',
+    )
+    return _row(EventType.merge_observation, at, f'task-of-{requests[0]}', merge_observation_data(
+        observation_id=f'obs-{merge_commit}', request_id=requests[0], merge_commit=merge_commit,
+        tree=tree_of(requests, merge_commit), facts=facts, rule_plan=plan,
+        chain_build=ChainBuild(reserved=len(requests), built=len(requests), truncated_reason=None),
+    ))
