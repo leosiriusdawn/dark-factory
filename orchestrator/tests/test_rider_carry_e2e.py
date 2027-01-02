@@ -521,3 +521,70 @@ async def test_row_10c_a_plan_that_lost_its_rider_records_releases_the_rider(hos
 
     assert host.released() == [(rider, 'records_lost')]
     assert await host.agreed() == set()
+
+
+async def _stage_a_stale_stamp(host: HostRun, outage: Outage) -> None:
+    """A review stamps the second rider; the replan after it gives that rider a step no session does, and the store can no longer be told."""
+    _about_c, rider = host.riders
+    await host.dispatch(rider)
+    sha = await host.commit(A, B)
+    host.implement = lambda: host.finish(sha)
+
+    def replan() -> None:
+        host.plan_steps('fix-1', riders={rider: 'again'})
+        host.implement = lambda: host.finish(sha, leave=(rider,))
+        outage.begin('release_rider', 'stamp_rider_deliverability')
+
+    host.sessions[SpawnSite.ARCHITECT_REPLAN] = replan
+    await host.review(BLOCKING_REVIEW, CLEAN_REVIEW)
+    assert 'deliverable_at' in (await host.row(rider))['metadata']['rider_ledger']
+
+
+@pytest.mark.defect('review:8440:e6b48dbdb260')
+async def test_a_rider_left_stamped_by_an_earlier_review_is_released_before_the_branch_is_queued(
+    host: HostRun, outage: Outage,
+) -> None:
+    _about_c, rider = host.riders
+    await _stage_a_stale_stamp(host, outage)
+    outage.end()
+
+    await host.submit()
+
+    assert host.released() == [(rider, 'steps_undone')]
+    assert await host.agreed() == set()
+    await host.land()
+    assert (await host.row(rider))['status'] == 'pending'
+
+
+@pytest.mark.defect('review:8440:e6b48dbdb260')
+async def test_a_host_with_a_rider_left_stamped_is_not_queued_while_the_store_fails(
+    host: HostRun, outage: Outage,
+) -> None:
+    await _stage_a_stale_stamp(host, outage)
+
+    await host.assert_held()
+
+    assert host.released() == []
+
+
+async def test_a_train_member_is_not_parked_on_unconfirmed_carries(host: HostRun, outage: Outage) -> None:
+    """A parked member lands with its train, and crosses no merge phase of its own again."""
+    _about_c, rider = host.riders
+    await host.dispatch(rider)
+    sha = await host.commit(A, B)
+    host.implement = lambda: host.finish(sha)
+    await host.review()
+    host.wf.task['metadata']['train'] = {'id': 'train-1', 'order': 1, 'members': [str(host.host), '999']}
+    outage.begin('find_tasks_by_metadata')
+
+    await host.assert_held()
+
+
+async def test_a_host_that_carries_nothing_merges_through_a_failed_lookup(host: HostRun, outage: Outage) -> None:
+    await host.dispatch()
+    sha = await host.commit(A, B)
+    host.implement = lambda: host.finish(sha)
+    await host.review()
+    outage.begin('find_tasks_by_metadata')
+
+    await host.submit()
