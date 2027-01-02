@@ -11,21 +11,22 @@ Contract: ``plans/remote-agent-workers-prd.md`` §7.
 from __future__ import annotations
 
 import asyncio
-from dataclasses import dataclass
+from collections.abc import Mapping
+from dataclasses import dataclass, field
 from typing import Final, TypeAlias
 
 from escalation.queue import EscalationQueue
 from shared.cost_store import CostStore
 from shared.project_layout import agent_attempts_db, escalation_queue_dir, runs_db
 
-from orchestrator.agent_attempt_state import LeasePolicy, LeaseRefused
+from orchestrator.agent_attempt_state import EffectOutcome, LeasePolicy, LeaseRefused
 from orchestrator.agent_charges import AttemptCharges
 from orchestrator.agent_ledger import AgentLedger, LedgerUnavailable
 from orchestrator.agent_owner_request import RequestRefused, ask_owner
 from orchestrator.agent_protocol import RequestRef
 from orchestrator.agent_recovery import AbandonOrder, AgentRecovery, RecoveryReport
 from orchestrator.agent_recovery_escalations import AttemptEscalations
-from orchestrator.agent_recovery_requests import abandon_arguments
+from orchestrator.agent_recovery_requests import abandon_arguments, effect_arguments
 from orchestrator.agent_review import ReviewPublisher, workspace_of_task
 from orchestrator.agent_transport import AgentTransport
 from orchestrator.config import EscalationConfig, OrchestratorConfig
@@ -43,6 +44,8 @@ class RecoverRequest:
     ref: RequestRef
     operator: str
     reason: str
+    effects: Mapping[str, EffectOutcome] = field(default_factory=dict)
+    """What the operator found out that its open tool calls did, by call id."""
 
 
 @dataclass(frozen=True)
@@ -68,8 +71,8 @@ async def _act(request: RecoveryRequest, config: OrchestratorConfig) -> Recovery
         async with CostStore(runs_db(config.project_root)) as cost_store:
             recovery = _recovery_of_a_stopped_project(config, cost_store)
             match request:
-                case RecoverRequest(ref=ref, operator=operator, reason=reason):
-                    return await recovery.recover(ref, operator=operator, reason=reason)
+                case RecoverRequest(ref=ref, operator=operator, reason=reason, effects=effects):
+                    return await recovery.recover(ref, operator=operator, reason=reason, effects=effects)
                 case AbandonRequest(ref=ref, order=order):
                     return await recovery.abandon(ref, order)
     except (LeaseRefused, LedgerUnavailable) as refused:
@@ -104,8 +107,9 @@ def _recovery_of_a_stopped_project(config: OrchestratorConfig, cost_store: CostS
 def _ask(request: RecoveryRequest, escalation: EscalationConfig, locked: ProjectLocked) -> RecoveryReport:
     identity = {'request_id': str(request.ref.request_id), 'generation': request.ref.generation}
     match request:
-        case RecoverRequest(operator=operator, reason=reason):
-            tool, arguments = 'recover_agent_attempt', {'operator': operator, 'reason': reason}
+        case RecoverRequest(operator=operator, reason=reason, effects=effects):
+            told = {'effects': effect_arguments(effects)} if effects else {}
+            tool, arguments = 'recover_agent_attempt', {'operator': operator, 'reason': reason, **told}
         case AbandonRequest(order=order):
             tool, arguments = 'abandon_agent_attempt', abandon_arguments(order)
     answer = ask_owner(escalation, locked, tool, {**identity, **arguments}, timeout_secs=_ANSWER_TIMEOUT_SECS)

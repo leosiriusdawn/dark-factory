@@ -2,14 +2,17 @@
 
 from __future__ import annotations
 
+import dataclasses
 from typing import Any
 
 import pytest
 from _agent_worker_peer import NO_INPUTS, review_spec
 from shared.backends import Backend
 from shared.billing_mode import BillingMode
+from shared.mcp_tool_catalogue import McpServer
 
 from orchestrator.agent_protocol import InputEntry, InputKind, InputManifest, OutputKind
+from orchestrator.agent_tool_policies import relayed_tools
 from orchestrator.agent_worker_profiles import (
     ProfileRefused,
     WorkerProfile,
@@ -17,7 +20,7 @@ from orchestrator.agent_worker_profiles import (
     profile_named,
     profile_of_role,
 )
-from orchestrator.agents.roles import IMPLEMENTER, REVIEWER_COMPREHENSIVE
+from orchestrator.agents.roles import IMPLEMENTER, REVIEWER_COMPREHENSIVE, AgentRole
 
 _PROMPT = 'Review the diff of the secret project.'
 
@@ -79,9 +82,28 @@ def test_only_the_files_the_profile_reads_may_be_sent() -> None:
         plan_only.check_inputs(everything)
 
 
-def test_a_role_that_needs_a_shared_service_cannot_be_a_profile_here() -> None:
-    with pytest.raises(ValueError, match='orchestrator'):
-        WorkerProfile(name='writer', role=IMPLEMENTER, inputs=frozenset(), outputs=frozenset())
+def _writer(role: AgentRole) -> WorkerProfile:
+    return WorkerProfile(name='writer', role=role, inputs=frozenset(), outputs=frozenset())
+
+
+def test_a_profile_relays_the_central_tools_of_its_role() -> None:
+    profile = _writer(IMPLEMENTER)
+    spec = review_spec(role='implementer', profile='writer', role_policy=IMPLEMENTER)
+
+    profile.check(spec)
+    assert profile.relayed == relayed_tools(IMPLEMENTER)
+    assert set(profile.relayed) == set(McpServer)
+    assert profile_named('reviewer').relayed == {}
+
+
+def test_a_role_with_a_tool_nobody_wrote_a_policy_for_runs_on_no_worker() -> None:
+    unpoliced = 'mcp__fused-memory__get_tasks'
+    role = dataclasses.replace(
+        IMPLEMENTER, ungranted_visible_tools=IMPLEMENTER.ungranted_visible_tools | {unpoliced})
+    profile = _writer(role)
+
+    with pytest.raises(ProfileRefused, match=unpoliced):
+        profile.check(review_spec(role='implementer', profile='writer', role_policy=role))
 
 
 def test_a_role_has_the_profile_that_runs_it_or_none() -> None:

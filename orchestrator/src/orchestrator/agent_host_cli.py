@@ -216,24 +216,50 @@ def _attempt_options(command: Callable[..., None]) -> Callable[..., None]:
     return command
 
 
+_effect_option = click.option(
+    '--effect', 'effects', multiple=True, metavar='CALL=OUTCOME',
+    help='What an open tool call did: applied or not_applied')
+
+
+def _outcomes(effects: tuple[str, ...]) -> dict[str, str]:
+    """What each ``--effect`` says, by call id; an outcome holds no ``=``, and a call id may."""
+    outcomes: dict[str, str] = {}
+    for effect in effects:
+        call_id, separator, outcome = effect.rpartition('=')
+        if not separator:
+            _refuse(f'--effect {effect!r} is not CALL=OUTCOME')
+        outcomes[call_id] = outcome
+    return outcomes
+
+
 @agent_host_cli.command('recover')
 @_attempt_options
 @click.option('--reason', default=_DEFAULT_REASON, show_default=True, help='Why it is tried again now')
+@_effect_option
 @click.option('--json', 'as_json', is_flag=True, help='Print the outcome as one JSON document')
 @pass_config()
-def recover(request_id: str, generation: int, reason: str, as_json: bool, config: OrchestratorConfig) -> None:
+def recover(
+    request_id: str, generation: int, reason: str, effects: tuple[str, ...], as_json: bool, config: OrchestratorConfig,
+) -> None:
     """Try one unresolved remote attempt again now.
 
-    Asks the running orchestrator, or does it here while that is stopped.
+    An attempt that is held for tool calls of unknown outcome needs an
+    --effect for each of them.  Asks the running orchestrator, or does it here while that is stopped.
 
     Exit 0 when the attempt is resolved, 1 when it is not yet, 2 when refused.
     """
     from orchestrator.agent_recovery_control import RecoverRequest
-    from orchestrator.agent_recovery_requests import MalformedRequest, filled, request_ref
+    from orchestrator.agent_recovery_requests import (
+        MalformedRequest,
+        effect_outcomes,
+        filled,
+        request_ref,
+    )
 
     try:
         request = RecoverRequest(
-            request_ref(request_id, generation), operator=getpass.getuser(), reason=filled('--reason', reason))
+            request_ref(request_id, generation), operator=getpass.getuser(), reason=filled('--reason', reason),
+            effects=effect_outcomes(_outcomes(effects)))
     except MalformedRequest as malformed:
         _refuse(malformed)
     _carry_out(request, config, as_json)
@@ -246,8 +272,7 @@ def recover(request_id: str, generation: int, reason: str, as_json: bool, config
 @click.option('--terminated', metavar='KIND', help='Why its worker cannot act any more: processes_exited, '
               'host_rebooted or host_isolated')
 @click.option('--evidence', help='What shows it')
-@click.option('--effect', 'effects', multiple=True, metavar='CALL=OUTCOME',
-              help='What an open tool call did: applied or not_applied')
+@_effect_option
 @click.option('--discard-copy', is_flag=True, help="Delete the worker's copy too, which may be the only one")
 @click.option('--json', 'as_json', is_flag=True, help='Print the outcome as one JSON document')
 @pass_config()
@@ -267,16 +292,10 @@ def abandon(
     from orchestrator.agent_recovery_control import AbandonRequest
     from orchestrator.agent_recovery_requests import MalformedRequest, abandon_order, request_ref
 
-    outcomes: dict[str, str] = {}
-    for effect in effects:
-        call_id, separator, outcome = effect.rpartition('=')
-        if not separator:
-            _refuse(f'--effect {effect!r} is not CALL=OUTCOME')
-        outcomes[call_id] = outcome
     try:
         request = AbandonRequest(request_ref(request_id, generation), abandon_order(
             operator=getpass.getuser(), reason=reason, loss=loss, termination_kind=terminated,
-            termination_evidence=evidence, effects=outcomes, discard_copy=discard_copy))
+            termination_evidence=evidence, effects=_outcomes(effects), discard_copy=discard_copy))
     except MalformedRequest as malformed:
         _refuse(malformed)
     _carry_out(request, config, as_json)

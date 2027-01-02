@@ -6,6 +6,9 @@ delivered here, and answers as the local executor would. An attempt that gets
 no host runs here, with the reason recorded. One that may still act somewhere
 runs nowhere else: that is ``AttemptUnresolved``, and recovery resolves it.
 
+The central tools of an attempt that runs there are answered here, by one
+``AgentToolBroker`` for as long as it runs (``agent_broker.py``).
+
 A delivered attempt is not settled yet, because its cost row is its caller's.
 The retry loop tells ``decided`` about an attempt it discards, and whoever
 wrote the row of the returned one tells ``charged``.
@@ -18,6 +21,7 @@ from __future__ import annotations
 import dataclasses
 import logging
 import uuid
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Final, Protocol
@@ -26,6 +30,7 @@ from shared.cli_result import AgentResult, RemoteAttempt
 from shared.run_events import EventType
 
 from orchestrator.agent_attempt_state import AttemptRecord, ChargeBasis, Fenced, FenceReason, Owner
+from orchestrator.agent_broker import AgentToolBroker
 from orchestrator.agent_collection import CollectedAttempt
 from orchestrator.agent_execution import (
     AgentAttemptSpec,
@@ -42,6 +47,8 @@ from orchestrator.agent_pool import HostPlacement, NotPlaced, NotPlacedReason
 from orchestrator.agent_portability import AttemptSite, Departure, prepare_departure
 from orchestrator.agent_protocol import Completed, RequestRef, protocol_identity
 from orchestrator.agent_review import Delivered, ReviewPublisher, ReviewWorkspace
+from orchestrator.agent_tool_policies import Caller
+from orchestrator.agent_tool_upstream import CentralServer
 from orchestrator.agent_transport import AgentTransport, RemoteWork
 from orchestrator.agent_worker_profiles import WorkerProfile, profile_of_role
 
@@ -73,6 +80,10 @@ class AgentDispatch:
     factory_sha: str | None
     """The factory commit this process runs, which a worker has to run too; None when it is unknown."""
     emit: EmitAttemptEvent
+    project_root: Path
+    """The main checkout, by the path every central tool knows this project by."""
+    find_profile: Callable[[str], WorkerProfile | None] = profile_of_role
+    """The profile that runs a role, or None when no worker does."""
 
     def session(self, here: AttemptExecutor, site: AttemptSite) -> SessionDispatch:
         """What runs the attempts of one session whose local executor is *here*."""
@@ -91,7 +102,7 @@ class SessionDispatch:
 
     async def execute(self, spec: AgentAttemptSpec, context: AttemptContext) -> AgentResult:
         """``AttemptExecutor.execute``, on a host if one may have *spec*'s attempt now."""
-        profile = profile_of_role(spec.identity.role)
+        profile = self._dispatch.find_profile(spec.identity.role)
         if profile is None or not self._dispatch.hosts.has_hosts:
             return await self._here.execute(spec, context)
         work = await self._leased(spec, context, profile)
@@ -102,7 +113,7 @@ class SessionDispatch:
             return await self._here.execute(spec, context)
         self._tell_placed(work.spec, work.target.name)
         try:
-            return await self._run_there(work, context)
+            return await self._run_there(work, context, profile)
         except AttemptRefused as refused:
             # The journal keeps the refused one under its own id, so the run here is another attempt.
             identity = spec.identity.model_copy(update={'request_id': uuid.uuid4()})
@@ -167,11 +178,15 @@ class SessionDispatch:
 
     # --- The run there ---
 
-    async def _run_there(self, work: RemoteWork, context: AttemptContext) -> AgentResult:
+    async def _run_there(self, work: RemoteWork, context: AttemptContext, profile: WorkerProfile) -> AgentResult:
         """The provider's result, once everything the attempt left is in its place here."""
         ref = RequestRef.of(work.spec)
-        collected = await self._dispatch.transport.run(work, str(context.oauth_token))
+        broker = self._broker(work, context, profile)
+        collected = await self._dispatch.transport.run(work, str(context.oauth_token), tools=broker)
         try:
+            if broker is not None:
+                # Its agent is gone, but a change it asked for may still be on its way.
+                await broker.wait_for_effects()
             record = await self._dispatch.ledger.attempt(ref)
             delivered = await self._deliver(record, collected, context)
             outcome = collected.manifest.outcome
@@ -185,6 +200,21 @@ class SessionDispatch:
         request_id = str(ref.request_id)
         self._unsettled[request_id] = ref
         return dataclasses.replace(outcome.result, remote_attempt=RemoteAttempt(request_id, work.target.name))
+
+    def _broker(self, work: RemoteWork, context: AttemptContext, profile: WorkerProfile) -> AgentToolBroker | None:
+        """What answers the attempt's central tool calls, on the servers its session was composed with; None for none."""
+        relayed = profile.relayed
+        if not relayed:
+            return None
+        identity, hosts = work.spec.identity, self._dispatch.hosts
+        caller = Caller(
+            project_id=identity.project_id, project_root=str(self._dispatch.project_root), task_id=identity.task_id,
+            role=identity.role)
+        entries = (context.mcp_config or {})['mcpServers']
+        return AgentToolBroker(
+            ledger=self._dispatch.ledger, ref=RequestRef.of(work.spec), caller=caller, relayed=relayed,
+            servers={server: CentralServer.from_entry(entries[server], caller=caller) for server in relayed},
+            revoked_hosts=lambda: hosts.revoked_hosts)
 
     async def _deliver(
         self, record: AttemptRecord, collected: CollectedAttempt, context: AttemptContext,

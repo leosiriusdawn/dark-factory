@@ -106,6 +106,10 @@
         "Why it is tried again now  [default: asked for on the command line]"
       ],
       [
+        "--effect CALL=OUTCOME",
+        "What an open tool call did: applied or not_applied"
+      ],
+      [
         "--json",
         "Print the outcome as one JSON document"
       ],

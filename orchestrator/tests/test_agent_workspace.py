@@ -9,13 +9,14 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
-from _agent_worker_peer import PLAN_TEXT, WorkerHost, worker_host
+from _agent_worker_peer import PLAN_TEXT, RELAYING_REVIEWER, WorkerHost, worker_host
 from _git_fixtures import seed_repo
 from _scene_git import git
 from shared.testing_sandbox import fake_sandbox_probes
 
 from orchestrator.agent_execution import AttemptContext
 from orchestrator.agent_protocol import pins_of
+from orchestrator.agent_tool_relay import RelayedServers
 from orchestrator.agent_workspace import AgentWorkspace, WorkspaceRefused
 from orchestrator.agents import sandbox_dispatch
 
@@ -116,6 +117,22 @@ class TestWhatALaunchIsGiven:
         assert name == 'verdict-tools'
         assert server['args'][server['args'].index('--worktree') + 1] == str(workspace.worktree)
         assert '--markup-outbox' in server['args']
+
+    async def test_its_central_servers_are_relays_over_its_own_directory(self, host: WorkerHost) -> None:
+        spec = host.checkouts.spec(role_policy=RELAYING_REVIEWER.role)
+        directory = host.root / 'attempts' / 'one'
+        workspace = AgentWorkspace(directory, host.checkouts.worker, spec, RELAYING_REVIEWER)
+        await workspace.create(host.inputs())
+
+        context = await workspace.prepare_launch(_CREDENTIAL)
+
+        assert context.mcp_config is not None
+        servers = context.mcp_config['mcpServers']
+        relays = RelayedServers(('fused-memory', 'escalation'), directory).mcp_config_json()['mcpServers']
+        assert workspace.tool_link_dir == directory
+        assert {name: servers[name] for name in relays} == relays
+        assert set(servers) - set(relays) == {'verdict-tools'}
+        assert str(workspace.worktree) in json.dumps(servers['verdict-tools'])
 
     async def test_a_later_process_finds_the_workspace_an_earlier_one_made(self, host: WorkerHost) -> None:
         spec = host.checkouts.spec()

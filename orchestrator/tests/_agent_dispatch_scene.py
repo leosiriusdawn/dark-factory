@@ -1,8 +1,12 @@
-"""A production ``AgentDispatch`` over the reviewed task of ``_agent_review_scene.py``, its host, and what runs here."""
+"""A production ``AgentDispatch`` over the reviewed task of ``_agent_review_scene.py``, its host, and what runs here.
+
+``central_tools`` lets the reviewer use central tools, and starts the two
+servers that its session's own configuration then names.
+"""
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -11,6 +15,8 @@ import pytest
 from _agent_review_scene import ReviewScene
 from _agent_roster_fakes import FULL_TRUST
 from _agent_transport_rig import WORKER_IDENTITY, TransportRig
+from _agent_worker_peer import RELAYING_REVIEWER
+from _central_server_fake import CentralServerFake
 from shared.cli_result import AgentResult
 from shared.run_events import EventType
 
@@ -20,7 +26,7 @@ from orchestrator.agent_execution import AgentAttemptSpec, AttemptContext
 from orchestrator.agent_hosts import AgentHost, AgentHosts, AgentHostTarget
 from orchestrator.agent_pool import AgentPool, NotPlaced
 
-__all__ = ['DispatchScene', 'RunsHere', 'dispatching']
+__all__ = ['CentralTools', 'DispatchScene', 'RunsHere', 'central_tools', 'dispatching']
 
 
 @dataclass
@@ -83,6 +89,7 @@ class DispatchScene:
         dispatch = AgentDispatch(**{
             'ledger': self.rig.ledger, 'hosts': self.pool(), 'transport': self.rig.transport(),
             'publisher': self.reviews.publisher(), 'factory_sha': WORKER_IDENTITY.factory_sha, 'emit': self._emit,
+            'project_root': self.reviews.project,
             **overrides})
         return dispatch.session(self.here, self.reviews.site())
 
@@ -96,3 +103,30 @@ class DispatchScene:
 @pytest.fixture
 def dispatching(reviews: ReviewScene) -> DispatchScene:
     return DispatchScene(reviews)
+
+
+@dataclass
+class CentralTools:
+    """A reviewer that uses central tools, dispatched by *scene*, and the servers they are on."""
+
+    scene: DispatchScene
+    memory: CentralServerFake
+    escalation: CentralServerFake
+
+    IDENTITY = 'as the session was composed'
+    """What the session's own configuration has the escalation server told."""
+
+    def session(self, **overrides: Any) -> SessionDispatch:
+        return self.scene.session(find_profile=lambda role: RELAYING_REVIEWER, **overrides)
+
+    async def launch(self, session: SessionDispatch | None = None) -> AgentResult:
+        return await self.scene.reviews.launch(
+            session or self.session(), role_policy=RELAYING_REVIEWER.role, mcp_config={'mcpServers': {
+                'fused-memory': self.memory.entry(),
+                'escalation': self.escalation.entry(**{'X-Escalation-Identity': self.IDENTITY})}})
+
+
+@pytest.fixture
+def central_tools(dispatching: DispatchScene) -> Iterator[CentralTools]:
+    with CentralServerFake() as memory, CentralServerFake() as escalation:
+        yield CentralTools(dispatching, memory, escalation)

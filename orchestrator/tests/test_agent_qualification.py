@@ -7,12 +7,14 @@ import shutil
 from collections.abc import Callable
 from dataclasses import replace
 from pathlib import Path
-from typing import Any
+from typing import Any, NoReturn
 
 import pytest
 from _agent_attempt_fakes import PROJECT
 from _agent_roster_fakes import ROLE, roster
+from _agent_worker_peer import RELAYING_REVIEWER
 from _agent_workstation_fake import FakeWorkstation
+from shared.mcp_tool_catalogue import McpServer
 
 from orchestrator.agent_hosts import AgentHostTarget
 from orchestrator.agent_protocol import InputKind, OutputKind
@@ -22,8 +24,10 @@ from orchestrator.agent_qualification import (
     qualified_by,
     workstation_runtime,
 )
+from orchestrator.agent_tool_policies import ArgumentRule, Consequence, ToolsNotRelayed
 from orchestrator.agent_trial_receipt import TrialReceipt
 from orchestrator.agent_worker_profiles import WorkerProfile, profile_named
+from orchestrator.agents.roles import AgentRole
 
 pytestmark = pytest.mark.medium
 
@@ -100,6 +104,21 @@ class TestThePolicyOfAProfile:
     ) -> None:
         assert policy_of(changed(self._PROFILE)) != policy_of(self._PROFILE)
 
+    def test_is_another_one_when_its_central_tools_take_something_else(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        before = policy_of(RELAYING_REVIEWER)
+        relayed = {server: dict(policies) for server, policies in RELAYING_REVIEWER.relayed.items()}
+        search = relayed[McpServer.FUSED_MEMORY]['search']
+        digests = set()
+        for changed in (
+            replace(search, arguments={**search.arguments, 'limit': ArgumentRule.NEVER}),
+            replace(search, consequence=Consequence.ONCE),
+            replace(search, metadata={'spawned_from': ArgumentRule.OWN_TASK}),
+        ):
+            relayed[McpServer.FUSED_MEMORY]['search'] = changed
+            monkeypatch.setattr('orchestrator.agent_worker_profiles.relayed_tools', lambda role: relayed)
+            digests.add(policy_of(RELAYING_REVIEWER))
+        assert len({before, *digests}) == 4
+
     def test_outlives_another_prompt_and_another_order(self) -> None:
         role = self._PROFILE.role
         reworded = replace(role, system_prompt='Look closely.', allowed_tools=role.allowed_tools[::-1])
@@ -109,6 +128,20 @@ class TestThePolicyOfAProfile:
 def test_no_role_that_no_worker_runs_is_qualified(workstation: FakeWorkstation) -> None:
     target = _target(workstation)
     assert not qualified_by([workstation.receipt(target)], environ=workstation.environ)(target, 'implementer')
+
+
+def test_a_role_with_a_tool_that_has_no_policy_is_not_qualified(
+    workstation: FakeWorkstation, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+) -> None:
+    target = _target(workstation)
+    receipt = workstation.receipt(target)
+
+    def not_relayed(role: AgentRole) -> NoReturn:
+        raise ToolsNotRelayed(f'role {role.name} sees a-new-tool')
+
+    monkeypatch.setattr('orchestrator.agent_worker_profiles.relayed_tools', not_relayed)
+    assert not _holds(workstation, receipt, target)
+    assert 'a-new-tool' in caplog.text
 
 
 @pytest.mark.parametrize('version', ['2.1.300', ''])

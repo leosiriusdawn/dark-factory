@@ -136,7 +136,7 @@ _NEXT_ACTION: Final[Mapping[HoldReason, str]] = MappingProxyType({
     HoldReason.WORKER_UNREACHABLE: 'bring the host back, or show that its worker can never act again and abandon',
     HoldReason.TERMINATION_UNPROVEN: "end the attempt's processes on the host, or isolate it and abandon",
     HoldReason.RESULT_UNAVAILABLE: 'make the sealed result readable on the host, or abandon what it holds',
-    HoldReason.EFFECT_UNKNOWN: 'find out what the open tool calls did, and abandon with their outcomes',
+    HoldReason.EFFECT_UNKNOWN: 'find out what the open tool calls did, and recover with their outcomes',
     HoldReason.PUBLICATION_STALLED: 'see why the stored result is not published, then recover',
     HoldReason.PUBLICATION_CONFLICT: 'choose which version to keep, then recover or abandon',
     HoldReason.PROTOCOL_UNSUPPORTED: 'run a controller that speaks the protocol of the attempt, or abandon',
@@ -346,18 +346,26 @@ class AgentRecovery:
 
     # --- An operator's requests ---
 
-    async def recover(self, ref: RequestRef, *, operator: str, reason: str) -> RecoveryReport:
+    async def recover(
+        self, ref: RequestRef, *, operator: str, reason: str,
+        effects: Mapping[str, EffectOutcome] = MappingProxyType({}),
+    ) -> RecoveryReport:
         """Try *ref*'s attempt again at once, whatever its pace, in a new window if it was handed over.
 
-        ``LeaseRefused`` for an unknown or stale *ref*, and while a live
-        workflow drives the attempt. One that has ended is only reported.
+        *effects* is what the operator found out that its open tool calls did,
+        by call id. ``LeaseRefused`` for an unknown or stale *ref*, for an
+        effect that is not open, and while a live workflow drives the attempt;
+        the journal is then as it was. One that has ended is only reported.
         """
         async with self._turn(ref):
             record = await self._ledger.attempt(ref)
             self._judge_for_an_operator(record)
             if record.is_active:
+                orders = _outcomes_told(effects)
                 if record.owner is Owner.OPERATOR:
-                    await self._ledger.apply(ref, RetryOrdered(operator=operator, reason=reason), by=Owner.OPERATOR)
+                    orders.append((RetryOrdered(operator=operator, reason=reason), Owner.OPERATOR))
+                if orders:
+                    await self._ledger.apply_all(ref, orders)
                 record = await self._advance(ref)
             return self._report(record)
 
@@ -484,12 +492,16 @@ def _giving_up(record: AttemptRecord, decision: Decision, order: AbandonOrder) -
             reason=hold_reason_now(record), detail=f'{order.operator} gives it up: {order.reason}',
             next_action='abandon')
         events.append((held, Owner.RECOVERY))
-    events += [
-        (EffectReported(call_id=call_id, outcome=outcome), Owner.OPERATOR)
-        for call_id, outcome in order.effects.items()]
+    events += _outcomes_told(order.effects)
     given_up = Abandoned(
         operator=order.operator, reason=order.reason, loss=order.loss, termination=order.termination)
     return [*events, (given_up, Owner.OPERATOR)]
+
+
+def _outcomes_told(effects: Mapping[str, EffectOutcome]) -> list[tuple[AttemptEvent, Owner]]:
+    """What an operator says that tool calls did, by call id."""
+    return [
+        (EffectReported(call_id=call_id, outcome=outcome), Owner.OPERATOR) for call_id, outcome in effects.items()]
 
 
 def _standing(record: AttemptRecord) -> tuple[AttemptState, Owner]:

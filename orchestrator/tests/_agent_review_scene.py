@@ -33,6 +33,7 @@ from orchestrator.agent_collection import CollectedAttempt, ResultStore
 from orchestrator.agent_execution import AttemptExecutor, AttemptLauncher
 from orchestrator.agent_portability import AttemptSite
 from orchestrator.agent_review import ReviewPublisher, workspace_of_task
+from orchestrator.agents.roles import REVIEWER_COMPREHENSIVE, AgentRole
 from orchestrator.artifacts import TaskArtifacts
 from orchestrator.mcp.verdict_tools import MARKUP_SINK_SPEC
 from orchestrator.mcp_lifecycle import ESCALATION_IDENTITY_ENV
@@ -94,14 +95,15 @@ class ReviewScene:
 
     async def launch(
         self, executor: AttemptExecutor, *, role: str = 'reviewer_comprehensive',
-        billing: BillingMode | None = BillingMode.POOL, env: dict[str, str] | None = None, **arguments: Any,
+        role_policy: AgentRole = REVIEWER_COMPREHENSIVE, billing: BillingMode | None = BillingMode.POOL,
+        env: dict[str, str] | None = None, **arguments: Any,
     ) -> AgentResult:
-        """Launch the reviewer on *executor* as ``TaskWorkflow._invoke_session`` does, with *env* on top."""
+        """Launch the reviewer, or one with *role_policy*, on *executor* as ``TaskWorkflow._invoke_session`` does, with *env* on top."""
         launcher = AttemptLauncher(
             executor=executor, project_id='dark_factory', task_id=REVIEWED_TASK, claimant='run-1/42/pid=1',
             role=role, billing=billing)
         return await launcher(**{
-            **review_spec(task_id=REVIEWED_TASK).launch.arguments(),
+            **review_spec(task_id=REVIEWED_TASK, role_policy=role_policy).launch.arguments(),
             'cwd': self.checkout, 'config_dir': self.config_dir, 'mcp_config': {'mcpServers': {}},
             'sandbox_modules': [], 'sandbox_extras': None, 'canon_root': '', 'prices': None,
             'pytest_record_dir': None, 'oauth_token': CREDENTIAL,

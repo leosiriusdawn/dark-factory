@@ -22,7 +22,7 @@ from collections.abc import Awaitable, Callable, Collection, Mapping
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Final
+from typing import Any, Final, TypeAlias
 
 from pydantic import TypeAdapter
 from shared.cgroup_placement import CgroupPlacement
@@ -50,7 +50,7 @@ from orchestrator.agent_workspace import AgentWorkspace, WorkspaceRefused
 from orchestrator.agents.invoke import invoke_agent
 from orchestrator.descendant_processes import adopt_orphans, stop_descendants
 
-__all__ = ['AttemptSupervisor', 'HostProcesses', 'seal_unlaunched', 'settle_abandoned']
+__all__ = ['AttemptSupervisor', 'HostProcesses', 'ServeTools', 'seal_unlaunched', 'settle_abandoned']
 
 logger = logging.getLogger(__name__)
 
@@ -59,6 +59,9 @@ _STOP_GRACE_SECS: Final = 5.0
 _STOP_DEADLINE_SECS: Final = 60.0
 #: How soon a cancel that another process wrote into the spool is seen here.
 _CANCEL_POLL_SECS: Final = 1.0
+
+ServeTools: TypeAlias = Callable[[Path], contextlib.AbstractAsyncContextManager[None]]
+"""Answers, while it is entered, the central tool calls that an attempt's tool servers make through a directory."""
 
 _OUTCOMES: Final[TypeAdapter[AttemptOutcome]] = TypeAdapter(AttemptOutcome)
 
@@ -81,7 +84,7 @@ class AttemptSupervisor:
 
     def __init__(
         self, attempt: StoredAttempt, workspace: AgentWorkspace, *, policy: TransportPolicy,
-        placement: CgroupPlacement, boot_id: str, processes: HostProcesses,
+        placement: CgroupPlacement, boot_id: str, processes: HostProcesses, serve_tools: ServeTools,
     ) -> None:
         self._attempt = attempt
         self._workspace = workspace
@@ -89,6 +92,7 @@ class AttemptSupervisor:
         self._placement = placement
         self._boot_id = boot_id
         self._processes = processes
+        self._serve_tools = serve_tools
         self._renewed_at = time.monotonic()
         self._stop_reason: str | None = None
         self._told_to_stop = asyncio.Event()
@@ -122,20 +126,31 @@ class AttemptSupervisor:
                 context = await self._workspace.prepare_launch(credential)
             except WorkspaceRefused as refused:
                 return await self._seal_unlaunched(str(refused))
-            await asyncio.to_thread(self._attempt.advance, Phase.STARTING)
-            outcome = await self._launch(replace(context, placement=self._placement), on_started)
-            await self._stop_what_is_left()
-            secrets = {**secret_env_values(os.environ), AGENT_CREDENTIAL_VAR: credential}
-            outcome = _without_secrets(outcome, secrets)
-            if not isinstance(outcome, Completed):
-                logger.warning(
-                    'attempt %s ended without a result: %s', self._attempt.request.request_id, outcome.reason)
-            if isinstance(outcome, NotLaunched):
-                return await self._seal_unlaunched(outcome.reason)
-            await asyncio.to_thread(
-                _seal_finished, self._attempt, self._workspace, outcome, ExitEvidence.DESCENDANTS_GONE,
-                policy=self._policy, secrets=secrets, boot_id=self._boot_id,
-            )
+            async with contextlib.AsyncExitStack() as held:
+                if self._workspace.profile.relayed:
+                    try:
+                        await held.enter_async_context(self._serve_tools(self._workspace.tool_link_dir))
+                    except OSError as failure:
+                        return await self._seal_unlaunched(f'its tool servers cannot be reached: {failure}')
+                await self._run_to_the_seal(replace(context, placement=self._placement), credential, on_started)
+
+    async def _run_to_the_seal(
+        self, context: AttemptContext, credential: str, on_started: Callable[[], Awaitable[None]],
+    ) -> None:
+        await asyncio.to_thread(self._attempt.advance, Phase.STARTING)
+        outcome = await self._launch(context, on_started)
+        await self._stop_what_is_left()
+        secrets = {**secret_env_values(os.environ), AGENT_CREDENTIAL_VAR: credential}
+        outcome = _without_secrets(outcome, secrets)
+        if not isinstance(outcome, Completed):
+            logger.warning(
+                'attempt %s ended without a result: %s', self._attempt.request.request_id, outcome.reason)
+        if isinstance(outcome, NotLaunched):
+            return await self._seal_unlaunched(outcome.reason)
+        await asyncio.to_thread(
+            _seal_finished, self._attempt, self._workspace, outcome, ExitEvidence.DESCENDANTS_GONE,
+            policy=self._policy, secrets=secrets, boot_id=self._boot_id,
+        )
 
     async def _launch(self, context: AttemptContext, on_started: Callable[[], Awaitable[None]]) -> AttemptOutcome:
         """What came of the launch, stopped as soon as it must be. Its reason may still hold a secret.

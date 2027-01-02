@@ -40,7 +40,7 @@ class RecoveryStep(StrEnum):
     """Ask the worker what became of it, and to stop it."""
     COLLECT = 'collect'
     SETTLE_EFFECTS = 'settle_effects'
-    """Read back what the open tool calls did."""
+    """Wait for the answers of the tool calls that may still get one."""
     PUBLISH = 'publish'
     """Plan the publication, or continue it by comparing each step's images."""
     HOLD = 'hold'
@@ -209,6 +209,10 @@ def _obstacle(
             f'it speaks protocol {pinned.version}/{pinned.fingerprint[:12]}, this controller only {known}')
     if record.state is AttemptState.RECONCILING and record.unanswered_probes >= policy.max_unanswered_probes:
         return HoldReason.WORKER_UNREACHABLE, f'{record.unanswered_probes} probes in a row were not answered'
+    retried = held is not None and held.retry is not None
+    if record.stored is not None and not retried and (lost := record.lost_effects(now, policy)):
+        calls = '; '.join(effect.named for effect in lost)
+        return HoldReason.EFFECT_UNKNOWN, f'nothing will tell any more what these tool calls did: {calls}'
     if record.is_overdue(now):
         _, reason = _next_work(record)
         return reason, f'{record.state} is overdue since {record.deadline}'

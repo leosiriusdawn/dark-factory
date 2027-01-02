@@ -266,6 +266,7 @@ async def test_every_workflow_gets_this_harness_way_to_the_agent_hosts(site: _Si
     run = await run_slot_with(h, AsyncMock(side_effect=RuntimeError('that is enough')), task_id='42')
     assert run.workflow_kwargs['agent_dispatch'] is h.agent_dispatch
     assert h.agent_dispatch is not None
+    assert h.agent_dispatch.project_root == h.config.project_root
 
 
 async def test_the_scheduler_and_git_ask_the_same_journal(site: _Site) -> None:

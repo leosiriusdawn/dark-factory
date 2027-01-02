@@ -55,6 +55,7 @@ from orchestrator.agent_protocol import (
     Start,
     Started,
     Status,
+    ToolReply,
     TransportPolicy,
     WorkerIdentity,
     pins_of,
@@ -65,6 +66,7 @@ from orchestrator.agent_supervision import (
     seal_unlaunched,
     settle_abandoned,
 )
+from orchestrator.agent_tool_forwarding import ToolForwarder
 from orchestrator.agent_worker_identity import worker_identity
 from orchestrator.agent_worker_profiles import ProfileRefused, WorkerProfile, profile_for
 from orchestrator.agent_worker_store import (
@@ -104,6 +106,8 @@ class AgentWorker:
         self._identity = identity
         self._find_profile = find_profile
         self._processes = processes or HostProcesses()
+        self._tools = ToolForwarder(stream)
+        """The central tool calls of an agent started over this connection, which alone can answer them."""
         self._attempt: StoredAttempt | None = None
         self._supervisor: AttemptSupervisor | None = None
         """What runs the attempt, if the start that counted came over this connection."""
@@ -127,6 +131,7 @@ class AgentWorker:
                 accepted = await self._converse()
             finally:
                 self._heard = False
+                self._tools.hang_up('the conversation with the workstation is over')
                 if self._run is not None:
                     await self._run
             return accepted and not self._failed
@@ -217,8 +222,10 @@ class AgentWorker:
                 await self._acknowledge(digest, stored_at)
             case Reap(manifest_digest=digest):
                 await self._reap(digest)
+            case ToolReply() as reply:
+                self._tools.take(reply)
             case _:
-                pass  # A heartbeat, a fault, or a reply to a tool call this worker never makes.
+                pass  # A heartbeat or a fault.
 
     # --- Before a start ---
 
@@ -313,6 +320,7 @@ class AgentWorker:
         self._supervisor = AttemptSupervisor(
             attempt, self._workspace_of(attempt, spec), policy=self._stream.policy,
             placement=placement, boot_id=self._identity.boot_id, processes=self._processes,
+            serve_tools=self._tools.serving,
         )
         self._run = asyncio.create_task(self._or_hang_up(self._supervise(self._supervisor, attempt, credential)))
 

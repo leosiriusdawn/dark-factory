@@ -121,7 +121,7 @@ class RemoteReviews:
             self.events.emit(event_type, task_id=task_id, role=role, data=data)
 
         return AgentDispatch(
-            ledger=ledger, factory_sha=self.host.deployed.sha, emit=emit,
+            ledger=ledger, factory_sha=self.host.deployed.sha, emit=emit, project_root=self.project,
             hosts=AgentPool(ledger, project_id=PROJECT_ID, hosts=load_agent_hosts(self.host.environ)),
             transport=AgentTransport.for_project(
                 self.project, ledger=ledger, deployed_sha=self.host.deployed, code_checkout=self.host.factory),

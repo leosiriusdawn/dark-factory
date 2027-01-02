@@ -368,6 +368,7 @@ class ReviewTrial:
         only = AgentHosts(source=Path('the trial'), hosts={plan.target.name: plan.target.host})
         return AgentDispatch(
             ledger=self._ledger, factory_sha=plan.deployed_sha.sha, emit=self._note,
+            project_root=self._config.project_root,
             hosts=AgentPool(
                 self._ledger, project_id=plan.target.project_id, hosts=only,
                 judge_trials=lambda trials: lambda target, role: True),

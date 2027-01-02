@@ -530,3 +530,7 @@ class TestThePolicy:
     def test_every_bound_is_positive(self, field: str) -> None:
         with pytest.raises(ValueError, match=field):
             dataclasses.replace(LeasePolicy(), **{field: 0})
+
+    def test_a_workflow_can_wait_for_a_tool_call_within_its_time_to_deliver(self) -> None:
+        with pytest.raises(ValueError, match='tool_call_secs=900.0 .* delivery_secs=900.0'):
+            LeasePolicy(tool_call_secs=900.0, delivery_secs=900.0)

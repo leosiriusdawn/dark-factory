@@ -99,11 +99,19 @@ class LeasePolicy:
     """For each of collecting, storing and publishing a result."""
     hold_secs: float = 3600.0
     """How long recovery keeps trying a held attempt before it goes to an operator."""
+    tool_call_secs: float = 240.0
+    """How long one forwarded tool call may take. An effect that has no outcome by then never gets one."""
 
     def __post_init__(self) -> None:
-        for name in ('launch_secs', 'reconcile_secs', 'max_unanswered_probes', 'delivery_secs', 'hold_secs'):
+        for name in (
+            'launch_secs', 'reconcile_secs', 'max_unanswered_probes', 'delivery_secs', 'hold_secs', 'tool_call_secs',
+        ):
             if getattr(self, name) <= 0:
                 raise ValueError(f'{name} must be positive, got {getattr(self, name)}')
+        if self.tool_call_secs >= self.delivery_secs:
+            raise ValueError(
+                f'tool_call_secs={self.tool_call_secs} is not below delivery_secs={self.delivery_secs}, '
+                'in which a workflow waits for its last tool calls')
 
     def window(self, state: AttemptState) -> timedelta:
         """How long an attempt that enters *state* may stay in it."""
@@ -657,6 +665,11 @@ class Effect(ContractRecord):
     def is_open(self) -> bool:
         return self.outcome is None or self.outcome is EffectOutcome.UNKNOWN
 
+    @property
+    def named(self) -> str:
+        """Which call it is the receipt of, for a person."""
+        return f'call {self.call.call_id} to {self.call.server}/{self.call.tool}, begun {self.begun_at.isoformat()}'
+
 
 class Hold(ContractRecord):
     """Why an attempt is, or last was, held."""
@@ -795,6 +808,13 @@ class AttemptRecord(ContractRecord):
     def open_effects(self) -> tuple[Effect, ...]:
         """The forwarded calls nobody can yet say the outcome of."""
         return tuple(effect for effect in self.effects if effect.is_open)
+
+    def lost_effects(self, at: datetime, policy: LeasePolicy) -> tuple[Effect, ...]:
+        """The open effects whose outcome nobody will report by itself any more."""
+        too_old = at - timedelta(seconds=policy.tool_call_secs)
+        return tuple(
+            effect for effect in self.open_effects
+            if effect.outcome is EffectOutcome.UNKNOWN or effect.begun_at <= too_old)
 
     @property
     def unpublished_steps(self) -> tuple[PublicationStep, ...]:

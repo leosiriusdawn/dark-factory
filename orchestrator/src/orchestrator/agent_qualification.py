@@ -28,6 +28,7 @@ from orchestrator.agent_host_probe import (
 )
 from orchestrator.agent_hosts import AgentHostTarget
 from orchestrator.agent_protocol import protocol_identity
+from orchestrator.agent_tool_policies import ToolsNotRelayed
 from orchestrator.agent_trial_receipt import TrialReceipt, WorkstationRuntime
 from orchestrator.agent_worker_profiles import WorkerProfile, profile_of_role
 from orchestrator.session_mcp_registration import required_session_servers
@@ -50,7 +51,7 @@ def workstation_runtime(approved_files: Path, environ: Mapping[str, str]) -> Wor
 
 
 def policy_of(profile: WorkerProfile) -> str:
-    """Digest of what *profile* lets its role call, read and return.
+    """Digest of what *profile* lets its role call, say in a central tool call, read and return.
 
     Neither the prompt nor the order of a list is part of it, so a deploy that
     changes only those ends no qualification.
@@ -60,6 +61,10 @@ def policy_of(profile: WorkerProfile) -> str:
         'allowed_tools': sorted(role.allowed_tools), 'disallowed_tools': sorted(role.disallowed_tools),
         'required_mcp_servers': sorted(required_session_servers(role)),
         'inputs': sorted(profile.inputs), 'outputs': sorted(profile.outputs),
+        'relayed': {
+            f'{server}/{tool}': {
+                'consequence': policy.consequence, 'arguments': dict(policy.arguments), 'metadata': dict(policy.metadata)}
+            for server, policies in profile.relayed.items() for tool, policy in policies.items()},
     })
 
 
@@ -73,7 +78,13 @@ def qualified_by(trials: Sequence[TrialReceipt], *, environ: Mapping[str, str]) 
         if (profile := profile_of_role(role)) is None:
             return False
         receipt = receipts.get((target.project_id, target.host.machine_id, target.host.principal, profile.name))
-        if receipt is None or receipt.profile_policy != policy_of(profile):
+        if receipt is None:
+            return False
+        try:
+            if receipt.profile_policy != policy_of(profile):
+                return False
+        except ToolsNotRelayed as unsupported:
+            logger.warning('no host is qualified for role %s: %s', role, unsupported)
             return False
         try:
             return receipt.runtime == _runtime(Path(target.host.approved_files), cli_version())

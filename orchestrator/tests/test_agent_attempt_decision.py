@@ -37,6 +37,7 @@ from orchestrator.agent_attempt_state import (
     AttemptEvent,
     AttemptRecord,
     AttemptState,
+    EffectOutcome,
     EffectReported,
     Fenced,
     FenceReason,
@@ -218,7 +219,6 @@ class TestRecoveryGivesUp:
             (_after(reconciling, rebooted), HoldReason.TERMINATION_UNPROVEN),
             (_after(record_in(S.STARTING), LOST, not_started), HoldReason.TERMINATION_UNPROVEN),
             (sealed, HoldReason.RESULT_UNAVAILABLE),
-            (staged, HoldReason.EFFECT_UNKNOWN),
             (_after(staged, APPLIED), HoldReason.PUBLICATION_STALLED),
         ):
             assert _decide(record, secs=_to_the_deadline(record) - 0.1).step is not Step.HOLD
@@ -267,6 +267,52 @@ class TestAHold:
     def test_a_retried_conflict_is_published_again(self) -> None:
         conflicted = _after(record_in(S.PUBLISHING), CONFLICT, ESCALATED)
         assert _decide(_after(conflicted, RETRY, by=Owner.OPERATOR)).step is Step.PUBLISH
+
+
+_UNKNOWN = EffectReported(call_id=EFFECT.call_id, outcome=EffectOutcome.UNKNOWN)
+
+
+def _stored(*effects: AttemptEvent) -> AttemptRecord:
+    """An attempt of recovery's whose result is stored, and of whose tool calls the journal has *effects*."""
+    reconciling = _after(record_in(S.RUNNING), *effects, LOST)
+    sealed = _after(reconciling, result_sealed(reconciling.ref))
+    return _after(sealed, result_stored(sealed.ref))
+
+
+class TestAnEffectNobodyCanSettle:
+    def test_holds_a_stored_attempt_at_once_and_is_named(self) -> None:
+        record = _stored(EFFECT, _UNKNOWN)
+        decision = _decide(record)
+        assert (decision.step, decision.hold_reason) == (Step.HOLD, HoldReason.EFFECT_UNKNOWN)
+        [effect] = record.effects
+        for named in (EFFECT.call_id, EFFECT.server, EFFECT.tool, effect.begun_at.isoformat()):
+            assert named in decision.detail
+
+    def test_is_every_one_whose_call_may_take_no_longer(self) -> None:
+        record = _stored(EFFECT)
+        [effect] = record.effects
+        to_its_end = POLICY.tool_call_secs - (record.updated_at - effect.begun_at).total_seconds()
+        assert _decide(record, secs=to_its_end - 0.1).step is Step.SETTLE_EFFECTS
+        decision = _decide(record, secs=to_its_end)
+        assert (decision.step, decision.hold_reason) == (Step.HOLD, HoldReason.EFFECT_UNKNOWN)
+
+    def test_goes_from_the_hold_to_a_person_without_another_try(self) -> None:
+        held = UNREACHABLE.model_copy(update={'reason': HoldReason.EFFECT_UNKNOWN})
+        assert _decide(_after(_stored(EFFECT, _UNKNOWN), held)).step is Step.ESCALATE
+
+    def test_waits_for_the_deadline_again_once_an_operator_ordered_a_retry(self) -> None:
+        held = UNREACHABLE.model_copy(update={'reason': HoldReason.EFFECT_UNKNOWN})
+        retried = _after(_after(_stored(EFFECT, _UNKNOWN), held, ESCALATED), RETRY, by=Owner.OPERATOR)
+        assert _decide(retried).step is Step.SETTLE_EFFECTS
+        assert _decide(retried, secs=_to_the_deadline(retried)).step is Step.ESCALATE
+
+    def test_does_not_keep_the_result_from_being_fetched_first(self) -> None:
+        reconciling = _after(record_in(S.RUNNING), EFFECT, _UNKNOWN, LOST)
+        sealed = _after(reconciling, result_sealed(reconciling.ref))
+        assert [_decide(record).step for record in (reconciling, sealed)] == [Step.PROBE, Step.COLLECT]
+
+    def test_is_none_that_was_settled(self) -> None:
+        assert _decide(_stored(EFFECT, APPLIED), secs=POLICY.tool_call_secs + 1).step is Step.PUBLISH
 
 
 class TestCleaningUpTheWorker:
