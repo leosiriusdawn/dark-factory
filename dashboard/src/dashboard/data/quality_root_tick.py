@@ -1,6 +1,6 @@
 """What every quality tick does per project root: pick the git checkouts, run each root's work on a
-thread of its own under a per-root budget, say why a root produced nothing, and commit each root's
-write on its own.
+thread of its own under a per-root budget, say why a root produced nothing, log the roots that
+failed, and commit each root's write on its own.
 
 The landing-sample tick (dashboard/src/dashboard/data/quality_sampler.py), the marker tick
 (dashboard/src/dashboard/data/quality_marker_sampler.py) and the snapshot tick
@@ -18,10 +18,12 @@ from pathlib import Path
 from typing import TypeVar
 
 import aiosqlite
-from shared.tasks_db_readonly import TaskDbUnreadable
+from shared.streak import KeyedStreaks
+from shared.tasks_db_readonly import TaskDbProblem, TaskDbUnreadable
 
 __all__ = [
     'FACTORY_REPO',
+    'RootFailureLog',
     'describe_root_failure',
     'describe_unreadable',
     'git_checkouts',
@@ -74,7 +76,7 @@ async def run_in_root_threads(
 
 
 def describe_unreadable(exc: TaskDbUnreadable) -> str:
-    """From its fields: the message's remedy is written for tasks.db, not runs.db."""
+    """The refusal on one line: its type, path and reason, without the message's remedy prose."""
     return f'{type(exc).__name__}: {exc.path}: {exc.reason.value}'
 
 
@@ -85,6 +87,31 @@ def describe_root_failure(exc: BaseException, work: str, per_root_budget_s: floa
     if isinstance(exc, TaskDbUnreadable):
         return describe_unreadable(exc)
     return f'{type(exc).__name__}: {exc}'
+
+
+class RootFailureLog:
+    """The log of the roots one sampler fails on; build one per sampler and keep it across ticks.
+
+    A checkout with no run store is a standing state, not a fault to trace: it is one line, on the
+    tick the root enters it. Every other failure is logged with its traceback every time.
+    """
+
+    def __init__(self, log: logging.Logger, message: str) -> None:
+        """*message* takes the root as its one ``%s``."""
+        self._log = log
+        self._message = message
+        self._absent: KeyedStreaks[Path] = KeyedStreaks(threshold=1)
+
+    def note(self, root: Path, result: object) -> None:
+        """Take one root's tick *result*; anything but an absent store ends the root's absence."""
+        if isinstance(result, TaskDbUnreadable) and result.reason is TaskDbProblem.ABSENT:
+            if self._absent.failure(root).fired:
+                self._log.warning(f'{self._message}: %s (not repeated while it stays absent)',
+                                  root, describe_unreadable(result))
+            return
+        self._absent.success(root)
+        if isinstance(result, BaseException):
+            self._log.warning(self._message, root, exc_info=result)
 
 
 async def _commit_or_roll_back(
