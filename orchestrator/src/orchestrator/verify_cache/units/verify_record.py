@@ -196,8 +196,9 @@ class LegSession:
 class TestUnitsRecord:
     """Every session of one verify, the deployed code that decided them, and the verify's
     no-verdict, whether it was run a second time for it, and the citations no recording backed;
-    the classes the verify allowed, the only ones whose runs and builds it admits; and its role and
-    the host it ran on (None for a verify given no access)."""
+    the classes the verify allowed, the only ones whose runs and builds it admits, and those of them
+    whose units ran unobserved, the offline lane recording them; and its role and the host it ran on
+    (None for a verify given no access)."""
 
     __test__ = False
 
@@ -210,11 +211,13 @@ class TestUnitsRecord:
     classes: frozenset[TestUnitClass] = frozenset()
     role: VerifyRole | None = None
     host: str | None = None
+    unobserved: frozenset[TestUnitClass] = frozenset()
 
     @classmethod
     def of(
         cls, deployed: DeployedSha | None, sessions: Iterable[LegSession], *,
-        classes: frozenset[TestUnitClass] = frozenset(), role: VerifyRole | None = None, host: str | None = None,
+        classes: frozenset[TestUnitClass] = frozenset(), unobserved: frozenset[TestUnitClass] = frozenset(),
+        role: VerifyRole | None = None, host: str | None = None,
     ) -> TestUnitsRecord:
         return cls(
             deployed_sha=None if deployed is None else deployed.sha,
@@ -223,6 +226,7 @@ class TestUnitsRecord:
             classes=classes,
             role=role,
             host=host,
+            unobserved=unobserved,
         )
 
     @classmethod
@@ -241,6 +245,7 @@ class TestUnitsRecord:
             classes=frozenset().union(*(record.classes for record in records)),
             role=first.role,
             host=first.host,
+            unobserved=frozenset().union(*(record.unobserved for record in records)),
         )
 
     @property

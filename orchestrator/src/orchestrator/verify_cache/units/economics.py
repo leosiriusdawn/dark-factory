@@ -164,14 +164,15 @@ class Spent:
 
 
 def spent(verify: TestUnitsRecord, unit_class: TestUnitClass) -> Spent | None:
-    """What *verify* spent on *unit_class*; None when no report of it names a unit of the class."""
+    """What *verify* spent on *unit_class*; None when no report of it names a unit of the class. Of a class
+    it left unobserved no run was to be traced, so none has a cost that is not known."""
     units = [unit for report in verify.reports for unit in report.units if unit.unit_class is unit_class]
     if not units:
         return None
     return Spent(
         math.fsum(unit.tracer_cpu_seconds for unit in units if unit.tracer_cpu_seconds is not None),
         math.fsum(unit.saved_cpu_seconds for unit in units),
-        sum(_tracer_cpu_unknown(report, unit_class) for report in verify.reports),
+        0 if unit_class in verify.unobserved else sum(_tracer_cpu_unknown(report, unit_class) for report in verify.reports),
     )
 
 

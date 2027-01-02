@@ -11,9 +11,9 @@ the verify removes that directory.
 
 VerifySessions.session then gives each test or lint command a session of its own: a private
 directory beside that one recordings file, holding its session.json, and the three variables that
-hand it over. Only the allowed classes are in the session, each in its registry state. A command
-that is not its leg's first, or any command of a retry verify, runs in a retry session. A persistent
-merge lane and a drift check start from a warm base. A leg env that forces the cache off is handed
+hand it over. Only the allowed classes are in the session, each in its registry state, and those
+the offline lane records are named unobserved. A command that is not its leg's first, or any command of
+a retry verify, runs in a retry session. A persistent merge lane and a drift check start from a warm base. A leg env that forces the cache off is handed
 nothing, and nor is a command whose session cannot be written. A session is entered when its
 command's clock starts, since its stop_at counts from then. Once the command is done,
 HandedSession.ended ends its session: it stops a collector still running, or, when none is, as after
@@ -388,10 +388,13 @@ class VerifySessions:
         return dataclasses.replace(self, _state=Off(OffReason.SECOND_RUN))
 
     def record(self, sessions: Iterable[LegSession]) -> TestUnitsRecord:
-        """The record of *sessions*, run by this verify, and the classes it allowed."""
+        """The record of *sessions*, run by this verify, the classes it allowed and those left unobserved."""
         state = self._state
-        allowed = frozenset() if isinstance(state, Off) else frozenset(state.template.classes)
-        return TestUnitsRecord.of(self.deployed, sessions, classes=allowed, role=self.role, host=self.host)
+        allowed = unobserved = frozenset()
+        if isinstance(state, _Prepared):
+            allowed, unobserved = frozenset(state.template.classes), state.template.unobserved_classes
+        return TestUnitsRecord.of(
+            self.deployed, sessions, classes=allowed, unobserved=unobserved, role=self.role, host=self.host)
 
     @asynccontextmanager
     async def session(
@@ -556,6 +559,7 @@ class TestUnitsAccess:
             canary=CanaryState.DUE if state.canary_due(host, self.clock()) else CanaryState.NOT_DUE,
             stop_at=self.clock(),
             recordings=str(directory / _RECORDINGS),
+            unobserved_classes=allowed.intersection(config.units_offline_recording),
         )
         return _Prepared(directory, client, template, self.clock, self.collector_seams)
 
