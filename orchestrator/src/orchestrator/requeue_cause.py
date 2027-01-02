@@ -92,6 +92,9 @@ class RequeueCause(StrEnum):
     REMOTE_ATTEMPT_UNRESOLVED = 'remote_attempt_unresolved'
     """An earlier attempt on another machine may still act on the task, so no agent was launched (plans/remote-agent-workers-prd.md §2)."""
 
+    RIDER_CARRIES_UNSETTLED = 'rider_carries_unsettled'
+    """At merge the task store had not confirmed a release, a stamp or the lookup of the riders the task carries (plans/followup-riders-prd.md 4.5)."""
+
     UNCLASSIFIED = 'unclassified'
     """A REQUEUED exit whose producer stamps no cause."""
 

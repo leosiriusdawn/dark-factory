@@ -508,6 +508,7 @@ from orchestrator.reviewer_failure import (
 from orchestrator.reviewer_fingerprint import reviewer_config_fingerprint
 from orchestrator.riders import (
     HostView,
+    RiderCarriesUnsettled,
     RiderOffer,
     SkipReason,
     applied_outcomes,
@@ -4317,6 +4318,13 @@ class TaskWorkflow:
                     repair_first = None
                     reviewed = await self._reviewed_tip()
                     continue
+                except RiderCarriesUnsettled as unsettled:
+                    return await self._exit_requeued(
+                        str(unsettled),
+                        detail='Once this task lands, a rider still stamped deliverable is closed as done; '
+                               'the next dispatch settles the carries again',
+                        api_error_status=None, requeue_cause=RequeueCause.RIDER_CARRIES_UNSETTLED,
+                    )
                 break
             if _merge_result in _BRANCH_FINAL_MERGE_OUTCOMES:
                 await self._flush_deferred_suggestions(reviewed)
@@ -6903,65 +6911,90 @@ class TaskWorkflow:
         self.plan = stamped.to_json()
         await self._mirror_plan_text_fp(host.text_fp_after, stamped.lifecycle.created_at)
 
-    async def _reconcile_rider_carry(self, *, execute_is_over: bool) -> None:
+    async def _require_settled_carries(self) -> None:
+        """Reconcile the host's carries before it merges; raises :class:`RiderCarriesUnsettled` unless the store confirms them."""
+        if not await self._reconcile_rider_carry(execute_is_over=True):
+            raise RiderCarriesUnsettled('the task store has not confirmed the rider carries of this task')
+
+    async def _reconcile_rider_carry(self, *, execute_is_over: bool) -> bool:
         """Bring this host's carries in line with its plan (plans/followup-riders-prd.md §4.5).
 
         Glue only: ``orchestrator/src/orchestrator/plan_riders.py::judge_carries`` says what each
         carry has come to. *execute_is_over* is whether no plan step will run any more, so a pending
         rider step is undone rather than waiting.
 
-        A rider that will not land leaves plan.json first and is released second: a crash between the
-        two leaves the store carrying a rider the plan has no record of, which the next call releases.
-        It runs whatever ``riders.enabled`` says, because the carries there are must still end.
+        A rider that will not land is released first and leaves plan.json second, once the store has
+        confirmed it, so the plan names every rider the store may still hold stamped deliverable. A
+        crash between the two leaves a plan naming a rider the store let go, which the next call takes
+        out. It runs whatever ``riders.enabled`` says, because the carries there are must still end.
 
-        Total: a failure is logged and the host goes on. A task whose id is not an integer, as every
-        eval cell's is, can carry nothing and asks the store nothing.
+        Total: a failure is logged. The answer is whether the store confirmed every release and every
+        stamp, which only the merge phase waits for (:meth:`_require_settled_carries`); a lookup that
+        failed leaves only a host whose plan names a rider unconfirmed. A task whose id is not an
+        integer, as every eval cell's is, can carry nothing and asks the store nothing.
         """
         if self.artifacts is None or not self.task_id.isdecimal():
-            return
+            return True
         try:
-            await self._settle_carries(int(self.task_id), execute_is_over=execute_is_over)
+            return await self._settle_carries(int(self.task_id), execute_is_over=execute_is_over)
         except WorkflowCancelled:
             raise
         except Exception:
             logger.warning('Task %s: its rider carries were not reconciled', self.task_id, exc_info=True)
+            return False
 
-    async def _settle_carries(self, host_id: int, *, execute_is_over: bool) -> None:
+    async def _settle_carries(self, host_id: int, *, execute_is_over: bool) -> bool:
         assert self.artifacts is not None
         carried = await self._ask_store_about_carries(
             carried_riders, 'find_tasks_by_metadata', key=RIDER_OF_METADATA_KEY, value=host_id, include_rows=True,
         )
-        if carried is None:
-            return
         plan = self.artifacts.read_plan()
+        if carried is None:
+            return not any(verdict.accepted for verdict in rider_verdicts(plan))
         judgement = judge_carries(plan, carried, execute_is_over=execute_is_over)
-        if judgement.ending:
-            brought = [
-                path for verdict in rider_verdicts(plan) if verdict.rider_id in judgement.ending
-                for path in verdict.added_files
-            ]
-            untouched = await self._untouched_by_branch(brought, 'the released rider files')
-            self._restore_plan(without_riders(plan, judgement.ending, untouched=untouched, carried=carried))
-        for rider_id, reason in judgement.released.items():
-            await self._release_rider(host_id, rider_id, reason)
-        for rider_id in (*judgement.deliverable, *judgement.waiting):
+        released = [
+            rider_id for rider_id, reason in judgement.released.items()
+            if await self._release_rider(host_id, rider_id, reason)
+        ]
+        await self._take_out_of_plan((*released, *judgement.withdrawn), carried)
+        stamps = [
             await self._ask_store_about_carries(
                 stamp_result, 'stamp_rider_deliverability',
                 host_id=host_id, rider_id=rider_id, deliverable=rider_id in judgement.deliverable,
             )
+            for rider_id in (*judgement.deliverable, *judgement.waiting)
+        ]
+        return len(released) == len(judgement.released) and None not in stamps
 
-    async def _release_rider(self, host_id: int, rider_id: int, reason: RiderReleaseReason) -> None:
+    async def _take_out_of_plan(self, rider_ids: Collection[int], carried: Mapping[int, Collection[str]]) -> None:
+        """Rewrite plan.json without *rider_ids*, whose carries are over; *carried* is what the store answered before they ended."""
+        if not rider_ids:
+            return
+        assert self.artifacts is not None
+        plan = self.artifacts.read_plan()
+        brought = [
+            path for verdict in rider_verdicts(plan) if verdict.rider_id in rider_ids for path in verdict.added_files
+        ]
+        untouched = await self._untouched_by_branch(brought, 'the released rider files')
+        self._restore_plan(without_riders(plan, rider_ids, untouched=untouched, carried=carried))
+
+    async def _release_rider(self, host_id: int, rider_id: int, reason: RiderReleaseReason) -> bool:
+        """Have the store end one carry and take the host text it leaves; False when the store did not answer.
+
+        ``released: false`` is an answer: the store does not carry that rider.
+        """
         release = await self._ask_store_about_carries(
             release_result, 'release_rider', host_id=host_id, rider_id=rider_id, reason=reason.value,
         )
         if release is None:
-            return
+            return False
         if release.released:
             self._emit_rider_event(
                 EventType.rider_released, {'host': host_id, 'rider': rider_id, 'reason': reason.value},
             )
         if release.host is not None:
             await self._take_host_text(release.host)
+        return True
 
     async def _ask_store_about_carries(
         self, read: Callable[[object], _StoreAnswer], tool: str, **arguments: Any,
@@ -14858,8 +14891,9 @@ class TaskWorkflow:
         tolerates.
 
         After the commit the host's rider carries are reconciled, so a rider
-        whose files the narrowing dropped is released before the gate's
-        re-check reads the plan.
+        whose files the narrowing dropped is released even when the exit
+        report the narrowing agent left then ends the submission. Whether the
+        store confirmed that is the caller's to require, before it re-checks.
 
         A narrowing never takes a lock (``_narrowing_rejection``), so the
         scope reconcile cannot be refused.
@@ -15281,6 +15315,7 @@ class TaskWorkflow:
                     if exit_outcome is not None:
                         return exit_outcome
                     if narrowed:
+                        await self._require_settled_carries()
                         # Re-check the narrowed plan against the gate.
                         rc2, branch_head2, _ = await run_in_worktree_triple(
                             ['git', 'rev-parse', 'HEAD'], cwd=self.worktree,

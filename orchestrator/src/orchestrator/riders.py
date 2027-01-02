@@ -64,6 +64,7 @@ from orchestrator.plan_riders import RiderVerdict
 
 __all__ = [
     'CarriedRidersUnreadable',
+    'RiderCarriesUnsettled',
     'HostView',
     'RiderLedgerWriteFailed',
     'RiderOffer',
@@ -122,6 +123,14 @@ class RiderLedgerWriteFailed(ValueError):
 
 class CarriedRidersUnreadable(ValueError):
     """The store's answer to which riders a host carries is not a whole one."""
+
+
+class RiderCarriesUnsettled(Exception):
+    """The store has not confirmed what the plan says of a host's carries, so the host may not merge yet.
+
+    Its landing would close as done every rider the store holds stamped deliverable, one it will not
+    deliver included. Raised in the merge phase only, whose tail turns it into a requeue.
+    """
 
 
 @dataclass(frozen=True)

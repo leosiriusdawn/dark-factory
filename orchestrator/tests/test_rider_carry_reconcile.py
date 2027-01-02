@@ -11,7 +11,7 @@ import logging
 from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from _orch_helpers import mcp_tool_envelope
@@ -575,4 +575,6 @@ class TestAMergeGateNarrowing:
         with pytest.raises(RiderCarriesUnsettled):
             await submitted(f)
 
-        assert f.wf.merge_queue.mock_calls == []
+        queue = f.wf.merge_queue
+        assert isinstance(queue, MagicMock)
+        assert queue.mock_calls == []

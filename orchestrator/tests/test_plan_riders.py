@@ -750,17 +750,7 @@ class TestJudgeCarries:
         assert judge_carries(document, {}, execute_is_over=True) == CarryJudgement(withdrawn=(R1,))
 
     def test_a_plan_with_no_riders_has_nothing_to_judge(self) -> None:
-        judgement = judge_carries(plan(step('s1')), {}, execute_is_over=True)
-
-        assert judgement == CarryJudgement()
-        assert judgement.ending == ()
-
-    def test_the_ending_riders_are_the_released_and_the_withdrawn(self) -> None:
-        judgement = CarryJudgement(
-            released={R1: RiderReleaseReason.STEPS_UNDONE}, withdrawn=(R2,), deliverable=(R3,),
-        )
-
-        assert judgement.ending == (R1, R2)
+        assert judge_carries(plan(step('s1')), {}, execute_is_over=True) == CarryJudgement()
 
 
 class TestWithoutRiders:

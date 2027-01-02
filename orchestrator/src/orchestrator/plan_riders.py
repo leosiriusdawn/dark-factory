@@ -464,11 +464,6 @@ class CarryJudgement:
     deliverable: tuple[int, ...] = ()
     waiting: tuple[int, ...] = ()
 
-    @property
-    def ending(self) -> tuple[int, ...]:
-        """The riders whose work leaves the plan."""
-        return (*self.released, *self.withdrawn)
-
 
 def judge_carries(
     plan: Mapping[str, Any], carried: Mapping[int, Collection[str]], *, execute_is_over: bool,
