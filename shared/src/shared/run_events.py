@@ -373,6 +373,10 @@ class EventType(StrEnum):
     # and ::GreenAfterRed.event_data.
     task_verify_red = 'task_verify_red'
     task_verify_green_after_red = 'task_verify_green_after_red'
+    # One run of the offline lane's recording of a class of test units (task 15457), which its
+    # recordings cite.  Written, with its data, only by
+    # orchestrator/src/orchestrator/verify_cache/units/offline_record.py::record_offline.
+    test_unit_recording = 'test_unit_recording'
     # One per call of the contagion guard (orchestrator/src/orchestrator/verify.py::
     # verify_failure_is_preexisting_on_main) and per call-site skip in the task
     # workflow (task 12045).  Producer: orchestrator/src/orchestrator/

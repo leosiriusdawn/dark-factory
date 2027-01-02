@@ -5,7 +5,8 @@ The client conf, <session>/client/<policy_key>, holds everything df_verify_units
 run a unit without starting Python: a copy of the policy file's bytes (the client runs ``prepare``
 again when the file differs), the variables to fix and remove (the policy's, and the session's
 dispatcher variables), the units never to trace, the classes the session does not list (their units
-run untraced, and ask no decision), whether the session is a retry and whether its canary failed
+run untraced, and ask no decision), those it lists as unobserved (their units run untraced, and are
+decided), whether the session is a retry and whether its canary failed
 (either way its units do the same), and the strace command line rendered by
 df_child_trace.strace_template, or why there is no tracer. It also carries the checkout's root and
 second roots, for the collector. That client is the conf's one reader in C; write_client_conf is its
@@ -54,11 +55,11 @@ FNV_PRIME: Final = 0x100000001B3
 _FNV_MASK: Final = (1 << 64) - 1
 #: Each tag of the conf and how many values follow it.
 _ROOT, _RETRY, _POLICY, _FIX, _REMOVE, _NEVER_TRACE = 'root', 'retry', 'policy', 'fix', 'remove', 'never_trace'
-_CANARY_FAILED, _OFF_CLASS = 'canary_failed', 'off_class'
+_CANARY_FAILED, _OFF_CLASS, _UNOBSERVED_CLASS = 'canary_failed', 'off_class', 'unobserved_class'
 _SECOND_ROOT, _STRACE_ARG, _STRACE_ENV, _NOT_TRACING = 'second_root', 'strace_arg', 'strace_env', 'not_tracing'
 _ARITY: Final = {
-    _ROOT: 1, _RETRY: 1, _CANARY_FAILED: 1, _POLICY: 1, _FIX: 2, _REMOVE: 1, _NEVER_TRACE: 1, _OFF_CLASS: 1, _SECOND_ROOT: 1,
-    _STRACE_ARG: 1, _STRACE_ENV: 2, _NOT_TRACING: 1,
+    _ROOT: 1, _RETRY: 1, _CANARY_FAILED: 1, _POLICY: 1, _FIX: 2, _REMOVE: 1, _NEVER_TRACE: 1, _OFF_CLASS: 1,
+    _UNOBSERVED_CLASS: 1, _SECOND_ROOT: 1, _STRACE_ARG: 1, _STRACE_ENV: 2, _NOT_TRACING: 1,
 }
 _ONCE: Final = frozenset({_ROOT, _RETRY, _CANARY_FAILED, _POLICY})
 _FLAGS: Final = {b'0': False, b'1': True}
@@ -80,8 +81,8 @@ class CanaryRun:
 @dataclass(frozen=True)
 class ClientConf:
     """One session's conf for one policy file: the file's bytes, the variables (name, value) to fix
-    and the names to remove, the units never to trace, the classes the session does not list,
-    whether the session is a retry and whether its canary failed, the checkout's root and second
+    and the names to remove, the units never to trace, the classes the session does not list
+    and those it lists as unobserved, whether the session is a retry and whether its canary failed, the checkout's root and second
     roots, and strace's command line, or why there is no tracer."""
 
     policy: bytes
@@ -89,6 +90,7 @@ class ClientConf:
     removed: tuple[str, ...]
     never_trace: tuple[str, ...]
     off_classes: tuple[TestUnitClass, ...]
+    unobserved_classes: tuple[TestUnitClass, ...]
     retry: bool
     canary_failed: bool
     root: str
@@ -142,6 +144,7 @@ def prepare(
             removed=tuple(dict.fromkeys((*sorted(session.dispatcher_variables), *(row.name for row in loaded.remove)))),
             never_trace=tuple(row.unit for row in loaded.never_trace),
             off_classes=tuple(member for member in TestUnitClass if member not in session.classes),
+            unobserved_classes=tuple(member for member in TestUnitClass if member in session.unobserved_classes),
             retry=session.retry,
             canary_failed=session.canary is CanaryState.FAILED,
             root=str(top_level(Path(policy).parent)),
@@ -198,6 +201,7 @@ def write_client_conf(target: Path, conf: ClientConf) -> None:
         *((_REMOVE, [name.encode()]) for name in conf.removed),
         *((_NEVER_TRACE, [unit.encode()]) for unit in conf.never_trace),
         *((_OFF_CLASS, [member.value.encode()]) for member in conf.off_classes),
+        *((_UNOBSERVED_CLASS, [member.value.encode()]) for member in conf.unobserved_classes),
         *((_SECOND_ROOT, [os.fsencode(root)]) for root in conf.second_roots),
     ]
     if isinstance(conf.tracer, NotTracing):
@@ -214,7 +218,9 @@ def read_client_conf(path: Path) -> ClientConf:
     """The conf at *path*; tagged_fields.FieldsError when it is not one whole conf."""
     once: dict[str, bytes] = {}
     fixed: list[tuple[str, str]] = []
-    lists: dict[str, list[bytes]] = {_REMOVE: [], _NEVER_TRACE: [], _OFF_CLASS: [], _SECOND_ROOT: [], _STRACE_ARG: []}
+    lists: dict[str, list[bytes]] = {
+        _REMOVE: [], _NEVER_TRACE: [], _OFF_CLASS: [], _UNOBSERVED_CLASS: [], _SECOND_ROOT: [], _STRACE_ARG: [],
+    }
     strace_env: list[tuple[str, str]] = []
     not_tracing: str | None = None
     for tag, values in tagged_fields.decode(path.read_bytes(), CONF_VERSION, _ARITY, str(path)):
@@ -243,7 +249,8 @@ def read_client_conf(path: Path) -> ClientConf:
         fixed=tuple(fixed),
         removed=tuple(name.decode() for name in lists[_REMOVE]),
         never_trace=tuple(unit.decode() for unit in lists[_NEVER_TRACE]),
-        off_classes=tuple(_off_class(name, path) for name in lists[_OFF_CLASS]),
+        off_classes=tuple(_class_named(name, path) for name in lists[_OFF_CLASS]),
+        unobserved_classes=tuple(_class_named(name, path) for name in lists[_UNOBSERVED_CLASS]),
         retry=_FLAGS[once[_RETRY]],
         canary_failed=_FLAGS[once[_CANARY_FAILED]],
         root=os.fsdecode(once[_ROOT]),
@@ -252,11 +259,11 @@ def read_client_conf(path: Path) -> ClientConf:
     )
 
 
-def _off_class(name: bytes, path: Path) -> TestUnitClass:
+def _class_named(name: bytes, path: Path) -> TestUnitClass:
     try:
         return TestUnitClass(name.decode())
     except ValueError as exc:
-        raise tagged_fields.FieldsError(f'{path} names {name!r} off, which is no class') from exc
+        raise tagged_fields.FieldsError(f'{path} names {name!r}, which is no class') from exc
 
 
 @contextmanager

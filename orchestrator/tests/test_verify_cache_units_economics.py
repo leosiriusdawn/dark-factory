@@ -3,6 +3,7 @@ plans/verify-result-cache-prd-a8-recorded-runs.md A8.5 "A class must pay for its
 
 from __future__ import annotations
 
+import dataclasses
 from collections.abc import Iterable, Mapping
 from datetime import UTC, datetime, time, timedelta
 from pathlib import Path
@@ -160,6 +161,27 @@ class TestWhatAVerifySpentOnAClass:
 
         assert economics.spent(verify, RUST) == Spent(0.0, 0.0, tracer_cpu_unknown=1)
         assert economics.spent(verify, INFRA) == Spent(0.0, 0.0, tracer_cpu_unknown=0)
+
+    def test_nor_has_one_of_a_class_the_offline_lane_records_which_hides_none_of_another(self):
+        scripts = [unit_report(f'scripts/{number}.sh', unit_class=INFRA, tracer_cpu_seconds=None) for number in range(3)]
+        rust = [unit_report(unit, tracer_cpu_seconds=None) for unit in (_UNIT, _OTHER)]
+        verify = dataclasses.replace(
+            _verify(report(units=(*scripts, *rust), not_recorded={docs.NotRecordedReason.OFFLINE: 3})),
+            unobserved=frozenset({INFRA}))
+
+        assert economics.spent(verify, INFRA) == Spent(0.0, 0.0, tracer_cpu_unknown=0)
+        assert economics.spent(verify, RUST) == Spent(0.0, 0.0, tracer_cpu_unknown=2)
+
+    @pytest.mark.parametrize(('offline_recording', 'saved'), [(False, 3.0), (True, 0.0)])
+    def test_an_offline_recording_costs_what_it_traced_and_saves_nothing(self, offline_recording, saved):
+        record = dataclasses.replace(_verify(report(units=(
+            unit_report(_UNIT, decision=docs.TestUnitDecision.REPLAY, cites=_CITES, cpu_seconds=3.0),
+            unit_report(_OTHER, tracer_cpu_seconds=0.5),
+        ))), role='background', offline_recording=offline_recording)
+
+        assert economics.spent(record, RUST) == Spent(0.5, saved, tracer_cpu_unknown=0)
+        fields = record.event_fields()
+        assert (fields['saved_cpu_seconds'], fields['tracer_cpu_seconds'], fields['replayed']) == (saved, 0.5, 1)
 
     def test_is_nothing_when_no_report_names_a_unit_of_it(self):
         assert economics.spent(_verify(report(units=(unit_report(_UNIT),))), GUI) is None

@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import dataclasses
 import os
 import signal
 import stat
@@ -199,6 +200,26 @@ class TestClassified:
         _closed(scene, following)
         assert replays_of(following, UNIT) == [] and _granted(following) == []
         assert unit_report_of(following, UNIT).reason is docs.DecisionReason.PINNED
+
+    def test_a_held_unit_of_an_unobserved_class_is_run_again_observed_and_classified(
+        self, scene: Scene, tmp_path: Path,
+    ) -> None:
+        hidden = _hidden(tmp_path, 'exit 7')
+        session = _then_edited(scene, hidden)
+        session_file = session_dir_of(session) / journal.SESSION_FILE
+        session_file.write_text(docs.dump_session(dataclasses.replace(
+            docs.load_session(session_file.read_bytes()), unobserved_classes=frozenset({docs.TestUnitClass.INFRA}))))
+
+        ran = scene.call(hidden.arguments(), session)
+        _closed(scene, session)
+
+        assert ran.returncode == 7, ran.stderr
+        assert entered_of(session, UNIT).untraced_reason is journal.UntracedReason.OFFLINE
+        assert program_started(_later_directory(session, 1) / journal.TRACE)
+        divergence = _divergence(session)
+        assert (divergence.kind, divergence.later_runs) == (K.MISSED_INPUT, (LR.FAILED, LR.FAILED))
+        assert stored(scene, UNIT) == ()
+        assert [(pin.subject, pin.divergence) for pin in _pins(scene)] == [(UNIT, K.MISSED_INPUT)]
 
     def test_a_pinned_unit_recorded_again_is_compared_though_it_does_not_replay(
         self, scene: Scene, tmp_path: Path,

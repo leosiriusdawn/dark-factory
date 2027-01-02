@@ -68,6 +68,20 @@ class TestOneRecordPerVerify:
         assert (joined.role, joined.host) == ('merge', 'ws-1')
         assert (joined.second_ran().role, joined.second_ran().host) == ('merge', 'ws-1')
 
+    def test_they_join_under_every_class_any_of_them_left_unobserved(self):
+        infra, gui = docs.TestUnitClass.INFRA, docs.TestUnitClass.GUI
+        records = [TestUnitsRecord.of(DEPLOYED, (), classes=frozenset(docs.TestUnitClass), unobserved=frozenset(unobserved))
+                   for unobserved in ((infra,), (), (gui,))]
+
+        joined = TestUnitsRecord.joined(records)
+
+        assert joined is not None and joined.unobserved == {infra, gui}
+
+    def test_offline_recordings_join_into_one(self):
+        joined = TestUnitsRecord.joined([TestUnitsRecord.of(DEPLOYED, (), offline_recording=True)] * 2)
+
+        assert joined is not None and joined.offline_recording
+
     def test_no_records_join_into_none(self):
         assert TestUnitsRecord.joined([]) is None
 

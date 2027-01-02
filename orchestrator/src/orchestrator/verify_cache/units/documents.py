@@ -415,7 +415,9 @@ class SpotCheck:
 class Session:
     """What only the dispatcher knows about one command's session (A8.4 The session). Its
     dispatcher_variables are those the dispatcher sets for this command alone: run removes them from
-    every unit's start, as it removes the session's own, so no command or launch compares them."""
+    every unit's start, as it removes the session's own, so no command or launch compares them. Its
+    unobserved_classes are those of its classes the offline lane records (A8.5): their units run without
+    the tracer here, and are decided as any other's."""
 
     role: VerifyRole
     retry: bool
@@ -429,6 +431,7 @@ class Session:
     stop_at: datetime
     recordings: str
     dispatcher_variables: frozenset[str] = frozenset()
+    unobserved_classes: frozenset[TestUnitClass] = frozenset()
 
     def __post_init__(self) -> None:
         if self.role not in VERIFY_ROLES:
@@ -438,6 +441,8 @@ class Session:
             require_program_name(program, 'session.pinned_programs')
         for name in self.dispatcher_variables:
             require_variable_name('session.dispatcher_variables', name)
+        if unlisted := sorted(member.value for member in self.unobserved_classes - self.classes.keys()):
+            raise ValueError(f'session.unobserved_classes names {unlisted}, which session.classes does not list')
 
     @property
     def runs_everything(self) -> DecisionReason | None:
@@ -463,6 +468,8 @@ class Session:
         }
         if self.dispatcher_variables:
             wire['dispatcher_variables'] = sorted(self.dispatcher_variables)
+        if self.unobserved_classes:
+            wire['unobserved_classes'] = sorted(member.value for member in self.unobserved_classes)
         return wire
 
     @classmethod
@@ -470,7 +477,7 @@ class Session:
         fields = Fields(raw, where, (
             'schema', 'role', 'retry', 'warm_base', 'classes', 'pinned_units', 'pinned_programs',
             'flake_debt', 'spot_check', 'canary', 'stop_at', 'recordings',
-        ), ('dispatcher_variables',))
+        ), ('dispatcher_variables', 'unobserved_classes'))
         _require_schema(fields, SESSION_SCHEMA)
         role = fields.text('role')
         if role not in VERIFY_ROLES:
@@ -495,6 +502,10 @@ class Session:
             recordings=fields.text('recordings'),
             dispatcher_variables=frozenset(
                 fields.texts('dispatcher_variables') if fields.has('dispatcher_variables') else (),
+            ),
+            unobserved_classes=frozenset(
+                member(TestUnitClass, name, fields.at('unobserved_classes'))
+                for name in (fields.texts('unobserved_classes') if fields.has('unobserved_classes') else ())
             ),
         )
 
@@ -1149,8 +1160,14 @@ class SessionReport:
 
     @property
     def saved_cpu_seconds(self) -> float:
-        """What the held recordings of its units save."""
-        return math.fsum(unit.saved_cpu_seconds for unit in self.units)
+        """saved_cpu_seconds_of every unit."""
+        return self.saved_cpu_seconds_of(None)
+
+    def saved_cpu_seconds_of(self, unit_class: TestUnitClass | None) -> float:
+        """The recorded CPU of its units of *unit_class*, or of any for None, whose recordings held. Whether
+        that was spared is its record's to say (saved_cpu_seconds in verify_record.py)."""
+        return math.fsum(
+            unit.saved_cpu_seconds for unit in self.units if unit_class is None or unit.unit_class is unit_class)
 
     def to_wire(self) -> dict[str, Any]:
         parts = PartsWriter()

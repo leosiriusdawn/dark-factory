@@ -25,120 +25,29 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
-import shutil
-import subprocess
-from collections.abc import Mapping
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import MappingProxyType
-from typing import Literal
 
 import pytest
 import yaml
 from _fake_task_server import FakeTaskServer
-from _git_fixtures import RepoSeed, build_repo
-from _verify_cache_units_fixture_project import (
-    BEGIN_ANSWERED,
-    FIXTURE,
-    FIXTURE_TESTS,
-    VERIFY_TIMEOUT_SECONDS,
-)
+from _verify_cache_units_fixture_project import BEGIN_ANSWERED, FIXTURE_TESTS
 from _verify_cache_units_sessions import DEPLOYED, class_record
+from _verify_units_fixture_dispatcher import RUN_ID, FixtureDispatcher
 from click.testing import CliRunner
 from escalation.categories import EscalationCategory
-from escalation.queue import EscalationQueue
 from shared.project_layout import KNOWN_PROJECT_ROOTS_ENV
 
 from orchestrator.cli import main
-from orchestrator.config import OrchestratorConfig, VerifyCacheConfig
-from orchestrator.event_store import EventStore, EventType
-from orchestrator.verify import VerifyResult, run_scoped_verification
-from orchestrator.verify_cache.modes import CacheMode, TestUnitSwitch
+from orchestrator.verify import VerifyResult
+from orchestrator.verify_cache.modes import TestUnitSwitch
 from orchestrator.verify_cache.recorder import VerifyEvidenceRef, record_greens
-from orchestrator.verify_cache.replay import CacheAccess
 from orchestrator.verify_cache.units import documents as docs
 from orchestrator.verify_cache.units import state
-from orchestrator.verify_cache.units.dispatch import TestUnitsAccess
-from orchestrator.verify_evidence import (
-    Leg,
-    VerifySite,
-    module_leg_name,
-    workflow_verify_event_data,
-)
+from orchestrator.verify_evidence import Leg, module_leg_name
 
-_RUN_ID = 'fixture-dispatch'
 _RUST_UNITS = tuple(docs.rust_unit_id(program, test) for program, tests in FIXTURE_TESTS.items() for test in tests)
-#: Rust allowed, and A7's cache joined in log, so the verify carries the cache record R7 marks.
-_RUST_AUTO = VerifyCacheConfig(task_mode=CacheMode.LOG, units_rust=TestUnitSwitch.AUTO)
-
-
-class _Dispatcher:
-    """A dispatcher of its own under *base*, verifying a committed copy of the fixture project at
-    *role*, by default as a task worktree is verified, and recording each verdict on a workflow_verify
-    row. *added* are files committed beside the fixture's own, by path; its divergences are filed with
-    the task server at *task_server_url*, if it has one, and its notices with its own *escalations*."""
-
-    def __init__(
-        self, base: Path, added: Mapping[str, str] = MappingProxyType({}), task_server_url: str | None = None,
-        role: Literal['merge', 'task'] = 'task',
-    ) -> None:
-        self._role: Literal['merge', 'task'] = role
-        self.escalations = EscalationQueue(base / 'escalations')
-        self.checkout = base / 'fixture'
-        shutil.copytree(FIXTURE, self.checkout, ignore=shutil.ignore_patterns('target'))
-        ignored = (FIXTURE / '.gitignore').read_text() + '.task/\n'
-        build_repo(self.checkout, RepoSeed(
-            files=(('.gitignore', ignored), *added.items()), message='the test-unit cache fixture'))
-        self.tip = subprocess.run(
-            ['git', 'rev-parse', 'HEAD'], cwd=self.checkout, capture_output=True, text=True, check=True,
-        ).stdout.strip()
-        (self.checkout / '.task').mkdir()
-        self._attempts = 0
-        temp = base / 'tmp'
-        temp.mkdir()
-        self.verify_env = {'TMPDIR': str(temp), 'CARGO_TARGET_DIR': str(base / 'target')}
-        self.project_root = base / 'dispatcher'
-        self.project_root.mkdir()
-        self.access = CacheAccess.on_dispatcher(
-            self.project_root, deployed=DEPLOYED, persistent_lane=lambda _worktree: False,
-            task_server_url=task_server_url, escalation_queue=lambda: self.escalations)
-        self.events = EventStore(base / 'runs.db', run_id=_RUN_ID)
-
-    @property
-    def units(self) -> TestUnitsAccess:
-        assert self.access.units is not None, 'on_dispatcher built no units access'
-        return self.access.units
-
-    async def verify(self) -> VerifyResult:
-        self._attempts += 1
-        config = OrchestratorConfig(
-            project_root=self.checkout, verify_cold_preprovision_command='', verify_cache=_RUST_AUTO,
-            test_command='python3 verify.py', lint_command='', type_check_command='',
-            verify_env=self.verify_env, verify_command_timeout_secs=VERIFY_TIMEOUT_SECONDS,
-            verify_cold_command_timeout_secs=VERIFY_TIMEOUT_SECONDS,
-        )
-        return await run_scoped_verification(
-            self.checkout, config, [], role=self._role, is_merge_verify=self._role == 'merge', force_workspace=True, verify_cache=self.access, max_retries=0,
-            task_id='15449', attempt_id=self._attempts,
-        )
-
-    async def recorded(self, result: VerifyResult) -> tuple[int, dict]:
-        """*result*'s workflow_verify row, emitted as the task workflow emits it, and its reports
-        admitted citing it; the row's id and its ``test_unit`` field."""
-        event_id = self.events.emit(
-            EventType.workflow_verify, task_id='15449',
-            data=workflow_verify_event_data(
-                result.passed, tip_sha=self.tip, base_sha=None, branch='main', result=result,
-                site=VerifySite.IMPLEMENT, runner='local',
-            ),
-        )
-        assert event_id is not None, 'the event store emitted no workflow_verify row'
-        assert result.test_units is not None, 'the verify carries no test-unit record'
-        await self.units.admit(result.test_units, evidence_event_id=event_id, run_id=_RUN_ID)
-        if self.units.filing is not None:
-            await self.units.filing.settled()
-        (row,) = [row for row in self.events.fetch_events_by_type(EventType.workflow_verify) if row['id'] == event_id]
-        return event_id, row['data']['test_unit']
 
 
 def _begin_answer(result: VerifyResult) -> docs.BuildAnswer:
@@ -154,7 +63,7 @@ def _begin_answer(result: VerifyResult) -> docs.BuildAnswer:
 async def test_a_local_verify_records_the_fixture_then_would_replay_it_then_replays_it_and_records_no_green(
     tmp_path: Path,
 ) -> None:
-    dispatcher = _Dispatcher(tmp_path)
+    dispatcher = FixtureDispatcher(tmp_path)
 
     first = await dispatcher.verify()
     assert first.passed, first.summary
@@ -191,7 +100,7 @@ async def test_a_local_verify_records_the_fixture_then_would_replay_it_then_repl
     assert dispatcher.access.registry is not None
     greens = await record_greens(
         dispatcher.access.registry, third.cache_record, flake_suppressed=False,
-        evidence=VerifyEvidenceRef(third_id, _RUN_ID, dispatcher.tip, third.passed),
+        evidence=VerifyEvidenceRef(third_id, RUN_ID, dispatcher.tip, third.passed),
     )
     assert (greens.recorded, greens.tree.admitted) == ((), False), greens
 
@@ -200,7 +109,7 @@ async def test_a_local_verify_records_the_fixture_then_would_replay_it_then_repl
 @pytest.mark.host
 @pytest.mark.asyncio
 async def test_a_policy_the_loader_refuses_is_named_on_the_event_of_a_verify_that_still_passes(tmp_path: Path) -> None:
-    dispatcher = _Dispatcher(tmp_path)
+    dispatcher = FixtureDispatcher(tmp_path)
     with open(dispatcher.checkout / 'policy.toml', 'a') as policy:
         policy.write('\n[nonsense]\nx = 1\n')
 
@@ -227,7 +136,7 @@ fn has_five_bytes() {
 })
 
 
-async def _units(dispatcher: _Dispatcher, *words: str) -> list[str]:
+async def _units(dispatcher: FixtureDispatcher, *words: str) -> list[str]:
     """What `verify-cache units` *words* prints for the dispatcher's project, exiting 0. The runner puts
     back both variables, the second of which loading a config sets: were either to stay, the units of the
     next verify would start in another environment than their recordings."""
@@ -248,10 +157,10 @@ async def test_a_missed_input_is_counted_on_the_row_evicted_pinned_filed_once_sh
     monkeypatch.setenv(KNOWN_PROJECT_ROOTS_ENV, str(tmp_path / 'dark-factory'))
     tasks = FakeTaskServer()
     with tasks.serve() as server:
-        await _a_missed_input_is_filed_once(_Dispatcher(tmp_path, _SIZED, server.url), tasks)
+        await _a_missed_input_is_filed_once(FixtureDispatcher(tmp_path, _SIZED, server.url), tasks)
 
 
-async def _a_missed_input_is_filed_once(dispatcher: _Dispatcher, tasks: FakeTaskServer) -> None:
+async def _a_missed_input_is_filed_once(dispatcher: FixtureDispatcher, tasks: FakeTaskServer) -> None:
     first = await dispatcher.verify()
     assert first.passed, first.summary
     _, fields = await dispatcher.recorded(first)
@@ -299,10 +208,10 @@ async def test_a_wrong_build_is_counted_on_the_row_pinned_filed_once_with_the_pr
     monkeypatch.setenv(KNOWN_PROJECT_ROOTS_ENV, str(tmp_path / 'dark-factory'))
     tasks = FakeTaskServer()
     with tasks.serve() as server:
-        await _a_wrong_build_is_filed_once(_Dispatcher(tmp_path, _STAMPED, server.url), tasks)
+        await _a_wrong_build_is_filed_once(FixtureDispatcher(tmp_path, _STAMPED, server.url), tasks)
 
 
-async def _a_wrong_build_is_filed_once(dispatcher: _Dispatcher, tasks: FakeTaskServer) -> None:
+async def _a_wrong_build_is_filed_once(dispatcher: FixtureDispatcher, tasks: FakeTaskServer) -> None:
     first = await dispatcher.verify()
     assert first.passed, first.summary
     _, fields = await dispatcher.recorded(first)
@@ -334,7 +243,7 @@ async def _a_wrong_build_is_filed_once(dispatcher: _Dispatcher, tasks: FakeTaskS
 @pytest.mark.host
 @pytest.mark.asyncio
 async def test_a_merge_verify_that_meets_the_last_conditions_turns_rust_on_and_leo_gets_one_record(tmp_path: Path) -> None:
-    dispatcher = _Dispatcher(tmp_path, role='merge')
+    dispatcher = FixtureDispatcher(tmp_path, role='merge')
     store = dispatcher.units.store
 
     first = await dispatcher.verify()

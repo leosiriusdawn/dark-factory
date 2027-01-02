@@ -23,6 +23,7 @@ from _task_workflow_scene import scene_git_ops, task_scene_config, task_workflow
 from _verify_cache_test_units import NOW, run, rust_unit
 from _verify_cache_units import verify_result
 from _verify_cache_units_sessions import DEPLOYED, report, shared_path, units_access
+from escalation.queue import EscalationQueue
 from shared.project_id import project_id_for_root
 
 from orchestrator.artifacts import ReviewAggregation
@@ -36,6 +37,8 @@ from orchestrator.verify_cache.units import documents as docs
 from orchestrator.verify_cache.units import journal
 from orchestrator.verify_cache.units import store as units
 from orchestrator.verify_cache.units.dispatch import TestUnitsAccess
+from orchestrator.verify_cache.units.evidence import EvidenceFiles
+from orchestrator.verify_cache.units.notices import NoticeFiling
 from orchestrator.verify_cache.units.pins import TaskRef
 from orchestrator.verify_cache.units.verify_record import (
     LegSession,
@@ -233,6 +236,57 @@ class TestAdmissionAfterTheMergeVerifyRow:
 
         assert row['data']['test_unit'] is None
         assert await access.store.recordings([_UNIT]) == {}
+
+
+class TestAnAdmissionWhileAnotherProcessAdmits:
+    """Another store over the same file holds the turn, as the offline lane's command would."""
+
+    @pytest.mark.asyncio
+    async def test_a_verifys_is_logged_as_not_admitted_and_raises_nothing(self, tmp_path, caplog):
+        access = units_access(tmp_path, admission_wait_seconds=0)
+
+        with caplog.at_level(logging.WARNING):
+            async with units.TestUnitStore(access.store.path).admitting():
+                await access.admit(_recording(), evidence_event_id=7, run_id=_RUN_ID)
+
+        assert await access.store.recordings([_UNIT]) == {}
+        assert any('not_admitted event=7' in message for message in caplog.messages)
+
+    @pytest.mark.asyncio
+    async def test_one_that_must_not_fail_silently_raises_and_is_admitted_once_it_is_its_turn(self, tmp_path):
+        access = units_access(tmp_path, admission_wait_seconds=0)
+
+        async with units.TestUnitStore(access.store.path).admitting():
+            with pytest.raises(units.AdmissionBusy):
+                await access.admit_or_raise(_recording(), evidence_event_id=7, run_id=_RUN_ID)
+        assert await access.store.recordings([_UNIT]) == {}
+        await access.admit_or_raise(_recording(), evidence_event_id=8, run_id=_RUN_ID)
+
+        [recording] = (await access.store.recordings([_UNIT]))[_UNIT]
+        assert (recording.evidence_event_id, recording.run_id) == (8, _RUN_ID)
+
+    @pytest.mark.asyncio
+    async def test_admit_or_raise_keeps_a_divergences_evidence_and_neither_files_nor_tells(self, tmp_path):
+        escalations = EscalationQueue(tmp_path / 'escalations')
+        tasks = FakeTaskServer()
+        voided = _record(_session(SessionUse.VOID, report(divergences=(shared_path(_SHARED),))))
+        failing = dataclasses.replace(
+            _record(_session(SessionUse.REPORTED, report(canary=docs.CanaryState.DUE))), role='merge', host='runner-1')
+
+        with tasks.serve() as server:
+            access = dataclasses.replace(
+                units_access(tmp_path, task_server_url=server.url), notices=NoticeFiling(lambda: escalations, 'p'))
+            assert access.filing is not None
+            for record in (failing, failing, failing, voided):
+                await access.admit_or_raise(record, evidence_event_id=7, run_id=_RUN_ID)
+            await access.filing.settled()
+
+        assert not tasks.created_tasks()
+        [pin] = await access.store.pins()
+        assert (pin.subject, pin.task) == (_SHARED, None)
+        assert len(EvidenceFiles.of(tmp_path).names()) == 1
+        assert len(await access.store.pending_notices()) == 1
+        assert not escalations.get_pending()
 
 
 @pytest.mark.usefixtures('loop_clock_held')

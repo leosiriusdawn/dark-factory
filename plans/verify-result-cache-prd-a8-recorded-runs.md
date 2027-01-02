@@ -389,6 +389,15 @@ with one batched read (I7).
   runs unobserved; one that holds replays, or in log mode runs unobserved and is checked by its outcome only. An
   offline-lane command runs the class on the landed head, as a merge verify would plan it, in a session where
   holding units replay and the others run traced.
+  The command, `orchestrator verify-cache units record`, records only a class that the configuration both allows and
+  lists. It starts the project's command with the environment of a merge verify's command, `DF_VERIFY_ROLE=merge`
+  included, since a unit's whole environment is part of what a recording compares. In a verify, a unit of such a class
+  that held and failed is still run again observed (A8.6): only that tells a missed input from an unstable test. The
+  command's tracer CPU is cost. Its replays are no saving, since without the cache it would not run at all. It is no
+  verify, so it changes neither its host's streak (R1) nor the count of merge verifies, and shows no replay or
+  would-be replay seen in a verify; the canary it runs counts as any other. What it finds is pinned at once; the
+  dispatcher files and tells it at its next report. Both processes admit into one registry file, so their admissions
+  take turns.
 - **A class must pay for itself.** Cost is the tracer's own CPU, which `run` reports apart from the test's.
   Saving is the recorded CPU of the units that replayed, or in log mode would have. Over the last seven days,
   leaving out a day on which a toolchain or host change made more than half the class's recordings miss, and with

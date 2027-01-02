@@ -1682,7 +1682,12 @@ class VerifyCacheConfig(BaseModel):
     )
     units_offline_recording: tuple[TestUnitClass, ...] = Field(
         default=(),
-        description='The classes the offline lane records on the landed head (A8.5). Read at each dispatch.',
+        description=(
+            'The classes that are too expensive to trace in a verify (A8.5). In every verify their units run without '
+            'the tracer, and still replay when a recording holds; `orchestrator verify-cache units record`, an '
+            'offline-lane command of the project, records them on the landed head, and records no class that is not '
+            'listed here. Read at each dispatch, and by that command at each run.'
+        ),
     )
 
     @field_validator(

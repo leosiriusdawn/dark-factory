@@ -11,7 +11,8 @@
    command it renders with the held command byte for byte, and replays a held REPLAY whose command
    matched. A unit that then failed although its recording held is run again, up to DF_VU_LATER_RUNS
    times: Python's `later-run` call decides before each whether it is made and for how long, and this
-   client performs it as it did the first attempt. Every file it reads or writes is defined in Python:
+   client performs it as it did the first attempt. A unit of a class the conf calls unobserved is decided
+   like any other and then started without the tracer, its later runs alone being observed. Every file it reads or writes is defined in Python:
    - the client conf it reads, and fnv_key, the conf's and a decision directory's name:
      orchestrator/src/orchestrator/verify_cache/units/client_setup.py (framing: tagged_fields.py);
    - the decision directory, its held descriptor, the held command and the recorded outputs:
@@ -288,14 +289,14 @@ typedef struct {
     Buffer bytes;
     const char *root, *policy, *retry, *canary_failed, *not_tracing;
     Pair *fixed, *strace_env;
-    const char **removed, **never_trace, **off_classes, **strace_args, **second_roots;
-    size_t fixed_count, strace_env_count, removed_count, never_trace_count, off_class_count, strace_arg_count,
-        second_root_count;
+    const char **removed, **never_trace, **off_classes, **unobserved_classes, **strace_args, **second_roots;
+    size_t fixed_count, strace_env_count, removed_count, never_trace_count, off_class_count, unobserved_class_count,
+        strace_arg_count, second_root_count;
 } Conf;
 
 static int conf_arity(const char *tag) {
     static const char *const one[] = {"root", "retry", "canary_failed", "policy", "remove", "never_trace",
-                                      "off_class", "second_root", "strace_arg", "not_tracing"};
+                                      "off_class", "unobserved_class", "second_root", "strace_arg", "not_tracing"};
     for (size_t index = 0; index < sizeof one / sizeof *one; index++)
         if (strcmp(tag, one[index]) == 0) return 1;
     return strcmp(tag, "fix") == 0 || strcmp(tag, "strace_env") == 0 ? 2 : -1;
@@ -310,6 +311,7 @@ static void keep_field(Conf *conf, const char *tag, const char *const values[2])
     else if (strcmp(tag, "remove") == 0) conf->removed[conf->removed_count++] = values[0];
     else if (strcmp(tag, "never_trace") == 0) conf->never_trace[conf->never_trace_count++] = values[0];
     else if (strcmp(tag, "off_class") == 0) conf->off_classes[conf->off_class_count++] = values[0];
+    else if (strcmp(tag, "unobserved_class") == 0) conf->unobserved_classes[conf->unobserved_class_count++] = values[0];
     else if (strcmp(tag, "strace_arg") == 0) conf->strace_args[conf->strace_arg_count++] = values[0];
     else if (strcmp(tag, "second_root") == 0) conf->second_roots[conf->second_root_count++] = values[0];
     else if (strcmp(tag, "fix") == 0) conf->fixed[conf->fixed_count++] = (Pair){values[0], values[1]};
@@ -330,6 +332,7 @@ static int read_conf(const char *path, Conf *conf) {
     conf->removed = calloc(tokens, sizeof *conf->removed);
     conf->never_trace = calloc(tokens, sizeof *conf->never_trace);
     conf->off_classes = calloc(tokens, sizeof *conf->off_classes);
+    conf->unobserved_classes = calloc(tokens, sizeof *conf->unobserved_classes);
     conf->strace_args = calloc(tokens, sizeof *conf->strace_args);
     conf->second_roots = calloc(tokens, sizeof *conf->second_roots);
     for (char *at = data + version; at < end;) {
@@ -917,7 +920,8 @@ static void exit_as(int status) {
     exit(WIFEXITED(status) ? WEXITSTATUS(status) : 1);
 }
 
-/* Why a unit runs untraced: its class is off, no recording could be made of it, or there is no tracer. */
+/* Why a unit runs untraced: its class is off, no recording could be made of it, the offline lane records
+   its class, or there is no tracer. */
 static const char *untraced_reason(const Options *options, const Conf *conf) {
     for (size_t index = 0; index < conf->off_class_count; index++)
         if (strcmp(options->unit_class, conf->off_classes[index]) == 0) return DF_VU_CLASS_OFF;
@@ -926,7 +930,15 @@ static const char *untraced_reason(const Options *options, const Conf *conf) {
     if (strcmp(conf->canary_failed, "1") == 0) return DF_VU_CANARY_FAILED;
     for (size_t index = 0; index < conf->never_trace_count; index++)
         if (strcmp(options->unit, conf->never_trace[index]) == 0) return DF_VU_NEVER_TRACE;
+    for (size_t index = 0; index < conf->unobserved_class_count; index++)
+        if (strcmp(options->unit_class, conf->unobserved_classes[index]) == 0) return DF_VU_OFFLINE;
     return conf->not_tracing ? DF_VU_NO_TRACER : NULL;
+}
+
+/* Whether a later run of *unit* would be observed, as each must be to say anything: the first attempt was,
+   or it was not only because the offline lane records its class. */
+static int later_runs_observed(const Unit *unit) {
+    return !unit->untraced || (strcmp(unit->untraced, DF_VU_OFFLINE) == 0 && !unit->conf->not_tracing);
 }
 
 /* Kills this process when *parent*, which started it, ends, or now when that has ended already. */
@@ -1327,7 +1339,7 @@ static int run(int argc, char **argv) {
     double wall_seconds = elapsed(wall);
     int outputs_copied = copy_outputs(&unit) == 0;
     append_ended(&unit, status, stopped_by != 0, seconds(usage.ru_utime) + seconds(usage.ru_stime), wall_seconds);
-    if (status != 0 && !unit.untraced && !stopped_by && strcmp(command_matched, "true") == 0)
+    if (status != 0 && later_runs_observed(&unit) && !stopped_by && strcmp(command_matched, "true") == 0)
         run_again(&(FailedAttempt){&unit, began, wall_seconds, outputs_copied});
     exit_as(status);
     return 1;

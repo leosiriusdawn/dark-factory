@@ -288,10 +288,16 @@ def _is_venv_bin(entry: str) -> bool:
     return (Path(entry).parent / 'pyvenv.cfg').is_file()
 
 
-def module_env_overlay(config: OrchestratorConfig, mc: ModuleConfig) -> dict[str, str]:
-    """What *mc*'s child gets on top of verify.py::_target_subprocess_env: the gate's PATH, its verify env, and the cache off."""
+def gate_env_overlay(config: OrchestratorConfig, mc: ModuleConfig | None) -> dict[str, str]:
+    """What a merge verify's leg of *mc*, or of the whole tree, gets on top of verify.py::_target_subprocess_env
+    when this process starts it: the gate's PATH and its verify env."""
     path = {'PATH': gate_path(os.environ['PATH'])} if 'PATH' in os.environ else {}
-    return {**path, **_resolve_verify_env(config, mc, role='merge'), VERIFY_CACHE_ENV: CacheMode.OFF.value}
+    return {**path, **_resolve_verify_env(config, mc, role='merge')}
+
+
+def module_env_overlay(config: OrchestratorConfig, mc: ModuleConfig) -> dict[str, str]:
+    """What *mc*'s child gets on top of verify.py::_target_subprocess_env: the gate's overlay, and the cache off."""
+    return {**gate_env_overlay(config, mc), VERIFY_CACHE_ENV: CacheMode.OFF.value}
 
 
 def module_timeout(config: OrchestratorConfig, mc: ModuleConfig) -> float:

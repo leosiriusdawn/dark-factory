@@ -8,7 +8,7 @@ from datetime import datetime, timedelta
 
 import pytest
 from _verify_cache_test_units import NOW, PROGRAM, rust_unit
-from _verify_cache_units_sessions import divergence, report, reported, verify_record
+from _verify_cache_units_sessions import divergence, report, reported, unit_report, verify_record
 
 from orchestrator.verify_cache.units import documents as docs
 from orchestrator.verify_cache.units import economics, pins, state
@@ -414,6 +414,15 @@ class TestTheCanaryOfAHost:
         assert not state.trusted(failed, _started(NOW + 2 * HOUR))
         assert not state.trusted(
             state.canary_passed(failed, NOW + 2 * HOUR, NOW + 3 * HOUR), _started(NOW + 2 * HOUR))
+
+
+@pytest.mark.parametrize(('offline_recording', 'kinds'), [(False, [state.SightingKind.REPLAYED]), (True, [])])
+def test_what_an_offline_recording_replayed_is_no_sighting_of_a_verify(offline_recording, kinds):
+    replayed = unit_report(UNIT, decision=docs.TestUnitDecision.REPLAY, cites=docs.Citation(1, 1))
+    record = dataclasses.replace(
+        verify_record(reported(report(units=(replayed,))), role='background'), offline_recording=offline_recording)
+
+    assert [sighting.kind for sighting in state.seen(record, 'runner-1', 7, NOW)] == kinds
 
 
 class TestRules:

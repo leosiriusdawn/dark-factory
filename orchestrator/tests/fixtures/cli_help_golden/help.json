@@ -1143,6 +1143,23 @@
     ],
     "usage": "[OPTIONS] CLASS"
   },
+  "verify-cache units record": {
+    "options": [
+      [
+        "--config PATH",
+        "Path to orchestrator config YAML (REQUIRED unless ORCH_CONFIG_PATH is set). Its project_root is the tree recorded."
+      ],
+      [
+        "--class [rust|infra|gui]",
+        "The class whose units are recorded.  [required]"
+      ],
+      [
+        "--help",
+        "Show this message and exit."
+      ]
+    ],
+    "usage": "[OPTIONS] COMMAND..."
+  },
   "verify-cache units status": {
     "options": [
       [

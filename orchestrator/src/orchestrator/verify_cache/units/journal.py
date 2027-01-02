@@ -96,6 +96,7 @@ class UntracedReason(StrEnum):
     RETRY = 'retry'
     CANARY_FAILED = 'canary_failed'
     NEVER_TRACE = 'never_trace'
+    OFFLINE = 'offline'
     NO_TRACER = 'no_tracer'
 
 

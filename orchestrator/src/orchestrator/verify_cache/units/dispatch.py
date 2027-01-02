@@ -9,11 +9,13 @@ dispatcher knows: the kill switch, the store's pins, class records and recording
 ledger. It writes the recordings once, into a verify directory under the sessions root, and leaving
 the verify removes that directory.
 
+prepare_recording does the same for an offline recording (A8.5): one class, always on, that is observed.
+
 VerifySessions.session then gives each test or lint command a session of its own: a private
 directory beside that one recordings file, holding its session.json, and the three variables that
-hand it over. Only the allowed classes are in the session, each in its registry state. A command
-that is not its leg's first, or any command of a retry verify, runs in a retry session. A persistent
-merge lane and a drift check start from a warm base. A leg env that forces the cache off is handed
+hand it over. Only the allowed classes are in the session, each in its registry state, and those
+the offline lane records are named unobserved. A command that is not its leg's first, or any command of
+a retry verify, runs in a retry session. A persistent merge lane and a drift check start from a warm base. A leg env that forces the cache off is handed
 nothing, and nor is a command whose session cannot be written. A session is entered when its
 command's clock starts, since its stop_at counts from then. Once the command is done,
 HandedSession.ended ends its session: it stops a collector still running, or, when none is, as after
@@ -24,8 +26,8 @@ could be read of it, and never fails its command. The access's settle then gives
 its no-verdict: R1 from the sessions alone, else R2, every citation of a replay and of a program left
 out backed by the store in one read, and none of a session that is not trusted because its host's
 canary failed (state.py).
-Once the verify's event is emitted, the access's admit admits what it brought (admit.py), one verify
-at a time, files what the loop has to tell (notices.py), and asks for its divergences to be filed
+Once the verify's event is emitted, the access's admit admits what it brought (admit.py), one
+admission into the registry at a time, files what the loop has to tell (notices.py), and asks for its divergences to be filed
 (filing.py) in the background.
 
 The client is built by the deployed checkout's own df_verify_units.py --build, as a subprocess,
@@ -321,6 +323,22 @@ def _dispose(session_dir: Path, seams: collector.Seams) -> None:
 
 
 @dataclass(frozen=True)
+class _Asked:
+    """What a run that wants sessions asks of them: a verify, or an offline recording. Its *classes* are
+    those it allows, *unobserved* those of them whose units run without the tracer. In an
+    *offline_recording* each is on whatever the registry says."""
+
+    role: VerifyRole
+    worktree: Path
+    classes: frozenset[TestUnitClass]
+    spot_check_share: float
+    unobserved: frozenset[TestUnitClass] = frozenset()
+    offline_recording: bool = False
+    retry: bool = False
+    dispatch_reason: str | None = None
+
+
+@dataclass(frozen=True)
 class _Prepared:
     """A verify handed sessions: its directory, the client, and the session every command's own
     session is made from, by its retry flag, spot-check seed and stop_at."""
@@ -365,13 +383,14 @@ class _Prepared:
 
 @dataclass(frozen=True)
 class VerifySessions:
-    """One verify's sessions: prepared, or off for a reason; the deployed code that decides them, and
-    the verify's role and host (None for a verify given no access)."""
+    """One verify's sessions, or those of an *offline_recording*: prepared, or off for a reason; the deployed
+    code that decides them, and the verify's role and host (None for a verify given no access)."""
 
     deployed: deployed_sha.DeployedSha | None
     _state: Off | _Prepared
     role: VerifyRole | None = None
     host: str | None = None
+    offline_recording: bool = False
 
     @classmethod
     def off_for(
@@ -388,10 +407,14 @@ class VerifySessions:
         return dataclasses.replace(self, _state=Off(OffReason.SECOND_RUN))
 
     def record(self, sessions: Iterable[LegSession]) -> TestUnitsRecord:
-        """The record of *sessions*, run by this verify, and the classes it allowed."""
+        """The record of *sessions*, run by this verify, the classes it allowed and those left unobserved."""
         state = self._state
-        allowed = frozenset() if isinstance(state, Off) else frozenset(state.template.classes)
-        return TestUnitsRecord.of(self.deployed, sessions, classes=allowed, role=self.role, host=self.host)
+        allowed = unobserved = frozenset()
+        if isinstance(state, _Prepared):
+            allowed, unobserved = frozenset(state.template.classes), state.template.unobserved_classes
+        return TestUnitsRecord.of(
+            self.deployed, sessions, classes=allowed, unobserved=unobserved, role=self.role, host=self.host,
+            offline_recording=self.offline_recording)
 
     @asynccontextmanager
     async def session(
@@ -459,7 +482,6 @@ class TestUnitsAccess:
     notices: NoticeFiling | None = None
     host: Callable[[], str] = socket.gethostname
     _client: _ClientMemo = field(default_factory=_ClientMemo, init=False, repr=False)
-    _admitting: asyncio.Lock = field(default_factory=asyncio.Lock, init=False, repr=False)
 
     @classmethod
     def on_dispatcher(
@@ -488,23 +510,40 @@ class TestUnitsAccess:
         retry: bool, environ: Mapping[str, str] = os.environ,
     ) -> AsyncIterator[VerifySessions]:
         """One verify's sessions, under *config* as it is now; leaving removes the verify's directory."""
-        state = await self._prepare(
-            config, role=role, worktree=worktree, dispatch_reason=dispatch_reason, retry=retry, environ=environ,
+        classes = config.allowed_test_unit_classes()
+        asked = _Asked(
+            role, worktree, classes, config.units_spot_check_share,
+            unobserved=classes.intersection(config.units_offline_recording), retry=retry, dispatch_reason=dispatch_reason,
         )
+        async with self._sessions(asked, environ) as sessions:
+            yield sessions
+
+    @asynccontextmanager
+    async def prepare_recording(
+        self, config: VerifyCacheConfig, *, unit_class: TestUnitClass, worktree: Path,
+        environ: Mapping[str, str] = os.environ,
+    ) -> AsyncIterator[VerifySessions]:
+        """The sessions of an offline recording of *unit_class* in *worktree* (A8.5), if *config* allows the
+        class: it alone is in them, observed, and on, so a unit whose recording holds replays at once and only
+        the rest are traced. None is drawn for a spot check, which a verify's are."""
+        classes = config.allowed_test_unit_classes() & {unit_class}
+        asked = _Asked('background', worktree, classes, spot_check_share=0.0, offline_recording=True)
+        async with self._sessions(asked, environ) as sessions:
+            yield sessions
+
+    @asynccontextmanager
+    async def _sessions(self, asked: _Asked, environ: Mapping[str, str]) -> AsyncIterator[VerifySessions]:
+        state = await self._prepare(asked, environ)
         try:
-            yield VerifySessions(self.deployed, state, role, self.host())
+            yield VerifySessions(self.deployed, state, asked.role, self.host(), asked.offline_recording)
         finally:
             if isinstance(state, _Prepared):
                 await asyncio.to_thread(shutil.rmtree, state.directory, ignore_errors=True)
 
-    async def _prepare(
-        self, config: VerifyCacheConfig, *, role: VerifyRole, worktree: Path, dispatch_reason: str | None,
-        retry: bool, environ: Mapping[str, str],
-    ) -> Off | _Prepared:
+    async def _prepare(self, asked: _Asked, environ: Mapping[str, str]) -> Off | _Prepared:
         if forced_off(environ):
             return Off(OffReason.FORCED_OFF)
-        allowed = config.allowed_test_unit_classes()
-        if not allowed:
+        if not asked.classes:
             return Off(OffReason.NO_CLASS_ALLOWED)
         try:
             policy = await self.registry.policy_state()
@@ -516,9 +555,7 @@ class TestUnitsAccess:
         if isinstance(client, NoClient):
             return _logged(Off(OffReason.NO_CLIENT, client.reason))
         try:
-            return await self._read(
-                config, allowed, client, role=role, worktree=worktree, dispatch_reason=dispatch_reason, retry=retry,
-            )
+            return await self._read(asked, client)
         except Exception as exc:
             return _logged(Off(OffReason.NOT_PREPARED, _said(exc)))
 
@@ -532,30 +569,31 @@ class TestUnitsAccess:
                 memo.path = built
             return memo.path
 
-    async def _read(
-        self, config: VerifyCacheConfig, allowed: frozenset[TestUnitClass], client: Path, *, role: VerifyRole,
-        worktree: Path, dispatch_reason: str | None, retry: bool,
-    ) -> _Prepared:
+    async def _read(self, asked: _Asked, client: Path) -> _Prepared:
         recordings = await self.store.snapshot()
         pins = await self.store.pins()
         records = await self.store.class_records()
         host = await self.store.host_record(self.host())
         flake_debt = await asyncio.to_thread(self._debt_of, recordings)
-        warm_base = dispatch_reason == RunnerReason.DRIFT_CHECK or await asyncio.to_thread(self.persistent_lane, worktree)
+        warm_base = (
+            asked.dispatch_reason == RunnerReason.DRIFT_CHECK
+            or await asyncio.to_thread(self.persistent_lane, asked.worktree))
         directory = await asyncio.to_thread(_write_recordings, self.sessions_root, recordings)
         template = Session(
-            role=role, retry=retry, warm_base=warm_base,
+            role=asked.role, retry=asked.retry, warm_base=warm_base,
             classes=MappingProxyType({
-                member: records[member].state if member in records else ClassState.LOG
-                for member in TestUnitClass if member in allowed
+                member: ClassState.ON if asked.offline_recording
+                else records[member].state if member in records else ClassState.LOG
+                for member in TestUnitClass if member in asked.classes
             }),
             pinned_units=frozenset(pin.subject for pin in pins if pin.subject_kind is PinSubject.TEST_UNIT),
             pinned_programs=frozenset(pin.subject for pin in pins if pin.subject_kind is PinSubject.PROGRAM),
             flake_debt=flake_debt,
-            spot_check=SpotCheck(config.units_spot_check_share, ''),
+            spot_check=SpotCheck(asked.spot_check_share, ''),
             canary=CanaryState.DUE if state.canary_due(host, self.clock()) else CanaryState.NOT_DUE,
             stop_at=self.clock(),
             recordings=str(directory / _RECORDINGS),
+            unobserved_classes=asked.unobserved,
         )
         return _Prepared(directory, client, template, self.clock, self.collector_seams)
 
@@ -597,11 +635,7 @@ class TestUnitsAccess:
         if record.cache_use is CacheUse.NOT_ASKED:
             return
         try:
-            async with self._admitting:
-                await admit_verify(
-                    self.store, record, evidence_event_id=evidence_event_id, run_id=run_id,
-                    keep_evidence=self._keep_evidence,
-                )
+            await self.admit_or_raise(record, evidence_event_id=evidence_event_id, run_id=run_id)
         except Exception as exc:
             logger.warning(
                 'verify_cache.units.not_admitted event=%d reports=%d: %s', evidence_event_id, len(record.reports), _said(exc),
@@ -613,6 +647,16 @@ class TestUnitsAccess:
                 logger.warning('verify_cache.units.nothing_told event=%d: %s', evidence_event_id, _said(exc))
         if self.filing is not None and record.reports:
             self.filing.ask(run_id)
+
+    async def admit_or_raise(self, record: TestUnitsRecord, *, evidence_event_id: int, run_id: str) -> None:
+        """Admit what *record* brought, citing event *evidence_event_id* of run *run_id*, when it is this
+        access's turn. What diverged is pinned with its evidence kept, and neither filed nor told: admit does
+        that after a verify, for whatever is waiting."""
+        async with self.store.admitting():
+            await admit_verify(
+                self.store, record, evidence_event_id=evidence_event_id, run_id=run_id,
+                keep_evidence=self._keep_evidence,
+            )
 
     async def _keep_evidence(self, divergences: Iterable[Divergence]) -> None:
         if self.filing is not None:

@@ -73,7 +73,11 @@ class _Dispatcher:
 
     def restart(self) -> None:
         """A fresh access and store over the same file, as a new process has."""
-        self.access = units_access(self._tmp_path, clock=lambda: self.now, host=self._host)
+        self.access = self.another_access()
+
+    def another_access(self) -> dispatch.TestUnitsAccess:
+        """An access with a store of its own over the same file, as another process beside this one has."""
+        return units_access(self._tmp_path, clock=lambda: self.now, host=self._host)
 
     @property
     def store(self):
@@ -117,10 +121,23 @@ class _Dispatcher:
             record = sessions.record([await command.ended(timed_out=False) for command in handed])
             return await self.access.settle(record, passed=True)
 
-    async def admit(self, record: TestUnitsRecord) -> None:
+    async def record_offline(self, left: docs.SessionReport) -> None:
+        """An offline recording of rust whose command left *left*, admitted."""
+        self.now += _MINUTE
+        async with (
+            self.access.prepare_recording(_AUTO, unit_class=RUST, worktree=Path('/work/tree'), environ={}) as sessions,
+            sessions.session(None, Leg.TEST, leg_env={}, first_of_leg=True, timeout=None) as command,
+        ):
+            assert isinstance(command.session, Path)
+            self.now += _MINUTE
+            leave(command.session, first_use(), report=left)
+            record = sessions.record([await command.ended(timed_out=False)])
+        await self.admit(record)
+
+    async def admit(self, record: TestUnitsRecord, access: dispatch.TestUnitsAccess | None = None) -> None:
         self.now += _MINUTE
         self._event += 1
-        await self.access.admit(record, evidence_event_id=self._event, run_id='r')
+        await (access or self.access).admit(record, evidence_event_id=self._event, run_id='r')
 
     def _prepared(self, config: VerifyCacheConfig, role: VerifyRole):
         return self.access.prepare_verify(
@@ -364,7 +381,9 @@ class TestAFailedCanary:
         assert [cited.run.test_unit for cited in recorded] == [rust_unit('beam::after')]
 
     @pytest.mark.asyncio
-    async def test_of_two_admissions_at_once_the_failure_leaves_none_of_the_others_recordings(self, dispatcher):
+    @pytest.mark.parametrize('processes', [1, 2])
+    async def test_of_two_admissions_at_once_the_failure_leaves_none_of_the_others_recordings(self, dispatcher, processes):
+        accesses = [dispatcher.access, dispatcher.access if processes == 1 else dispatcher.another_access()]
         records: list[TestUnitsRecord] = []
 
         async def fail() -> None:
@@ -372,7 +391,8 @@ class TestAFailedCanary:
 
         records.append(await dispatcher.ended(_recording(), before_it_ends=fail))
         for order in (records, records[::-1]):
-            await asyncio.gather(*(dispatcher.admit(record) for record in order))
+            await asyncio.gather(*(
+                dispatcher.admit(record, access) for record, access in zip(order, accesses, strict=True)))
             assert (await dispatcher.store.snapshot()).runs == ()
 
     @pytest.mark.defect('review:15453:2a411eaeff0f')
@@ -415,6 +435,44 @@ class TestAFailedCanary:
         assert (await dispatcher.session_now()).canary is _CANARY.NOT_DUE
         dispatcher.now += _DAY
         assert (await dispatcher.session_now()).canary is _CANARY.DUE
+
+
+class TestAnOfflineRecording:
+    """It brings recordings and runs a canary, and is no verify."""
+
+    @pytest.mark.asyncio
+    async def test_brings_its_recordings_and_counts_as_no_merge_verify(self, dispatcher):
+        await dispatcher.verify(_checking())
+        before = (await dispatcher.rust()).merge_verifies
+
+        await dispatcher.record_offline(_recording())
+
+        assert [cited.run.test_unit for cited in (await dispatcher.store.snapshot()).runs] == [_UNIT]
+        assert (await dispatcher.rust()).merge_verifies == before == 1
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('left', [_recording(), _NO_CALL_DECIDED], ids=['used the cache', 'could not'])
+    async def test_leaves_what_the_hosts_verifies_say_of_it(self, dispatcher, left):
+        await dispatcher.verify(_CANARY_DUE)
+        before = await dispatcher.host()
+
+        await dispatcher.record_offline(left)
+
+        assert before.unusable_streak == 1
+        assert await dispatcher.host() == before
+
+    @pytest.mark.asyncio
+    async def test_has_its_canary_noted_and_a_failed_one_evicts_what_was_recorded_since_the_pass(self, dispatcher):
+        before, since = rust_unit('beam::before'), rust_unit('beam::since')
+        await dispatcher.verify(_recording(before))
+        await dispatcher.record_offline(_CANARY_PASSED)
+        assert (await dispatcher.host()).canary_passed_at is not None
+        await dispatcher.verify(_recording(since))
+
+        await dispatcher.record_offline(_CANARY_FAILED)
+
+        assert (await dispatcher.host()).canary_failing_since == dispatcher.now
+        assert [cited.run.test_unit for cited in (await dispatcher.store.snapshot()).runs] == [before]
 
 
 class TestAcrossARestart:

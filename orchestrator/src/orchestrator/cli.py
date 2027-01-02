@@ -7,6 +7,7 @@ import importlib
 import json
 import logging
 import os
+import shlex
 import signal
 import socket
 import sys
@@ -34,6 +35,7 @@ from orchestrator.cli_task_selector import task_selector_group
 from orchestrator.config import RELOADABLE_FIELDS, GitConfig, OrchestratorConfig, census_config_keys
 from orchestrator.config_census_ignore import HARD_KINDS, audit_census_ignore_entries
 from orchestrator.evals.cli import eval_cli
+from orchestrator.event_store import EventStore
 from orchestrator.landing_probe.cli import landing_probe_cli
 from orchestrator.open_file_limit import raise_open_file_soft_limit
 from orchestrator.verify_cache.modes import TestUnitClass
@@ -613,6 +615,70 @@ def verify_cache_units_status_cmd(config: OrchestratorConfig, as_json: bool):
         return
     for line in render_units_status(summary, now):
         click.echo(line)
+
+
+@verify_cache_units_group.command('record')
+@pass_config(help=f'{CONFIG_OPTION_HELP_PREFIX} Its project_root is the tree recorded.')
+@click.option('--class', 'unit_class', type=click.Choice([member.value for member in TestUnitClass]), required=True,
+              help='The class whose units are recorded.')
+@click.argument('command', nargs=-1, type=click.UNPROCESSED, required=True)
+def verify_cache_units_record_cmd(config: OrchestratorConfig, unit_class: str, command: tuple[str, ...]):
+    """Run COMMAND, the project's own way to run units of --class, and record those units.
+
+    An offline-lane command of the project (plans/verify-result-cache-prd-a8-recorded-runs.md A8.5): a class listed
+    in verify_cache.units_offline_recording runs untraced in every verify and is recorded here instead. Give COMMAND
+    after --. It is started as a merge verify's test command is, in one test-unit cache session of that class. A unit
+    whose recording still holds replays, and the rest run traced and are recorded into the registry of the tree's main
+    checkout. COMMAND's output goes to a log under that checkout's data/, which the last lines name.
+
+    It starts nothing when verify_cache does not allow the class or does not list it there, under DF_VERIFY_CACHE=off
+    and while the kill switch is on. It then exits 77 when the offline lane says it reads that status
+    (DF_LANE_READS_NO_VERDICT=1, shared/src/shared/lane_probe.py::NO_VERDICT_EXIT_STATUS), else 0. Otherwise it exits
+    0 when the units ran and what they brought was recorded, and 1 when it could not record them, as when units passed
+    and none of them was recorded. A unit that fails changes neither: it is not recorded, and is a verify's to report.
+
+    The tree recorded is the configuration's project_root, and it must be run in that checkout: it exits 1 when it is
+    run in another, so a lane's entry never records the main checkout instead of the lane's worktree.
+    """
+    from shared.lane_probe import lane_reads_no_verdict
+
+    from orchestrator.deployed_sha import capture_deployed_sha, resolve_code_checkout
+    from orchestrator.fm_retry import is_fm_null_sentinel
+    from orchestrator.git_ops import GitOps
+    from orchestrator.verify_cache.audit_run import drop_runner_only_env
+    from orchestrator.verify_cache.registry import Registry, registry_db_path
+
+    deployed = capture_deployed_sha(
+        resolve_code_checkout(), lambda: importlib.import_module('orchestrator.verify_cache.units.offline_record'))
+    from orchestrator.verify_cache.units import offline_record
+    from orchestrator.verify_cache.units.dispatch import TestUnitsAccess
+
+    reads_no_verdict = lane_reads_no_verdict(os.environ)
+    drop_runner_only_env(os.environ)
+    tree = Path(config.project_root)
+    try:
+        main_checkout = main_checkout_of(tree)
+    except CheckoutRootError as exc:
+        raise click.ClickException(f'cannot find the main checkout of {tree}: {exc}') from exc
+    cwd = Path.cwd()
+    if resolve_code_checkout(cwd) != tree.resolve():
+        raise click.ClickException(
+            f'the configuration\'s project_root is {tree}, and the command is run in {cwd}, which is not in that '
+            'checkout: nothing is run there')
+    task_server_url = config.fused_memory.url
+    access = TestUnitsAccess.on_dispatcher(
+        main_checkout, registry=Registry(registry_db_path(main_checkout)), deployed=deployed,
+        persistent_lane=GitOps(config.git, main_checkout).is_persistent_merge_lane,
+        task_server_url=None if is_fm_null_sentinel(task_server_url) else task_server_url,
+    )
+    recording = offline_record.OfflineRecording(
+        tree, TestUnitClass(unit_class), shlex.join(command),
+        timeout_secs=offline_record.TIME_LIMIT_SHARE * config.git.offline_lane_run_timeout_secs,
+        log_path=access.sessions_root / f'offline-{unit_class}.log',
+    )
+    events = EventStore(runs_db(main_checkout), run_id=offline_record.new_run_id())
+    outcome = asyncio.run(offline_record.record_offline(recording, config, access, events))
+    sys.exit(offline_record.exit_status(outcome, lane_reads_no_verdict=reads_no_verdict))
 
 
 @verify_cache_units_group.group('check')

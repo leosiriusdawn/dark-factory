@@ -135,14 +135,14 @@ def units_access(
     persistent_lane: Callable[[Path], bool] = lambda _worktree: False,
     deployed: DeployedSha | None = DEPLOYED, clock: Callable[[], datetime] = lambda: NOW,
     collector_seams: collector.Seams = collector.REAL_SEAMS, task_server_url: str | None = None,
-    host: str = 'runner-1',
+    host: str = 'runner-1', admission_wait_seconds: float = 30.0,
 ) -> dispatch.TestUnitsAccess:
     """A dispatcher's units access over a store and an A7 registry in one file under *tmp_path*, its
     sessions under tmp_path/verify_units, and a client that is built at once by default. It is
     the dispatcher of *host*. With a *task_server_url* it files its divergences there, as project tmp_path's
-    or as dark-factory's."""
+    or as dark-factory's. Its store waits *admission_wait_seconds* for its turn to admit."""
     db = tmp_path / 'verify_cache.db'
-    store = store or TestUnitStore(db, clock=clock)
+    store = store or TestUnitStore(db, clock=clock, admission_wait_seconds=admission_wait_seconds)
     filing = None if task_server_url is None else DivergenceFiling(
         tmp_path, store, EvidenceFiles.of(tmp_path), task_server_url,
         dark_factory_root=lambda: tmp_path / 'dark-factory', clock=clock,
