@@ -1,0 +1,42 @@
+{
+  "task_id": "7250",
+  "reason": "Review amendment: VerifyDispatcher._recheck_replacement asks INV-3 about a re-merge's replacement that is itself a conflict decided on a speculative base, so a base that died during the re-merge voids it as it voids a built one. _remerge_decided's own copy of the re-merge window is folded into _remerge_stale/_remerge_once/_remerge_at_dispatch, which therefore gain the guards for an item that built no commit (nothing to record dead, no merger to re-point).",
+  "measures": [
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/verify_dispatch.py",
+      "baseline": 75,
+      "current": 81
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/verify_dispatch.py::VerifyDispatcher::_recheck_replacement",
+      "baseline": 2,
+      "current": 4
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/verify_dispatch.py::VerifyDispatcher::_remerge_at_dispatch",
+      "baseline": 2,
+      "current": 4
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/verify_dispatch.py::VerifyDispatcher::_remerge_once",
+      "baseline": 0,
+      "current": 1
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/verify_dispatch.py::VerifyDispatcher::_remerge_stale",
+      "baseline": 0,
+      "current": 2
+    },
+    {
+      "measure": "total:cognitive",
+      "key": "<cluster>",
+      "baseline": 7300,
+      "current": 7306
+    }
+  ]
+}

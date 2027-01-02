@@ -1475,6 +1475,21 @@ async def _speculative_conflict(scene: _Scene) -> DecidedItem:
     return dataclasses.replace(scene.decided_item(await scene.merged_item()), speculative=True)
 
 
+def _in_turn(
+    *results: SpeculativeItem | BaseException,
+) -> Callable[[RemergeClaim], Awaitable[SpeculativeItem]]:
+    """A re-merge that answers each call with the next of *results*, raising an exception."""
+    remaining = iter(results)
+
+    async def remerge(claim: RemergeClaim) -> SpeculativeItem:
+        result = next(remaining)
+        if isinstance(result, BaseException):
+            raise result
+        return result
+
+    return remerge
+
+
 _NOTHING_BUILT = {'record_item_commit_dead', 'reanchor_merger_on', 'notify_merger_of_dead'}
 """The calls a re-merge makes only for a build it discards, which a decided item never made."""
 
@@ -1507,6 +1522,7 @@ class TestADecidedConflictOnADeadBase:
             ('main_sha_or_empty', 'dispatch chain check'),
             ('dispatch_anchor', 'vd-1'),
             _INTO_REMERGE,
+            ('cleanup_owned', None),
             ('emit_dead_base_discard', _DEAD_LINK, VoidPoint.DISPATCH),
             ('remerge', 'vd-1'),
             ('dispatch_anchor', 'vd-1'),
@@ -1524,7 +1540,7 @@ class TestADecidedConflictOnADeadBase:
             scene.decided_item(await scene.merged_item()),
             immediate_outcome=MergeOutcome(status='conflict', reason='decided on main'),
         )
-        scene.ports.dead_link = _DEAD_LINK
+        scene.ports.dead_link = scene.ports.replacement_dead_link = _DEAD_LINK
         scene.ports.remerged = replacement
 
         entry = await dispatcher.dispatch(item)
@@ -1603,6 +1619,80 @@ class TestADecidedConflictOnADeadBase:
             ('requeue_built_item', 'vd-1'),
         ]
         assert not item.request.result.done()
+
+    async def test_a_conflict_replacement_whose_base_died_during_the_remerge_is_remerged(
+        self, scene: _Scene,
+    ) -> None:
+        """A replacement's base can die while it is re-merged (task 12567), and
+        INV-3 judges a conflict decided on it as it judges a built one."""
+        dispatcher = scene.dispatcher(FakeVerifier(passes()))
+        item = await _speculative_conflict(scene)
+        second = await scene.merged_item()
+        scene.ports.dead_link = scene.ports.replacement_dead_link = _DEAD_LINK
+        scene.ports.remerge_with = _in_turn(await _speculative_conflict(scene), second)
+
+        entry = await _launched(await dispatcher.dispatch(item))
+
+        assert entry.item is second and entry.was_speculative
+        one_remerge = [
+            ('cleanup_owned', None),
+            ('emit_dead_base_discard', _DEAD_LINK, VoidPoint.DISPATCH),
+            ('remerge', 'vd-1'),
+        ]
+        assert _in_order(
+            scene.ports.calls, [_INTO_REMERGE, *one_remerge, *one_remerge, _OUT_OF_REMERGE],
+        ), scene.ports.calls
+        assert not _NOTHING_BUILT & set(scene.ports.names()), scene.ports.calls
+
+    async def test_what_the_second_remerge_decides_is_final(self, scene: _Scene) -> None:
+        dispatcher = scene.dispatcher(FakeVerifier(passes()))
+        item = await _speculative_conflict(scene)
+        second = await _speculative_conflict(scene)
+        scene.ports.dead_link = scene.ports.replacement_dead_link = _DEAD_LINK
+        scene.ports.remerge_with = _in_turn(await _speculative_conflict(scene), second)
+
+        entry = await dispatcher.dispatch(item)
+
+        assert isinstance(entry, InflightEntry) and entry.item is second
+        assert entry.passthrough_outcome is second.immediate_outcome
+        assert scene.ports.names().count('remerge') == 2
+
+    async def test_a_built_items_conflict_replacement_on_a_dead_base_is_remerged(
+        self, scene: _Scene,
+    ) -> None:
+        """Only the original build has a commit, so only it is recorded dead,
+        and the merger moves from it straight to the second replacement."""
+        dispatcher = scene.dispatcher(FakeVerifier(passes()))
+        item = dataclasses.replace(await scene.merged_item(), speculative=True)
+        second = await scene.merged_item()
+        scene.ports.dead_link = scene.ports.replacement_dead_link = _DEAD_LINK
+        scene.ports.remerge_with = _in_turn(await _speculative_conflict(scene), second)
+
+        entry = await _launched(await dispatcher.dispatch(item))
+
+        assert entry.item is second
+        assert scene.ports.names().count('remerge') == 2
+        assert scene.ports.names().count('record_item_commit_dead') == 1
+        assert [(dead is item, new is second) for dead, new in scene.ports.reanchored] == [
+            (True, True),
+        ]
+
+    async def test_a_conflict_replacements_remerge_raising_moves_the_merger_off_the_original_build(
+        self, scene: _Scene,
+    ) -> None:
+        dispatcher = scene.dispatcher(FakeVerifier(passes()))
+        item = dataclasses.replace(await scene.merged_item(), speculative=True)
+        scene.ports.dead_link = scene.ports.replacement_dead_link = _DEAD_LINK
+        scene.ports.remerge_with = _in_turn(
+            await _speculative_conflict(scene), RuntimeError('second re-merge failed'),
+        )
+
+        with pytest.raises(RuntimeError, match='second re-merge failed'):
+            await dispatcher.dispatch(item)
+
+        assert scene.ports.calls[-2:] == [
+            ('remerge', 'vd-1'), ('notify_merger_of_dead', item.merge_result.merge_commit),
+        ]
 
     async def test_a_remerge_that_raises_propagates(self, scene: _Scene) -> None:
         dispatcher = scene.dispatcher(FakeVerifier(passes()))
