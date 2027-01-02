@@ -62,13 +62,13 @@ class CapScene:
             'scheduler': self.backend,
             'event_store': self.events,
             'escalation_queue': self.queue,
+            'metadata': self.backend.blob,
             **overrides,
         }
         return await refuse_over_cap(
             task_id=TASK,
             project_id='p',
             worktree=self.worktree,
-            metadata=self.backend.blob,
             block_reason=BLOCK_REASON,
             cfg=UnblockAutoConfig(),
             now=now,
@@ -234,6 +234,25 @@ class TestDegradedCollaborators:
 
         assert TASK in caplog.text
         assert scene.backend.update_task_calls == []
+
+    async def test_an_unread_task_over_the_cap_is_refused_but_never_tripped(
+        self, scene: CapScene,
+    ):
+        await scene.investigated(15, cost_usd=1.0, at=NOW - timedelta(hours=1))
+        await scene.block()
+        tripped = dict(scene.backend.blob)
+
+        assert await scene.block(metadata=None) is True
+
+        assert scene.backend.blob == tripped
+        assert len(scene.filed()) == 1
+        last = scene.refusals()[-1]['data']
+        assert last['tripped'] is False
+        assert last['investigations_in_window'] == 15
+        assert last['escalation_id'] is None
+
+    async def test_an_unread_task_under_the_caps_is_investigated(self, scene: CapScene):
+        assert await scene.block(metadata=None) is False
 
     async def test_a_trip_with_no_queue_still_latches(self, scene: CapScene):
         await scene.investigated(15, cost_usd=0.1, at=NOW - timedelta(hours=1))

@@ -4335,6 +4335,27 @@ class TestInvestigationCapGate:
         [skip] = _phase_skipped_emits(event_store)
         assert skip.kwargs['data']['reason'] == 'dry_run_cap_exceeded'
 
+    async def test_a_failed_task_fetch_over_the_cap_files_no_second_escalation(
+        self, tmp_path, monkeypatch,
+    ):
+        """The latch is unread, not absent, so the trip it records is not repeated."""
+        repo = _feature_repo(tmp_path)
+        queue = EscalationQueue(tmp_path / 'esc')
+        scheduler = _fresh_scheduler()
+        async with CostStore(tmp_path / 'runs.db') as ledger:
+            await _ledger_investigations(ledger, 15)
+            over_the_cap = functools.partial(
+                _investigate, repo, scheduler, reason='verify exhausted',
+                config=_config_of_project('p'), cost_store=ledger, escalation_queue=queue,
+            )
+            await over_the_cap()
+            monkeypatch.setattr(scheduler, 'get_task', AsyncMock(return_value=None))
+
+            invoke = await over_the_cap()
+
+        invoke.assert_not_awaited()
+        assert len(queue.get_by_task(_COVER_TASK_ID)) == 1
+
     async def test_the_cap_entry_does_not_cover_the_block_after_a_clear(self, tmp_path):
         repo = _feature_repo(tmp_path)
         queue = EscalationQueue(tmp_path / 'esc')
