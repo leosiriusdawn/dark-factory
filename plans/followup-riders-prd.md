@@ -1080,12 +1080,22 @@ What the end of a carry does where §3 and §4 left it open or say otherwise. Fo
 
 **The workflow** (`workflow.py::TaskWorkflow._reconcile_rider_carry`)
 
-- It runs at four sites. The review top and a committed narrowing judge a pending rider step undone. The
-  plan boundary, before riders are offered, and the end of a review replan treat it as still to come: the
-  rider's deliverability stamp is withdrawn and the rider stays.
+- It runs at six points. The review top, merge entry, a committed narrowing and the check that follows
+  that narrowing judge a pending rider step undone. The plan boundary, before riders are offered, and the
+  end of a review replan treat it as still to come: the rider's deliverability stamp is withdrawn and the
+  rider stays.
 - The plan boundary is not in §4.5's list. Without it, a rider the sweep or an operator released while its
   host was parked would have its steps run by the host's next dispatch and be dispatched on its own too.
-- plan.json is written before the store. A crash between the two is a `records_lost` release later.
+- The store is written first and plan.json second: a rider leaves the plan only once the store has
+  confirmed its release, so the plan names every rider the store may still hold stamped deliverable. A
+  crash between the two leaves a plan naming a rider the store let go, which the next reconcile takes out.
+- A host does not merge while the store has not confirmed its carries. Merge entry and the check after a
+  narrowing (`TaskWorkflow._require_settled_carries`) requeue it with cause `rider_carries_unsettled`,
+  counted toward `requeue_cap`. Without the hold, a release that failed was only logged, and the host's
+  landing closed as `done` a rider an earlier review had stamped and the host never delivered. Decision 10
+  still stands for the close: no rider fails its host there, and the hold only delays a host.
+- A failed lookup holds only a host whose plan names an accepted rider. Most hosts carry nothing, and a
+  fault in `find_tasks_by_metadata` must not stop every merge of the fleet.
 - When one of two carried riders that share an added file is released, the file now stays and moves to the
   other's `added_files`. What β's record says of it still holds for a rider that is offered again.
 - A released rider's added file leaves `plan.files` only if the branch never touched it, by the merge

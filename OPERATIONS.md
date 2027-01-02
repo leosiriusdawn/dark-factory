@@ -3601,11 +3601,13 @@ only. Riders already carried still close or are released as below.
   the held pool, still held, and can be offered again. A cancel needs no
   `children` entry for it: the reply lists it in `defaulted_keep`.
 - **The host's own workflow lets the rider go**, when it is dispatched again, at
-  its review, at a re-plan or at the merge gate, because its plan did not or
+  its review, at a re-plan or at its merge, because its plan did not or
   will not do the rider's work.
 
-A rider never holds up its host. If its close cannot be written it is released
-instead.
+A close never holds up its host: one that cannot be written becomes a release.
+There is one thing about a rider that does hold a host, before it merges: the
+store has not confirmed what the host's plan says of its riders. See "A host
+that waits for the store" below.
 
 | `last_release_reason` | Meaning |
 |---|---|
@@ -3629,7 +3631,7 @@ does not carry the rider. To dispatch the rider at once, also remove its edge
 on the follow-up holder (`remove_dependency`).
 
 Prefer a host that is not running. A running host learns of the release only at
-its next review, so its session may still do the rider's steps, and the
+its next review or merge, so its session may still do the rider's steps, and the
 follow-up may then be done twice. The release also rewrites the host's `details`, so
 that host's merge entry requeues it once, with cause `task_text_amended`, to
 revalidate its plan.
@@ -3651,10 +3653,25 @@ cancel of its own host had blocked it. A host that is `in-progress` or
 
 In the orchestrator log, `release_rider failed for`,
 `stamp_rider_deliverability failed for`, `find_tasks_by_metadata failed for` and
-`its rider carries were not reconciled` each name the host. A missed release is
-repaired by the host's next review, its landing or the sweep. A missed stamp
-costs a `not_deliverable` release: the follow-up is held again although its work
-landed, so close it by hand.
+`its rider carries were not reconciled` each name the host.
+
+**A host that waits for the store.** A failed release, stamp or lookup is tried
+again the next time the host settles its riders, and the host does not merge
+until the store has confirmed them. Once a host lands, a rider still stamped
+deliverable is closed as `done`, so a merge on an unconfirmed rider could close
+work nobody did. The merge phase sends such a host back to `pending` with requeue
+cause `rider_carries_unsettled`, and its next dispatch tries again. A failed
+lookup holds only a host whose plan names a rider.
+
+The requeue counts toward `requeue_cap`, so a store that keeps refusing ends in a
+blocked host with an escalation. The log lines above say which call is refused and
+for which rider. Mend that fault and the next dispatch goes on. When the refusal is
+about one rider, calling `release_rider` for it by hand also lets the host go on. It
+does not help against a lookup that fails.
+
+A stamp can still be missing when a host lands outside its own workflow, for
+example by a `done` stamped by hand. That costs a `not_deliverable` release: the
+follow-up is held again although its work landed, so close it by hand.
 
 **Counting.** `rider_ledger.releases` and `last_release_reason` on the task, and
 `followup_hold.promoted.by: rider` on one that landed with its host, are the
