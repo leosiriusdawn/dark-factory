@@ -173,6 +173,9 @@ from orchestrator.merge_lane.host_health import (
     VerifyInFlight,
     VerifyInFlightKind,
     lease_activity,
+    leased_by_host,
+    occupancy_suffix,
+    verifying_by_host,
 )
 from orchestrator.merge_lane.host_quarantine import HostQuarantine
 from orchestrator.merge_lane.inline_host import lease_inline_host
@@ -1074,47 +1077,6 @@ def _first_copy_per_request(entries: list[dict]) -> tuple[list[dict], list[str]]
         seen.add(rid)
         kept.append({**entry, 'position': len(kept)})
     return kept, dropped
-
-
-def _task_ids_by_host(rows: Iterable[LeaseRow]) -> dict[str, list[str]]:
-    """``{host: [task_id, ...]}`` over *rows*, in row order."""
-    by_host: dict[str, list[str]] = {}
-    for row in rows:
-        by_host.setdefault(row.host, []).append(row.task_id)
-    return by_host
-
-
-def _verifying_by_host(rows: Iterable[LeaseRow]) -> dict[str, list[str]]:
-    """``occupancy.verifying_by_host``: :func:`_task_ids_by_host` of the rows that count verifying."""
-    return _task_ids_by_host(row for row in rows if row.counts_verifying)
-
-
-def _leased_by_host(rows: Iterable[LeaseRow]) -> dict[str, list[str]]:
-    """``occupancy.inflight_by_host``: :func:`_task_ids_by_host` of the rows that hold a lease."""
-    return _task_ids_by_host(row for row in rows if row.holds_lease)
-
-
-def _lease_part(row: LeaseRow) -> str:
-    """``host=task_id``, annotated ``(activity[,quarantined])`` unless it counts verifying."""
-    occupant = f'{row.host}={row.task_id}'
-    if row.counts_verifying:
-        return occupant
-    flags = (row.activity.value, 'quarantined') if row.host_quarantined else (row.activity.value,)
-    return f'{occupant}({",".join(flags)})'
-
-
-def _occupancy_suffix(rows: Sequence[LeaseRow], *, hosts_total: int) -> str:
-    """The heartbeat's `` | verifying N/M hosts: ...`` segment; '' with no row.
-
-    N counts the hosts of :func:`_verifying_by_host`, and every row is named,
-    so a held lease with nothing running on its host reads
-    ``laptop=5300(finished)``, and an entry released at its verdict
-    ``laptop=5300(verified_pending_landing)``.
-    """
-    if not rows:
-        return ''
-    parts = ' '.join(_lease_part(row) for row in rows)
-    return f' | verifying {len(_verifying_by_host(rows))}/{hosts_total} hosts: {parts}'
 
 
 class _DuplicateRenderLog:
@@ -8955,7 +8917,7 @@ class SpeculativeMergeWorker:
         and ``leases`` and ``verifying_by_host`` say what each is doing
         (tasks 5290, 8526).
         """
-        inflight_by_host = _leased_by_host(rows)
+        inflight_by_host = leased_by_host(rows)
         return {
             'hosts_total': self._hosts_total(),
             'hosts_busy': len(inflight_by_host),
@@ -8964,7 +8926,7 @@ class SpeculativeMergeWorker:
             'inflight_by_host': inflight_by_host,
             'inflight_total': len(rows),
             'leases': [row.to_wire() for row in rows],
-            'verifying_by_host': _verifying_by_host(rows),
+            'verifying_by_host': verifying_by_host(rows),
         }
 
     def _verify_in_progress(
@@ -9952,7 +9914,7 @@ class SpeculativeMergeWorker:
         }
 
         occ = snap['occupancy']
-        _occ_suffix = _occupancy_suffix(
+        _occ_suffix = occupancy_suffix(
             self._lease_rows(*self._rendered_inflight(), self._held_verifies_on_hosts(now)),
             hosts_total=occ['hosts_total'],
         )
