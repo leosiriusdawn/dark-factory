@@ -42,7 +42,7 @@ from typing import Any, Generic, TypeVar
 
 import _checkout as _checkout
 import merge_lane_throughput as mlt
-from _merge_verify_runs import VerifyRun, first_queued, read_verify_runs
+from _merge_verify_runs import Verdict, VerifyRun, first_queued, read_verify_runs
 from _report_stats import WINDOW_GRAMMAR, parse_instant, parse_window
 from merge_lane_throughput import _series
 from orchestrator.event_store import EventType
@@ -850,8 +850,10 @@ RULE_AFTER_DEATH = (
     'same verify end is counted apart; a dependent with no such row in the window is unmatched'
 )
 RULE_CASCADE = (
-    "per cascade row whose torn-down verify was running and held none of the failed head's commits: "
-    'its elapsed seconds, summed per ISO week (UTC) of the row; a row with no recorded start is counted apart'
+    "per cascade row whose torn-down verify held none of the failed head's commits, by the row's UTC day and "
+    'ISO week: a verify cut off while it ran counts its elapsed seconds, and one that had already passed counts '
+    'its own recorded duration, not the time it stood until the cascade; a dependent verify a cascade threw away '
+    'after it passed has no row and is not counted'
 )
 RULE_LAUNCHES = (
     'one launch row per (request, base) launched on a base the lineage judges dead, '
@@ -958,15 +960,54 @@ def seconds_after_death(rows: EvidenceRows) -> list[str]:
     return lines + ([f'{INDENT}unmatched: {unmatched}'] if unmatched else [])
 
 
-def cascade_seconds(rows: EvidenceRows) -> list[str]:
+def pass_thrown_away(rows: EvidenceRows, cascade: Stamped[CascadeDifference]) -> VerifyRun | None:
+    """The newest green verify of the torn-down request that ended between its entry's start and the cascade."""
+    torn_down = cascade.record
+    if torn_down.running or torn_down.elapsed_secs is None:
+        return None
+    started_at = cascade.at - timedelta(seconds=torn_down.elapsed_secs)
+    passes = (
+        run for run in rows.runs_since_lookback
+        if run.ending is Verdict.GREEN and torn_down.request_id in run.request_ids
+        and started_at <= run.ended_at <= cascade.at
+    )
+    return max(passes, key=lambda run: run.ended_at, default=None)
+
+
+def thrown_away_passes(rows: EvidenceRows) -> list[tuple[datetime, VerifyRun]]:
+    """Each cascade that threw away a verify that had passed: the cascade's instant, and that verify."""
+    cascades = shadow_bodies(rows, CascadeDifference, ShadowSite.CASCADE)
+    return [(row.at, run) for row in cascades if (run := pass_thrown_away(rows, row)) is not None]
+
+
+def seconds_by_week(label: str, spent: Sequence[tuple[datetime, float]]) -> list[str]:
+    """The (instant, seconds) pairs under *label*: their total over how many UTC days, then each ISO week's."""
     weeks: dict[tuple[int, int], list[float]] = defaultdict(list)
-    running = [row for row in shadow_bodies(rows, CascadeDifference, ShadowSite.CASCADE) if row.record.running]
-    for row in running:
-        if row.record.elapsed_secs is not None:
-            weeks[iso_week(row.at)].append(row.record.elapsed_secs)
-    unrecorded = sum(1 for row in running if row.record.elapsed_secs is None)
-    lines = [f'{INDENT}{week_label(week)}  {sum(secs):.1f}s, n {len(secs)}' for week, secs in sorted(weeks.items())]
-    return lines + ([f'{INDENT}elapsed not recorded: {unrecorded}'] if unrecorded else [])
+    for at, secs in spent:
+        weeks[iso_week(at)].append(secs)
+    days = len({at.date() for at, _secs in spent})
+    return [
+        f'{INDENT}{label}: {sum(secs for _at, secs in spent):.1f}s, n {len(spent)}, '
+        f'on {days} day{"" if days == 1 else "s"}',
+        *(f'{INDENT * 2}{week_label(week)}  {sum(secs):.1f}s, n {len(secs)}' for week, secs in sorted(weeks.items())),
+    ]
+
+
+def cascade_seconds(rows: EvidenceRows) -> list[str]:
+    torn_down = shadow_bodies(rows, CascadeDifference, ShadowSite.CASCADE)
+    if not torn_down:
+        return []
+    running = [row for row in torn_down if row.record.running]
+    timed = [(row.at, row.record.elapsed_secs) for row in running if row.record.elapsed_secs is not None]
+    thrown_away = [(at, run.secs) for at, run in thrown_away_passes(rows)]
+    return [
+        *seconds_by_week('cancelled while running', timed),
+        *seconds_by_week('passed, then thrown away', thrown_away),
+        *counted_apart(
+            'finished or not started, no passing verify found', len(torn_down) - len(running) - len(thrown_away),
+        ),
+        *counted_apart('elapsed not recorded', len(running) - len(timed)),
+    ]
 
 
 def launches_on_dead_bases(rows: EvidenceRows) -> list[str]:
@@ -1009,7 +1050,9 @@ SECTIONS = (
     Section('lineage shadow rows by week', lineage_section(RULE_BY_WEEK, rows_by_week)),
     Section('base choices that differ from the lineage tip', lineage_section(RULE_BASE_CHOICE, base_choices)),
     Section('verify seconds run after a base died, by cause', lineage_section(RULE_AFTER_DEATH, seconds_after_death)),
-    Section('non-dependent verify seconds the cascade cancelled', lineage_section(RULE_CASCADE, cascade_seconds)),
+    Section(
+        'non-dependent verify seconds a cascade cancelled or threw away', lineage_section(RULE_CASCADE, cascade_seconds),
+    ),
     Section('launches on a lineage-dead base', lineage_section(RULE_LAUNCHES, launches_on_dead_bases)),
     Section('not judged', lineage_section(RULE_NOT_JUDGED, not_judged)),
 )
