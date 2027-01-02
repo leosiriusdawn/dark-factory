@@ -18,6 +18,7 @@ from _verify_cache_units_pass import (
     IDENTITY,
     NO_TRACER,
     OTHER,
+    OWN_PROGRAM,
     PROGRAM,
     PROGRAMS,
     RUST_ON,
@@ -28,6 +29,7 @@ from _verify_cache_units_pass import (
 
 from orchestrator.verify_cache.units import client_setup, decide, journal, leave_out, open_pass
 from orchestrator.verify_cache.units import documents as docs
+from orchestrator.verify_cache.units import session as session_report
 from orchestrator.verify_cache.units.content_identity import ElfError
 from orchestrator.verify_cache.units.documents import ClassState, DivergenceKind, TestUnitClass
 from orchestrator.verify_cache.units.observations import Asker
@@ -84,6 +86,17 @@ class _Pass(Scene):
         opened = [record for record in records if isinstance(record, journal.Opened)]
         return docs.load_pass((self.session_dir / journal.PASSES_DIR / opened[-1].pass_name).read_bytes())
 
+    def entered(self, test_unit: str) -> None:
+        """Journals that *test_unit*'s first attempt was started."""
+        journal.append(self.session_dir, journal.Entered(
+            test_unit=test_unit, unit_class=TestUnitClass.RUST, attempt=1, limit_seconds=None,
+            unit_dir=f'u-{decide.decision_key(test_unit)}', policy_key=client_setup.policy_key(str(self.policy)),
+            untraced_reason=None, started_ns=1, pid=1, cwd=str(self.root), unit_temp=f'{self.environ["TMPDIR"]}/df-unit-1',
+        ))
+
+    def report(self) -> docs.SessionReport:
+        return session_report.build_report(self.session_dir)
+
 
 @pytest.fixture
 def scene(tmp_path: Path) -> _Pass:
@@ -102,7 +115,8 @@ def _begun(scene: _Pass) -> tuple[leave_out.BegunPass, ...]:
     """What every begin of the session handed on, as open and the report read it."""
     session = docs.load_session((scene.session_dir / journal.SESSION_FILE).read_bytes())
     records, _ = journal.read_journal(scene.session_dir)
-    return leave_out.begun_passes(scene.session_dir, records, decide.session_recordings(session))
+    begun = [record for record in records if isinstance(record, journal.Begun)]
+    return leave_out.begun_passes(scene.session_dir, begun, decide.session_recordings(session))
 
 
 def _handed_on(scene: _Pass) -> dict[str, leave_out.BegunProgram]:
@@ -387,3 +401,130 @@ class TestABuildThatIsNotCompared:
         scene.open({PROGRAM: 'identity-2'})
 
         assert (scene.saved().checked_builds, scene.saved().divergences) == ((), ())
+
+
+class TestTheReport:
+    """What the session's report says once begin, the build and open are done."""
+
+    @staticmethod
+    def _replays(report: docs.SessionReport) -> dict[str, docs.Citation | None]:
+        return {unit.test_unit: unit.cites for unit in report.units if unit.decision is docs.TestUnitDecision.REPLAY}
+
+    @staticmethod
+    def _diverged(report: docs.SessionReport) -> list[tuple[DivergenceKind, str]]:
+        return [(found.kind, found.subject) for found in report.divergences]
+
+    def test_names_each_program_left_out_with_its_build_and_its_units_as_replays_citing_their_recordings(
+        self, scene: _Pass,
+    ) -> None:
+        scene.holding(classes=RUST_ON)
+        scene.begun()
+        scene.open({OTHER: IDENTITY})
+
+        report = scene.report()
+
+        assert report.complete and not report.void
+        assert report.left_out == (docs.LeftOutProgram(PROGRAM, PROGRAMS[PROGRAM][0], docs.BuildCitation(1, 7)),)
+        assert [entry.program for entry in report.built] == [OTHER]
+        assert self._replays(report) == {unit: docs.Citation(at, 7) for at, unit in enumerate(_units(PROGRAM), 1)}
+        assert all(unit.ended is docs.TestUnitEnding.REPLAYED for unit in report.units)
+        assert report.saved_cpu_seconds == sum(run.cpu_seconds for run in scene.every_unit()[:2])
+
+    def test_in_log_names_none(self, scene: _Pass) -> None:
+        scene.holding()
+        scene.begun()
+        scene.open(_BUILT)
+
+        report = scene.report()
+
+        assert (report.left_out, report.units) == ((), ())
+
+    def test_carries_the_builds_open_compared_and_the_wrong_ones_among_them(self, scene: _Pass) -> None:
+        scene.holding()
+        scene.begun()
+        scene.open({PROGRAM: 'identity-2', OTHER: IDENTITY})
+
+        report = scene.report()
+
+        assert report.checked_builds == (PROGRAM, OTHER)
+        assert self._diverged(report) == [(DivergenceKind.WRONG_BUILD, PROGRAM)]
+        assert report.held_programs == {OTHER}
+        assert not report.void
+
+    def test_is_void_for_a_left_out_unit_whose_shared_answer_changed_by_the_end(self, scene: _Pass) -> None:
+        listed = write(scene.root / 'target/debug/deps/one.d', '').parent
+        listing = scene.observed(ObservationKind.DIRECTORY, str(listed.relative_to(scene.root)))
+        scene.start([scene.unit('tests::three', OTHER, extra=(listing,))], [scene.build(OTHER)], classes=RUST_ON)
+        scene.begun()
+        scene.open({PROGRAM: IDENTITY})
+        write(listed / 'two.d', '')
+
+        report = scene.report()
+
+        assert report.void
+        assert self._diverged(report) == [(DivergenceKind.SHARED_PATH, unit) for unit in _units(OTHER)]
+
+    @pytest.mark.parametrize('put_back', [True, False])
+    def test_is_void_once_for_each_unit_whose_absence_was_gone_at_open(self, scene: _Pass, put_back: bool) -> None:
+        scene.holding(classes=RUST_ON)
+        scene.begun()
+        library = write(scene.root / 'target/debug/deps/libfoo.so', 'built')
+        scene.open({OTHER: IDENTITY})
+        if put_back:
+            library.unlink()
+
+        report = scene.report()
+
+        assert report.void
+        assert self._diverged(report) == [(DivergenceKind.SHARED_PATH, unit) for unit in _units(PROGRAM)]
+
+    def test_asks_nothing_of_what_lies_where_a_left_out_program_was_built(self, scene: _Pass) -> None:
+        scene.holding(classes=RUST_ON)
+        scene.begun()
+        scene.open({})
+        write(scene.root / OWN_PROGRAM, 'an older build')
+
+        assert not scene.report().void
+
+    def test_names_a_program_begin_left_out_when_no_open_settled_it(self, scene: _Pass) -> None:
+        scene.holding(classes=RUST_ON)
+        scene.begun()
+
+        report = scene.report()
+
+        assert [entry.program for entry in report.left_out] == [PROGRAM, OTHER]
+        assert sorted(self._replays(report)) == sorted(_units(PROGRAM, OTHER))
+
+    def test_names_none_of_them_once_the_project_has_run_them_all(self, scene: _Pass) -> None:
+        scene.holding(classes=RUST_ON)
+        scene.begun()
+        for unit in _units(PROGRAM, OTHER):
+            scene.entered(unit)
+
+        report = scene.report()
+
+        assert (report.left_out, self._replays(report)) == ((), {})
+        assert {unit.reason for unit in report.units} == {docs.DecisionReason.UNDECIDED}
+
+    def test_reports_a_unit_that_was_started_as_it_ran_and_the_rest_of_its_program_as_replays(self, scene: _Pass) -> None:
+        scene.holding(classes=RUST_ON)
+        scene.begun()
+        scene.open({OTHER: IDENTITY})
+        started, not_started = _units(PROGRAM)
+        scene.entered(started)
+
+        report = scene.report()
+
+        assert [entry.program for entry in report.left_out] == [PROGRAM]
+        assert [(unit.test_unit, unit.decision) for unit in report.units] == [
+            (started, docs.TestUnitDecision.RUN), (not_started, docs.TestUnitDecision.REPLAY),
+        ]
+
+    def test_cannot_be_made_without_the_recordings_the_left_out_units_replay(self, scene: _Pass) -> None:
+        scene.holding(classes=RUST_ON)
+        scene.begun()
+        scene.open({})
+        scene.recordings_path.unlink()
+
+        with pytest.raises(docs.DocumentError, match='begun'):
+            scene.report()
