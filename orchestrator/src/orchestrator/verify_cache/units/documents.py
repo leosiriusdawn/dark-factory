@@ -1160,8 +1160,14 @@ class SessionReport:
 
     @property
     def saved_cpu_seconds(self) -> float:
-        """What the held recordings of its units save."""
-        return math.fsum(unit.saved_cpu_seconds for unit in self.units)
+        """saved_cpu_seconds_of every unit."""
+        return self.saved_cpu_seconds_of(None)
+
+    def saved_cpu_seconds_of(self, unit_class: TestUnitClass | None) -> float:
+        """The recorded CPU of its units of *unit_class*, or of any for None, whose recordings held. Whether
+        that was spared is its record's to say (TestUnitsRecord.saved_cpu_seconds)."""
+        return math.fsum(
+            unit.saved_cpu_seconds for unit in self.units if unit_class is None or unit.unit_class is unit_class)
 
     def to_wire(self) -> dict[str, Any]:
         parts = PartsWriter()

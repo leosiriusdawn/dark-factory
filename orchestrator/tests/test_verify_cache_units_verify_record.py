@@ -77,6 +77,11 @@ class TestOneRecordPerVerify:
 
         assert joined is not None and joined.unobserved == {infra, gui}
 
+    def test_offline_recordings_join_into_one(self):
+        joined = TestUnitsRecord.joined([TestUnitsRecord.of(DEPLOYED, (), offline_recording=True)] * 2)
+
+        assert joined is not None and joined.offline_recording
+
     def test_no_records_join_into_none(self):
         assert TestUnitsRecord.joined([]) is None
 

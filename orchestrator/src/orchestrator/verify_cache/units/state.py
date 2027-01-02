@@ -352,7 +352,7 @@ def counted(record: ClassRecord, verify: TestUnitsRecord) -> ClassRecord:
 def seen(verify: TestUnitsRecord, host: str, evidence_event_id: int, now: datetime) -> tuple[Sighting, ...]:
     """What *verify*, event *evidence_event_id* on *host*, shows of each class: nothing for an
     offline recording. Only rust's programs are left out."""
-    if not verify.of_a_verify:
+    if verify.offline_recording:
         return ()
     shown: set[tuple[TestUnitClass, SightingKind]] = set()
     for report in verify.reports:

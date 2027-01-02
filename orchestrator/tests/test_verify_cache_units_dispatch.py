@@ -528,8 +528,17 @@ class TestTheSessionOfAnOfflineRecording:
 
         record = sessions.record([])
 
-        assert (record.role, record.host, record.classes, record.unobserved) == (
-            'background', 'ws-1', {INFRA}, frozenset())
+        assert record.offline_recording
+        assert (record.host, record.classes, record.unobserved) == ('ws-1', {INFRA}, frozenset())
+
+    @pytest.mark.asyncio
+    async def test_no_verifys_record_says_so_whatever_its_role(self, tmp_path):
+        async with units_access(tmp_path).prepare_verify(
+            _RECORDED_OFFLINE, role='background', worktree=_WORKTREE, dispatch_reason=None, retry=False, environ={},
+        ) as sessions:
+            record = sessions.record([])
+
+        assert (record.role, record.offline_recording) == ('background', False)
 
 
 class TestAcrossVerifies:

@@ -91,7 +91,6 @@ from orchestrator.verify_cache.units.pins import PinSubject
 from orchestrator.verify_cache.units.state import HostRecord
 from orchestrator.verify_cache.units.store import TestUnitStore
 from orchestrator.verify_cache.units.verify_record import (
-    RECORDING_ROLE,
     CacheUse,
     LegSession,
     NoVerdict,
@@ -326,15 +325,15 @@ def _dispose(session_dir: Path, seams: collector.Seams) -> None:
 @dataclass(frozen=True)
 class _Asked:
     """What a run that wants sessions asks of them: a verify, or an offline recording. Its *classes* are
-    those it allows, *unobserved* those of them whose units run without the tracer; with *all_on* each is
-    on whatever the registry says."""
+    those it allows, *unobserved* those of them whose units run without the tracer. In an
+    *offline_recording* each is on whatever the registry says."""
 
     role: VerifyRole
     worktree: Path
     classes: frozenset[TestUnitClass]
     spot_check_share: float
     unobserved: frozenset[TestUnitClass] = frozenset()
-    all_on: bool = False
+    offline_recording: bool = False
     retry: bool = False
     dispatch_reason: str | None = None
 
@@ -384,13 +383,14 @@ class _Prepared:
 
 @dataclass(frozen=True)
 class VerifySessions:
-    """One verify's sessions: prepared, or off for a reason; the deployed code that decides them, and
-    the verify's role and host (None for a verify given no access)."""
+    """One verify's sessions, or those of an *offline_recording*: prepared, or off for a reason; the deployed
+    code that decides them, and the verify's role and host (None for a verify given no access)."""
 
     deployed: deployed_sha.DeployedSha | None
     _state: Off | _Prepared
     role: VerifyRole | None = None
     host: str | None = None
+    offline_recording: bool = False
 
     @classmethod
     def off_for(
@@ -413,7 +413,8 @@ class VerifySessions:
         if isinstance(state, _Prepared):
             allowed, unobserved = frozenset(state.template.classes), state.template.unobserved_classes
         return TestUnitsRecord.of(
-            self.deployed, sessions, classes=allowed, unobserved=unobserved, role=self.role, host=self.host)
+            self.deployed, sessions, classes=allowed, unobserved=unobserved, role=self.role, host=self.host,
+            offline_recording=self.offline_recording)
 
     @asynccontextmanager
     async def session(
@@ -526,7 +527,7 @@ class TestUnitsAccess:
         class: it alone is in them, observed, and on, so a unit whose recording holds replays at once and only
         the rest are traced. None is drawn for a spot check, which a verify's are."""
         classes = config.allowed_test_unit_classes() & {unit_class}
-        asked = _Asked(RECORDING_ROLE, worktree, classes, spot_check_share=0.0, all_on=True)
+        asked = _Asked('background', worktree, classes, spot_check_share=0.0, offline_recording=True)
         async with self._sessions(asked, environ) as sessions:
             yield sessions
 
@@ -534,7 +535,7 @@ class TestUnitsAccess:
     async def _sessions(self, asked: _Asked, environ: Mapping[str, str]) -> AsyncIterator[VerifySessions]:
         state = await self._prepare(asked, environ)
         try:
-            yield VerifySessions(self.deployed, state, asked.role, self.host())
+            yield VerifySessions(self.deployed, state, asked.role, self.host(), asked.offline_recording)
         finally:
             if isinstance(state, _Prepared):
                 await asyncio.to_thread(shutil.rmtree, state.directory, ignore_errors=True)
@@ -581,7 +582,7 @@ class TestUnitsAccess:
         template = Session(
             role=asked.role, retry=asked.retry, warm_base=warm_base,
             classes=MappingProxyType({
-                member: ClassState.ON if asked.all_on
+                member: ClassState.ON if asked.offline_recording
                 else records[member].state if member in records else ClassState.LOG
                 for member in TestUnitClass if member in asked.classes
             }),

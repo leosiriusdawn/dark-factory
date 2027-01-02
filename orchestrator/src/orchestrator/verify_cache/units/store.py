@@ -944,9 +944,8 @@ def _note_hosts(conn: sqlite3.Connection, verify: TestUnitsRecord, name: str, no
     host = state_rows.host_record(conn, name)
     evicted = _evict_from_host(conn, name, state.suspect_since(host, verify)) if verify.canary_failed else None
     noted = state.canaries_noted(host, verify, now)
-    asked = state.asked_the_cache(
-        noted.record, could_use_it=verify.cache_use is CacheUse.USED, merge=verify.role == 'merge', now=now,
-    ) if verify.of_a_verify else state.HostMoved(noted.record)
+    asked = state.HostMoved(noted.record) if verify.offline_recording else state.asked_the_cache(
+        noted.record, could_use_it=verify.cache_use is CacheUse.USED, merge=verify.role == 'merge', now=now)
     state_rows.write_host_record(conn, asked.record, now)
     state_rows.add_notices(conn, [*noted.notices, *asked.notices])
     return evicted

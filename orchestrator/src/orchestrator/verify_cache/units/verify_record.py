@@ -44,9 +44,6 @@ from orchestrator.verify_cache.units.documents import (
 )
 from orchestrator.verify_evidence import Leg
 
-#: The role of an offline recording's sessions and record (A8.5), which no verify of this cache has.
-RECORDING_ROLE: Final[VerifyRole] = 'background'
-
 
 class OffReason(StrEnum):
     """Why a leg command was handed no session."""
@@ -201,7 +198,10 @@ class TestUnitsRecord:
     no-verdict, whether it was run a second time for it, and the citations no recording backed;
     the classes the verify allowed, the only ones whose runs and builds it admits, and those of them
     whose units ran unobserved, the offline lane recording them; and its role and the host it ran on
-    (None for a verify given no access)."""
+    (None for a verify given no access).
+
+    An *offline_recording* (A8.5) has such a record too and is no verify: its command runs only for the
+    cache, so what replays in it spares nothing, and shows nothing of a verify."""
 
     __test__ = False
 
@@ -215,12 +215,13 @@ class TestUnitsRecord:
     role: VerifyRole | None = None
     host: str | None = None
     unobserved: frozenset[TestUnitClass] = frozenset()
+    offline_recording: bool = False
 
     @classmethod
     def of(
         cls, deployed: DeployedSha | None, sessions: Iterable[LegSession], *,
         classes: frozenset[TestUnitClass] = frozenset(), unobserved: frozenset[TestUnitClass] = frozenset(),
-        role: VerifyRole | None = None, host: str | None = None,
+        role: VerifyRole | None = None, host: str | None = None, offline_recording: bool = False,
     ) -> TestUnitsRecord:
         return cls(
             deployed_sha=None if deployed is None else deployed.sha,
@@ -230,6 +231,7 @@ class TestUnitsRecord:
             role=role,
             host=host,
             unobserved=unobserved,
+            offline_recording=offline_recording,
         )
 
     @classmethod
@@ -249,6 +251,7 @@ class TestUnitsRecord:
             role=first.role,
             host=first.host,
             unobserved=frozenset().union(*(record.unobserved for record in records)),
+            offline_recording=first.offline_recording,
         )
 
     @property
@@ -256,21 +259,12 @@ class TestUnitsRecord:
         """Every complete report, of a reported or a void session."""
         return tuple(session.report for session in self.sessions if session.report is not None)
 
-    @property
-    def of_a_verify(self) -> bool:
-        """Whether a verify made it, and not an offline recording. That command runs only for the cache: what
-        replays in it spares nothing, and shows nothing of a verify."""
-        return self.role != RECORDING_ROLE
-
     def saved_cpu_seconds(self, unit_class: TestUnitClass | None = None) -> float:
         """The recorded CPU of the units of *unit_class*, or of any, that replayed or in log would have;
         nothing for an offline recording."""
-        if not self.of_a_verify:
+        if self.offline_recording:
             return 0.0
-        return math.fsum(
-            unit.saved_cpu_seconds for report in self.reports for unit in report.units
-            if unit_class is None or unit.unit_class is unit_class
-        )
+        return math.fsum(report.saved_cpu_seconds_of(unit_class) for report in self.reports)
 
     @property
     def cache_use(self) -> CacheUse:
