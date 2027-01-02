@@ -890,6 +890,68 @@ def follow_up_verifies(rows: EvidenceRows) -> list[str]:
     ]
 
 
+RULE_BY_ENDING = (
+    'completed plus cancelled verifies that ended inside the window: the seconds each ran, per ending, as a share of '
+    "all of them; the passes a cascade threw away, by the cascade rows' rule, are green already; a verify still "
+    'running when an orchestrator stopped has no row'
+)
+RULE_BY_HOST = (
+    'the same verifies per host, and per ending under each host, as shares of the same total; an adoption cancel '
+    "written before its row named the host is counted under the one its request's merge_heartbeat leases name"
+)
+
+
+def grouped(runs: Iterable[VerifyRun], label_of: Callable[[VerifyRun], str]) -> list[tuple[str, list[VerifyRun]]]:
+    """*runs* under their labels, the label with the most seconds first."""
+    groups: dict[str, list[VerifyRun]] = defaultdict(list)
+    for run in runs:
+        groups[label_of(run)].append(run)
+    return sorted(groups.items(), key=lambda group: (-total_secs(group[1]), group[0]))
+
+
+def seconds_line(label: str, runs: Sequence[VerifyRun], whole: float, *, depth: int = 1) -> str:
+    secs = total_secs(runs)
+    return f'{INDENT * depth}{label}: {secs:.1f}s ({percent(secs, whole)}), n {len(runs)}'
+
+
+def ending_label(run: VerifyRun) -> str:
+    return run.ending.value
+
+
+def thrown_away_line(rows: EvidenceRows, whole: float) -> list[str]:
+    """The window's green seconds a cascade threw away; nothing when the shadow that records them wrote no row."""
+    if not rows.lineage:
+        return []
+    thrown_away = {run for _at, run in thrown_away_passes(rows)}
+    return [seconds_line('of green, thrown away by a cascade', [run for run in rows.runs if run in thrown_away], whole)]
+
+
+def seconds_by_ending(rows: EvidenceRows) -> list[str]:
+    untimed = counted_apart('not timed', len(rows.verifies) + len(rows.cancels) - len(rows.runs))
+    if not rows.runs:
+        return no_rows('timed merge_verify') + untimed
+    total, landings = total_secs(rows.runs), sum(landings_by_day(rows).values())
+    per_landing = f'{total / 3600 / landings:.2f} h' if landings else '-'
+    return [
+        f'{INDENT}total: {total:.1f}s, n {len(rows.runs)}',
+        f'{INDENT}per landing: {per_landing} over {landings} landings',
+        *(seconds_line(ending, runs, total) for ending, runs in grouped(rows.runs, ending_label)),
+        *thrown_away_line(rows, total),
+        *untimed,
+    ]
+
+
+def seconds_by_host(rows: EvidenceRows) -> list[str]:
+    if not rows.runs:
+        return no_rows('timed merge_verify')
+    total = total_secs(rows.runs)
+    lines = []
+    for host, on_host in grouped(rows.runs, lambda run: run.host or 'host not recorded'):
+        lines.append(seconds_line(host, on_host, total))
+        lines += [seconds_line(ending, runs, total, depth=2) for ending, runs in grouped(on_host, ending_label)]
+    return lines
+
+
 # ---------------------------------------------------------------------------
 # The known-red book's sections (rotating-schedule PRD 6.12 row 3).
 # ---------------------------------------------------------------------------
@@ -1162,6 +1224,8 @@ SECTIONS = (
         'follow-up verifies of red batches that took the fallback',
         counted_section(RULE_FOLLOW_UPS, follow_up_verifies),
     ),
+    Section('verify seconds by ending', counted_section(RULE_BY_ENDING, seconds_by_ending)),
+    Section('verify seconds by host', counted_section(RULE_BY_HOST, seconds_by_host)),
     Section('verifies that passed over a known red', passed_over_known_red),
     Section('known-red releases, by source and by release count', known_red_releases),
     Section('leaks by class', leaks_by_class),
