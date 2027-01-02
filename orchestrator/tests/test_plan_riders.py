@@ -1,6 +1,6 @@
 """``orchestrator.plan_riders``: the plan-side rules of a rider pass, on plain plan documents.
 
-Contract: plans/followup-riders-prd.md §4.2 and §4.3, sketch rows 3 to 7.
+Contract: plans/followup-riders-prd.md §4.2, §4.3 and §4.5, sketch rows 3 to 10.
 """
 
 from __future__ import annotations
@@ -17,6 +17,7 @@ from shared.rider_ledger import (
     RiderDecline,
     RiderMode,
     RiderOutcome,
+    RiderReleaseReason,
     RiderSkip,
     RiderVerdictKind,
 )
@@ -29,6 +30,7 @@ from orchestrator.plan_riders import (
     RIDERS_KEY,
     STEP_RIDER_KEY,
     AcceptRefusal,
+    CarryJudgement,
     InvalidRiderRecord,
     RiderAuthority,
     RiderPassFault,
@@ -41,6 +43,8 @@ from orchestrator.plan_riders import (
     closed_pass,
     decline_offer,
     invalid_pass,
+    judge_carries,
+    may_carry_riders,
     only_rider_steps,
     opened_pass,
     pass_mode,
@@ -48,6 +52,7 @@ from orchestrator.plan_riders import (
     rider_verdicts,
     settle_pass,
     with_step_placed,
+    without_riders,
 )
 
 A, B, C, D = 'pkg/a.py', 'pkg/b.py', 'pkg/c.py', 'pkg/d.py'
@@ -689,3 +694,134 @@ class TestOnlyRiderSteps:
     )
     def test_it_wants_a_non_empty_all_rider_list(self, pending: list[dict[str, Any]], only: bool) -> None:
         assert only_rider_steps(pending) is only
+
+
+def carrying(*steps: dict[str, Any], verdicts: tuple[RiderVerdict, ...], files: tuple[str, ...] = (A, B, C)) -> dict[str, Any]:
+    """A plan whose rider pass is over: *verdicts* stand and nothing is offered."""
+    return plan(*steps, files=files, **{RIDERS_KEY: [verdict.to_dict() for verdict in verdicts]})
+
+
+class TestJudgeCarries:
+    """What each carry of a host has come to, read off its plan (sketch rows 8 to 10c)."""
+
+    @pytest.mark.parametrize('execute_is_over', [True, False])
+    @pytest.mark.parametrize(
+        ('document', 'reason'),
+        [
+            (plan(step('s1')), RiderReleaseReason.RECORDS_LOST),
+            (carrying(step('r1', rider=R1, status='done'), verdicts=(declined(R1),)), RiderReleaseReason.RECORDS_LOST),
+            (carrying(step('s1'), verdicts=(accepted(R1, 'r1'),)), RiderReleaseReason.STEP_REMOVED),
+            (
+                carrying(step('r1', rider=R1, status='done'), verdicts=(accepted(R1, 'r1'),), files=(A, B)),
+                RiderReleaseReason.FILE_DROPPED,
+            ),
+        ],
+        ids=['no-verdict', 'declined', 'no-step', 'no-file'],
+    )
+    def test_a_carry_the_plan_cannot_deliver_is_released(
+        self, document: dict[str, Any], reason: RiderReleaseReason, execute_is_over: bool,
+    ) -> None:
+        assert judge_carries(document, {R1: (C, D)}, execute_is_over=execute_is_over) == CarryJudgement(
+            released={R1: reason},
+        )
+
+    def test_a_pending_step_waits_until_execute_is_over(self) -> None:
+        document = carrying(
+            step('r1', rider=R1, status='done'), step('r2', rider=R1), verdicts=(accepted(R1, 'r1', 'r2'),),
+        )
+
+        assert judge_carries(document, {R1: (C,)}, execute_is_over=False) == CarryJudgement(waiting=(R1,))
+        assert judge_carries(document, {R1: (C,)}, execute_is_over=True) == CarryJudgement(
+            released={R1: RiderReleaseReason.STEPS_UNDONE},
+        )
+
+    def test_a_rider_with_every_step_done_is_deliverable(self) -> None:
+        document = carrying(
+            step('s1'), step('r1', rider=R1, status='done'), step('r2', rider=R2),
+            verdicts=(accepted(R1, 'r1'), accepted(R2, 'r2')),
+        )
+
+        assert judge_carries(document, {R1: (C, D), R2: (B,)}, execute_is_over=False) == CarryJudgement(
+            deliverable=(R1,), waiting=(R2,),
+        )
+
+    def test_an_accept_the_store_does_not_carry_is_withdrawn(self) -> None:
+        document = carrying(step('r1', rider=R1, status='done'), verdicts=(accepted(R1, 'r1'), declined(R2)))
+
+        assert judge_carries(document, {}, execute_is_over=True) == CarryJudgement(withdrawn=(R1,))
+
+    def test_a_plan_with_no_riders_has_nothing_to_judge(self) -> None:
+        assert judge_carries(plan(step('s1')), {}, execute_is_over=True) == CarryJudgement()
+
+
+class TestMayCarryRiders:
+    """What the host's plan and its own text say of its carries when the store does not answer."""
+
+    HOST_TEXT = 'Host details'
+    CARRYING_TEXT = f'{HOST_TEXT}\n\n<!-- riders:begin -->\nRiders:\n- rider {R1}: Tidy — items k\n<!-- riders:end -->'
+    NAMES_A_RIDER = carrying(step('r1', rider=R1, status='done'), verdicts=(accepted(R1, 'r1'),))
+
+    @pytest.mark.parametrize(
+        ('document', 'details', 'may_carry'),
+        [
+            (NAMES_A_RIDER, CARRYING_TEXT, True),
+            (NAMES_A_RIDER, HOST_TEXT, True),
+            (plan(step('s1')), CARRYING_TEXT, True),
+            ({}, CARRYING_TEXT, True),
+            (carrying(step('s1'), verdicts=(declined(R1),)), HOST_TEXT, False),
+            (plan(step('s1')), None, False),
+        ],
+        ids=['both', 'plan-only', 'text-only', 'no-plan', 'declined', 'neither'],
+    )
+    def test_either_record_is_enough(self, document: dict[str, Any], details: str | None, may_carry: bool) -> None:
+        assert may_carry_riders(document, details) is may_carry
+
+
+class TestWithoutRiders:
+    """The plan once some of its carries have ended: rider work out, everything else as it was."""
+
+    def test_the_verdict_and_the_pending_steps_go_and_a_done_step_stays(self) -> None:
+        document = carrying(
+            step('s1'), step('r1', rider=R1, status='done'), step('r2', rider=R1), step('r3', rider=R2),
+            verdicts=(accepted(R1, 'r1', 'r2'), accepted(R2, 'r3')), files=(A, B),
+        )
+        before = copy.deepcopy(document)
+
+        after = without_riders(document, [R1], untouched=(), carried={R2: (B,)})
+
+        assert document == before
+        assert after == carrying(
+            step('s1'), step('r1', rider=R1, status='done'), step('r3', rider=R2),
+            verdicts=(accepted(R2, 'r3'),), files=(A, B),
+        )
+
+    def test_only_its_untouched_added_files_leave_the_plan(self) -> None:
+        document = carrying(step('s1'), verdicts=(accepted(R1, 'r1', added=(C, D)),), files=(A, B, C, D))
+
+        after = without_riders(document, [R1], untouched=(A, D), carried={})
+
+        assert after == plan(step('s1'), files=(A, B, C))
+
+    def test_a_file_a_remaining_rider_declares_becomes_its_own(self) -> None:
+        document = carrying(
+            step('r2', rider=R2), verdicts=(accepted(R1, 'r1', added=(C, D)), accepted(R2, 'r2')), files=(A, C, D),
+        )
+
+        after = without_riders(document, [R1], untouched=(C, D), carried={R1: (C, D), R2: (C,)})
+
+        assert after == carrying(step('r2', rider=R2), verdicts=(accepted(R2, 'r2', added=(C,)),), files=(A, C))
+
+    def test_riders_ending_together_leave_no_heir_among_themselves(self) -> None:
+        document = carrying(verdicts=(accepted(R1, 'r1', added=(C,)), accepted(R2, 'r2')), files=(A, C))
+
+        after = without_riders(document, [R1, R2], untouched=(C,), carried={R1: (C,), R2: (C,)})
+
+        assert after == plan(files=(A,))
+
+    def test_the_lifecycle_markers_and_declines_stand(self) -> None:
+        markers = {'_session_id': 's', '_base_commit': 'abc', '_task_text_fp': 'tfp:1', '_finalized_at': 'now'}
+        document = {**carrying(step('s1'), verdicts=(accepted(R1, 'r1'), declined(R2))), **markers}
+
+        after = without_riders(document, [R1], untouched=(), carried={})
+
+        assert after == {**carrying(step('s1'), verdicts=(declined(R2),)), **markers}

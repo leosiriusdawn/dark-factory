@@ -10,6 +10,7 @@ import uuid as uuid_mod
 from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Mapping, Sequence
 from datetime import UTC, datetime
 from enum import StrEnum
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, Protocol, TypedDict, TypeVar, runtime_checkable
 
@@ -58,6 +59,9 @@ from shared.rider_ledger import (
     OfferedRider,
     RiderApplyResult,
     RiderMode,
+    RiderRelease,
+    RiderReleaseReason,
+    RiderStamp,
     changed_rider_keys,
 )
 from shared.task_metadata import DoneProvenance
@@ -70,6 +74,7 @@ from shared.task_metadata_wire import (
 )
 from shared.task_statuses import TERMINAL as TERMINAL_STATUSES
 from shared.task_statuses import TaskStatus
+from shared.task_tags import DEFAULT_TAG
 from shared.task_transitions import ActorClass
 
 from fused_memory.backends import defect_ref_lookup
@@ -80,6 +85,7 @@ from fused_memory.backends.defect_records import (
 )
 from fused_memory.backends.landed_files_index import LandedFilesQuery, LandedFilesResult
 from fused_memory.backends.metadata_lookup import DEFAULT_LOOKUP_LIMIT
+from fused_memory.backends.row_patch import RowPatch
 from fused_memory.backends.sqlite_task_backend import (
     merged_metadata,
     status_owned_creation_refusal,
@@ -118,6 +124,7 @@ from fused_memory.middleware import (
     deferral_gate,
     gate_stamp_lifecycle,
     recon_write_policy,
+    rider_carry,
     task_text_write_guard,
 )
 from fused_memory.middleware.amendment_advisory import (
@@ -264,7 +271,6 @@ from fused_memory.middleware.recurrence_mint import (
     mints_successor,
     remint_broken_chain,
 )
-from fused_memory.middleware.rider_carry import apply_rider_verdicts as _apply_rider_verdicts
 from fused_memory.middleware.scope_violation_escalator import ScopeViolationEscalator
 from fused_memory.middleware.soft_scope_signals import (
     SoftScopeFinding,
@@ -2445,29 +2451,44 @@ class TaskInterceptor:
                 _maybe_kwargs(None, pending_since_now=pending_since_now),
             )
 
+            settlement: rider_carry.HostSettlement | None = None
+
+            def _flip(row_patches: Sequence[RowPatch]) -> Awaitable[Any]:
+                return _status_write_body(
+                    tm, task_id, status, project_root, tag,
+                    audit_fields=audit_fields,
+                    clear_keys=deferral_write.clear_keys
+                    | gate_stamp_lifecycle.terminal_crossing_clear_keys(
+                        old_status=old_status,
+                        new_status=status,
+                        stored_metadata=stored_metadata,
+                    )
+                    | cancel_reason_gate.exit_clear_keys(
+                        old_status=old_status,
+                        new_status=status,
+                        stored_metadata=stored_metadata,
+                    ),
+                    claimant_kwargs=claimant_kwargs,
+                    actor=identity.actor_class,
+                    reopen_reason=reason or None,
+                    row_patches=row_patches,
+                )
+
+            async def _settle_riders_and_flip() -> Any:
+                nonlocal settlement
+                settlement = await rider_carry.close_or_release_riders_for(
+                    tm, project_root,
+                    rider_carry.HostTransition(int(task_id), status, resolved_provenance),
+                    flip_host=_flip, emit=self.hold_emit(project_root),
+                )
+                return settlement.result
+
             async def _do_set_task_status_write() -> Any:
                 return await self._journal_around(
                     'set_task_status',
                     project_root,
                     _journal_params,
-                    _status_write_body(
-                        tm, task_id, status, project_root, tag,
-                        audit_fields=audit_fields,
-                        clear_keys=deferral_write.clear_keys
-                        | gate_stamp_lifecycle.terminal_crossing_clear_keys(
-                            old_status=old_status,
-                            new_status=status,
-                            stored_metadata=stored_metadata,
-                        )
-                        | cancel_reason_gate.exit_clear_keys(
-                            old_status=old_status,
-                            new_status=status,
-                            stored_metadata=stored_metadata,
-                        ),
-                        claimant_kwargs=claimant_kwargs,
-                        actor=identity.actor_class,
-                        reopen_reason=reason or None,
-                    ),
+                    _settle_riders_and_flip() if _may_carry_riders(task_id, tag) else _flip(()),
                     agent_id=_journal_agent_id,
                 )
 
@@ -2596,36 +2617,22 @@ class TaskInterceptor:
                 name=f'host-half-successor-{task_id}',
             )
 
-        # 5d. Index the files a merged completion landed (PRD
-        # plans/fused-recall-relations-and-routes-prd.md C5), after the status
-        # write and outside _write_lock; a failure is only logged and is left
-        # for scripts/rebuild_task_landed_files.py.
+        # 5d. Index the files a merged completion landed.
         if status == 'done' and resolved_provenance is not None and interceptor_write_succeeded(result):
-            await self._run_shielded_post_write(
-                index_merged_completion(
-                    tm, project_root, int(task_id), resolved_provenance,
-                    tag=tag, git_runner=self._git_runner,
-                ),
-                name=f'landed-files-{task_id}',
-            )
+            await self._index_landed_files(tm, task_id, project_root, resolved_provenance, tag=tag)
 
         # 6. Targeted reconciliation for trigger statuses (fire-and-forget)
-        if status in self.STATUS_TRIGGERS and self.reconciler:
-            task = asyncio.create_task(
-                self.reconciler.reconcile_task(
-                    task_id=task_id,
-                    transition=status,
-                    project_id=resolve_project_id(project_root),
-                    project_root=project_root,
-                    task_before=before,
-                    **_maybe_kwargs(None, cancel_cause=cancel_cause),
-                ),
-                name=f'targeted-recon-{task_id}-{status}',
-            )
-            self._background_tasks.add(task)
-            task.add_done_callback(lambda t: self._background_tasks.discard(t))
-            task.add_done_callback(self._on_reconciliation_done)
+        if self._start_targeted_reconciliation(
+            task_id, status, project_root, task_before=before, **_maybe_kwargs(None, cancel_cause=cancel_cause),
+        ):
             result['reconciliation'] = {'status': 'async', 'task_id': task_id}
+
+        # 6b. The riders this landing closed took the same transition in its write.
+        if settlement is not None:
+            await rider_carry.journal_closed_riders(
+                int(task_id), settlement,
+                partial(self._journal_closed_rider, project_root=project_root, agent_id=_journal_agent_id),
+            )
 
         # 7. Decision 14 across projects, last: it waits on each cited project's write lock, and
         # the transition's own event and reconciliation must not wait with it. A status write
@@ -2641,6 +2648,65 @@ class TaskInterceptor:
             )
 
         return result
+
+    def _start_targeted_reconciliation(
+        self, task_id: str, status: str, project_root: str, *, task_before: Mapping[str, Any], **extra: Any,
+    ) -> bool:
+        """Reconcile a landed transition in the background; False when *status* triggers none."""
+        if status not in self.STATUS_TRIGGERS or not self.reconciler:
+            return False
+        task = asyncio.create_task(
+            self.reconciler.reconcile_task(
+                task_id=task_id,
+                transition=status,
+                project_id=resolve_project_id(project_root),
+                project_root=project_root,
+                task_before=dict(task_before),
+                **extra,
+            ),
+            name=f'targeted-recon-{task_id}-{status}',
+        )
+        self._background_tasks.add(task)
+        task.add_done_callback(lambda t: self._background_tasks.discard(t))
+        task.add_done_callback(self._on_reconciliation_done)
+        return True
+
+    async def _journal_closed_rider(
+        self, host_id: int, rider: rider_carry.ClosedRider, *, project_root: str, agent_id: str | None,
+    ) -> None:
+        """Journal and index a rider's done, which landed in its host's write, as a set_task_status of its own would be."""
+        task_id, status = str(rider.rider_id), TaskStatus.DONE.value
+        provenance = dict(rider.provenance)
+        await self._log_write_op_row(
+            'set_task_status', project_root,
+            {'task_id': task_id, 'status': status, 'done_provenance': provenance, 'rider_of': str(host_id)},
+            agent_id=agent_id,
+        )
+        await self._journal(self._make_event(EventType.task_status_changed, project_root, {
+            'task_id': task_id,
+            'old_status': rider.before['status'],
+            'new_status': status,
+            'done_provenance': provenance,
+        }))
+        await self._index_landed_files(
+            await self._ensure_taskmaster(), task_id, project_root, provenance, tag=None,
+        )
+        self._start_targeted_reconciliation(task_id, status, project_root, task_before=rider.before)
+
+    async def _index_landed_files(
+        self, tm: TaskStore, task_id: str, project_root: str, provenance: Mapping[str, Any], *, tag: str | None,
+    ) -> None:
+        """Index the files a merged completion landed (PRD plans/fused-recall-relations-and-routes-prd.md C5).
+
+        It follows the status write, outside ``_write_lock``; a failure is only logged and is left
+        for scripts/rebuild_task_landed_files.py.
+        """
+        await self._run_shielded_post_write(
+            index_merged_completion(
+                tm, project_root, int(task_id), provenance, tag=tag, git_runner=self._git_runner,
+            ),
+            name=f'landed-files-{task_id}',
+        )
 
     async def _apply_restamp(
         self,
@@ -2770,13 +2836,54 @@ class TaskInterceptor:
         self, project_root: str, *, host_id: int, offers: Sequence[OfferedRider], mode: RiderMode,
     ) -> RiderApplyResult:
         """Record *host_id*'s rider *offers*, and in offer mode carry the accepted; see ``rider_carry.apply_rider_verdicts``."""
-        return await _apply_rider_verdicts(
+        return await rider_carry.apply_rider_verdicts(
             await self._ensure_taskmaster(),
             write_lock=self._write_lock(resolve_project_id(project_root)),
             project_root=project_root,
             host_id=host_id,
             offers=offers,
             mode=mode,
+            now=datetime.now(UTC),
+        )
+
+    async def stamp_rider_deliverability(
+        self, project_root: str, *, host_id: int, rider_id: int, deliverable: bool,
+    ) -> RiderStamp:
+        """Record whether *host_id* has done all of the rider's steps; see ``rider_carry.stamp_rider_deliverability``."""
+        return await rider_carry.stamp_rider_deliverability(
+            await self._ensure_taskmaster(),
+            write_lock=self._write_lock(resolve_project_id(project_root)),
+            project_root=project_root,
+            host_id=host_id,
+            rider_id=rider_id,
+            deliverable=deliverable,
+            now=datetime.now(UTC),
+        )
+
+    async def release_rider(
+        self, project_root: str, *, host_id: int, rider_id: int, reason: RiderReleaseReason,
+    ) -> RiderRelease:
+        """End *host_id*'s carry of the rider without landing it; see ``rider_carry.release_rider``."""
+        return await rider_carry.release_rider(
+            await self._ensure_taskmaster(),
+            write_lock=self._write_lock(resolve_project_id(project_root)),
+            project_root=project_root,
+            host_id=host_id,
+            rider_id=rider_id,
+            reason=reason,
+            emit=self.hold_emit(project_root),
+        )
+
+    async def reconcile_carries(self, project_root: str) -> rider_carry.ReconcileReport:
+        """One pass of the carry sweep over *project_root*; see ``rider_carry.reconcile_carries``."""
+        return await rider_carry.reconcile_carries(
+            await self._ensure_taskmaster(),
+            write_lock=self._write_lock(resolve_project_id(project_root)),
+            project_root=project_root,
+            emit=self.hold_emit(project_root),
+            journal_closed=partial(
+                self._journal_closed_rider, project_root=project_root, agent_id='rider-carry-sweep',
+            ),
             now=datetime.now(UTC),
         )
 
@@ -4300,6 +4407,8 @@ class TaskInterceptor:
         non-blank stamp; unlike ``shared.task_claimant.has_live_claimant`` it
         does NOT check heartbeat freshness, so a stale stamp refuses too —
         conservative by design, since refusing only degrades to ``create``.
+        A target some host carries as a rider (``metadata.rider_of``) is
+        refused as ``target_is_carried``: its host closes it as it was filed.
         A target whose metadata carries a non-blank ``branch_base_sha`` is
         also refused (``target_has_branch``).
         Every abort returns None so the caller degrades to ``create`` instead
@@ -4427,6 +4536,14 @@ class TaskInterceptor:
                 decision.target_id,
                 target_status,
                 refused_reason,
+            )
+        elif (host_id := (coerce_task_metadata(target_metadata) or {}).get(RIDER_OF_METADATA_KEY)) is not None:
+            # Its host's plan carries it as filed, and the host's landing closes it.
+            refused_reason = COMBINE_REFUSED_CARRIED
+            logger.warning(
+                'combine-guard: target %s is a rider host %s carries — aborting combine; its host '
+                'would close it without the added work',
+                decision.target_id, host_id,
             )
         elif target_is_claimed:
             # Status alone has the same TOCTOU shape one level down: a target
@@ -7678,6 +7795,11 @@ class TaskInterceptor:
         return getattr(recon, 'reject_stale_done_evidence', 'warn')
 
 
+def _may_carry_riders(task_id: str, tag: str | None) -> bool:
+    """``rider_of`` holds a top-level id of the default tag, so no other row is a host."""
+    return tag in (None, DEFAULT_TAG) and task_id.isdecimal()
+
+
 def _status_write_body(
     tm: TaskStore,
     task_id: str,
@@ -7690,22 +7812,25 @@ def _status_write_body(
     claimant_kwargs: dict[str, Any],
     actor: ActorClass,
     reopen_reason: str | None,
+    row_patches: Sequence[RowPatch] = (),
 ) -> Awaitable[Any]:
-    """The status write: atomic with its metadata changes when there are any.
+    """The status write: atomic with its metadata changes, and with other rows' patches, when there are any.
 
     Task 2649: an audit-carrying transition (reopen_*, done_provenance, a
-    deferral record) or one that clears a key writes through the single atomic
-    set_status_and_stamp_audit, so the status column and the metadata commit
-    together, both or neither. Every other write keeps plain set_task_status.
+    deferral record), one that clears a key or one with *row_patches* writes
+    through the single atomic set_status_and_stamp_audit, so the status column,
+    the metadata and the patches commit together, all or none. Every other write keeps plain set_task_status.
     Both writers receive the ``actor`` and ``reopen_reason`` the backend's
     transition verdict judges (task 9248).
     """
-    if audit_fields or clear_keys:
-        clear_kwargs = {'clear_keys': clear_keys} if clear_keys else {}
+    if audit_fields or clear_keys or row_patches:
+        optional_kwargs: dict[str, Any] = {'clear_keys': clear_keys} if clear_keys else {}
+        if row_patches:
+            optional_kwargs['row_patches'] = row_patches
         write_body = tm.set_status_and_stamp_audit(
             task_id, status, project_root, tag,
             audit_fields=audit_fields, actor=actor, reopen_reason=reopen_reason,
-            **clear_kwargs, **claimant_kwargs,
+            **optional_kwargs, **claimant_kwargs,
         )
     else:
         write_body = tm.set_task_status(
@@ -8086,11 +8211,13 @@ def _combine_audit_path() -> Path:
 # the per-status breakdown for free. A token per status would make this
 # vocabulary track the status enum and force a consumer update every time a
 # status is added. The third marks a target already dispatched into a branch;
-# the fourth a follow-up holder, which is pending forever and never a target.
+# the fourth a follow-up holder, which is pending forever and never a target;
+# the fifth a rider its host carries.
 COMBINE_REFUSED_NOT_PENDING = 'target_not_pending'
 COMBINE_REFUSED_CLAIMED = 'target_claimed'
 COMBINE_REFUSED_HAS_BRANCH = 'target_has_branch'
 COMBINE_REFUSED_HOLDER = 'target_is_holder'
+COMBINE_REFUSED_CARRIED = 'target_is_carried'
 # A within-batch combine whose target sibling was not created (task 8416).
 # Hyphenated, unlike the tokens above, because it is also the justification
 # prefix of the create the combine degrades to. Its target was a candidate,

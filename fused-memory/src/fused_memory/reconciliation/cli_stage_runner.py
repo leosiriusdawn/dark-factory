@@ -240,9 +240,12 @@ DISALLOW_DEFECT_RECORD_WRITES = [
 ]
 
 # Rider-record writers (disallowed in every stage — plans/followup-riders-prd.md
-# decision 7): the orchestrator harness is the one writer of rider records.
+# decision 7): the orchestrator harness makes, stamps and ends carries, and an
+# operator may end one with release_rider.
 DISALLOW_RIDER_WRITES = [
     'mcp__fused-memory__apply_rider_verdicts',
+    'mcp__fused-memory__release_rider',
+    'mcp__fused-memory__stamp_rider_deliverability',
 ]
 
 # Escalation READ tools (disallowed in every stage — task 3163,

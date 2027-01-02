@@ -1739,7 +1739,7 @@ class EventType(StrEnum):
     # main: sha}, the tip and main of the verdict lifted.
     early_start_main_conflict_lifted = 'early_start_main_conflict_lifted'
 
-    # Follow-up riders (plans/followup-riders-prd.md §4.5). Producer:
+    # Follow-up riders (plans/followup-riders-prd.md §4.5). Producer of all but the last:
     # orchestrator/src/orchestrator/workflow.py::TaskWorkflow._offer_riders and its pass,
     # phase 'plan', at a pipeline host's plan boundary.
     # rider_offered — one held task offered to the host and recorded on its
@@ -1772,6 +1772,14 @@ class EventType(StrEnum):
     # rider_carried — the store made the host carry an accepted rider (offer
     # mode only).  Payload: {host: int, rider: int}.
     rider_carried = 'rider_carried'
+    # rider_released — the store let go of a carried rider that the host's plan
+    # will not deliver. Producer: TaskWorkflow._reconcile_rider_carry, under the
+    # phase it ran in. It covers only the releases the workflow decides;
+    # fused-memory journals every release, the store's own and an operator's
+    # too, and counts each on the rider's rider_ledger.  Payload: {host: int,
+    # rider: int, reason}; reason is a
+    # shared/src/shared/rider_ledger.py::RiderReleaseReason value.
+    rider_released = 'rider_released'
 
 
 IDEMPOTENT_EVENT_TYPES: frozenset[EventType] = frozenset({

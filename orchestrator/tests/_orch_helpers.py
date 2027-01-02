@@ -2383,6 +2383,28 @@ def mcp_tool_envelope(payload: object) -> dict:
     }
 
 
+def metadata_page(*rows: dict, has_more: bool = False) -> dict:
+    """One page of a ``rider_of`` lookup holding *rows*, in the envelope ``dispatch_tool`` returns.
+
+    Copies every key the server sends, ``malformed_metadata_ids`` apart, which it sends only when it
+    has some: ``fused-memory/src/fused_memory/server/tools.py::find_tasks_by_metadata``.
+    """
+    total = len(rows) + has_more
+    return mcp_tool_envelope({
+        'project_id': 'dark_factory',
+        'project_root': '/projects/dark-factory',
+        'key': 'rider_of',
+        'value': None,
+        'statuses': None,
+        'include_rows': True,
+        'results': list(rows),
+        'tasks_with_key': total,
+        'pagination': {
+            'total': total, 'offset': 0, 'page_size': 50, 'returned': len(rows), 'has_more': has_more,
+        },
+    })
+
+
 class CannedMcpSession:
     """The duck-typed ``call_tool`` seam ``Scheduler.dispatch_tool`` routes an injected
     session through (the eval runner's ``_StubMcpSession`` pattern): answers every call

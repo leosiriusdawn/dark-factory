@@ -35,6 +35,7 @@ from fused_memory.backends.edge_drop import EdgeDrop
 from fused_memory.middleware.curator_types import CuratorDecision, PreparedCandidate, RewrittenTask
 from fused_memory.middleware.followup_hold import (
     PromotionDeferral,
+    PromotionGuard,
     register_promotion_guard,
     unregister_promotion_guard,
 )
@@ -286,6 +287,39 @@ async def test_a_guard_deferral_refuses_the_human_removal(
     assert answer['reason'] == 'riders still open'
     await _assert_held(stack, held)
     assert [event['guard'] for event in await stack.events(EventType.followup_promotion_deferred)] == ['stub-guard']
+
+
+def _defer_and_stamp(task: Mapping[str, object], by: str, ref: str | None) -> PromotionDeferral:
+    return PromotionDeferral(guard='stub-guard', reason='riders still open', stamp={'x_deferred_by': by})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(('guard', 'stamped'), [(_defer_and_stamp, True), (_defer_everything, False)])
+async def test_a_deferral_stamps_the_task_it_defers_and_nothing_else(
+    stack: Stack, curator_creates: list[PreparedCandidate], guard: PromotionGuard, stamped: bool,
+) -> None:
+    held = await _file_held(stack, 'The retry loop swallows the timeout')
+    before = await stack.row(held)
+    dependent = await _file_followup(stack, 'Ship the retry budget', priority='medium')
+    register_promotion_guard(guard)
+    try:
+        _ok(await stack.call('add_dependency', id=dependent, depends_on=held))
+        after = await stack.row(held)
+        refused = await stack.call('remove_dependency', id=held, depends_on=await _holder(stack))
+    finally:
+        unregister_promotion_guard(guard)
+
+    if stamped:
+        assert after['metadata'] == {**before['metadata'], 'x_deferred_by': 'dependent'}
+    else:
+        assert after == before
+    deferral = {'guard': 'stub-guard', 'reason': 'riders still open'}
+    assert await stack.events(EventType.followup_promotion_deferred) == [
+        {'task_id': held, 'by': 'dependent', 'ref': dependent, **deferral},
+        {'task_id': held, 'by': 'human', 'ref': 'remove_dependency', **deferral},
+    ]
+    assert refused['error'] == 'followup_promotion_deferred'
+    assert 'stamp' not in refused
 
 
 @pytest.mark.asyncio

@@ -27,6 +27,7 @@ from fused_memory.backends.landed_files_index import (
     MergedCompletion,
 )
 from fused_memory.backends.metadata_lookup import DEFAULT_LOOKUP_LIMIT
+from fused_memory.backends.row_patch import RowPatch
 from fused_memory.backends.task_backend_types import (
     AddTaskResult,
     DefectWriteResult,
@@ -487,8 +488,20 @@ class PrivilegedAuditWriter(Protocol):
         claimant_run_id: str | None = None,
         heartbeat_at: str | None = None,
         pending_since_now: str | None = None,
+        row_patches: Sequence[RowPatch] = (),
     ) -> SetTaskStatusResult | StatusWriteNotPersistedResult:
         """See ``sqlite_task_backend.py::SqliteTaskBackend.set_status_and_stamp_audit``."""
+        ...
+
+    async def apply_row_patches(
+        self,
+        project_root: str,
+        patches: Sequence[RowPatch],
+        *,
+        actor: ActorClass,
+        tag: str | None = None,
+    ) -> None:
+        """See ``sqlite_task_backend.py::SqliteTaskBackend.apply_row_patches``."""
         ...
 
     async def stamp_audit_metadata(

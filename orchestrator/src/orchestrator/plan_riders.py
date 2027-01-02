@@ -1,6 +1,6 @@
-"""The plan side of a rider pass: which offers the architect may accept, and what an answer does to the plan.
+"""The plan side of the rider pass and of the carry it starts: offers, answers, and what ends a carry.
 
-Contract: plans/followup-riders-prd.md §4.2 and §4.3. A plan offers riders while it carries
+Contract: plans/followup-riders-prd.md §4.2, §4.3 and §4.5. A plan offers riders while it carries
 ``_rider_offers``, written by :func:`opened_pass`; each answer is one :class:`RiderVerdict` under
 ``_riders``; a step done for a rider carries its id under ``rider_id``. Every function takes a plan
 document and returns a new one, and does no I/O: ``mcp/plan_tools.py`` and ``workflow.py`` read and
@@ -13,6 +13,10 @@ pass runs are therefore those of a process that died in its pass, and :func:`aba
 
 A pass is judged whole by :func:`settle_pass`: it may only add steps tagged for a rider, and files an
 accepted rider declares. Anything else is a :class:`RiderPassFault`, and the plan it began with stands.
+
+Once the pass is over, :func:`judge_carries` reads off the plan what each carry of its host has come
+to, and :func:`without_riders` takes the ended ones out of it. :func:`may_carry_riders` is what is
+left to ask when the store does not say what its host carries.
 
 A plan file a rider added is in the ``added_files`` of exactly one accepted verdict, so ending that
 rider's carry can take back exactly the files it brought.
@@ -35,7 +39,9 @@ from shared.rider_ledger import (
     RiderDecline,
     RiderMode,
     RiderOutcome,
+    RiderReleaseReason,
     RiderVerdictKind,
+    names_carried_riders,
 )
 
 from orchestrator.architect_phase_verdict import is_confirmed
@@ -50,6 +56,7 @@ __all__ = [
     'RIDER_PLAN_KEYS',
     'STEP_RIDER_KEY',
     'AcceptRefusal',
+    'CarryJudgement',
     'InvalidRiderRecord',
     'OfferFacts',
     'RiderAuthority',
@@ -63,6 +70,8 @@ __all__ = [
     'closed_pass',
     'decline_offer',
     'invalid_pass',
+    'judge_carries',
+    'may_carry_riders',
     'offered_riders',
     'only_rider_steps',
     'opened_pass',
@@ -73,6 +82,7 @@ __all__ = [
     'rider_verdicts',
     'settle_pass',
     'with_step_placed',
+    'without_riders',
 ]
 
 logger = logging.getLogger(__name__)
@@ -443,6 +453,94 @@ def apply_outcomes(settlement: RiderSettlement, outcomes: Mapping[int, RiderOutc
     return dataclasses.replace(settlement, plan=document)
 
 
+@dataclass(frozen=True)
+class CarryJudgement:
+    """What the carries of one host have come to; a rider is in at most one of the four.
+
+    ``released`` riders are carried in the store and their host will not deliver them, each for its
+    reason. ``withdrawn`` ones are accepted on the plan and no longer carried in the store.
+    ``deliverable`` ones have every step done, and ``waiting`` ones a step that may still run.
+    """
+
+    released: Mapping[int, RiderReleaseReason] = dataclasses.field(default_factory=dict)
+    withdrawn: tuple[int, ...] = ()
+    deliverable: tuple[int, ...] = ()
+    waiting: tuple[int, ...] = ()
+
+
+def judge_carries(
+    plan: Mapping[str, Any], carried: Mapping[int, Collection[str]], *, execute_is_over: bool,
+) -> CarryJudgement:
+    """What *plan* says of the riders the store says its host carries, given as rider id to declared files.
+
+    *execute_is_over* is whether no step of the plan will run any more, so a pending one is undone.
+    """
+    released: dict[int, RiderReleaseReason] = {}
+    deliverable: list[int] = []
+    waiting: list[int] = []
+    for rider_id, files in carried.items():
+        reason = _undeliverable(plan, rider_id, files)
+        if reason is not None:
+            released[rider_id] = reason
+        elif not any(_rider_of(step) == rider_id and _is_pending(step) for step in _steps(plan)):
+            deliverable.append(rider_id)
+        elif execute_is_over:
+            released[rider_id] = RiderReleaseReason.STEPS_UNDONE
+        else:
+            waiting.append(rider_id)
+    return CarryJudgement(
+        released=released,
+        withdrawn=tuple(
+            verdict.rider_id for verdict in rider_verdicts(plan)
+            if verdict.accepted and verdict.rider_id not in carried
+        ),
+        deliverable=tuple(deliverable),
+        waiting=tuple(waiting),
+    )
+
+
+def _undeliverable(plan: Mapping[str, Any], rider_id: int, files: Collection[str]) -> RiderReleaseReason | None:
+    """Why no step of *plan*, done or to come, can deliver *rider_id*; None when one can."""
+    verdict = _verdict_on(plan, rider_id)
+    if verdict is None or not verdict.accepted:
+        return RiderReleaseReason.RECORDS_LOST
+    if not any(_rider_of(step) == rider_id for step in _steps(plan)):
+        return RiderReleaseReason.STEP_REMOVED
+    if set(files).isdisjoint(plan.get('files') or []):
+        return RiderReleaseReason.FILE_DROPPED
+    return None
+
+
+def may_carry_riders(plan: Mapping[str, Any], host_details: str | None) -> bool:
+    """Whether its host may still carry a rider, as far as can be told without the store.
+
+    *plan* alone cannot say no: a replan or recut ruling moves the plan that named the riders aside,
+    and they stay carried. The ``Riders:`` block in the host's own text outlives that.
+    """
+    return names_carried_riders(host_details) or any(verdict.accepted for verdict in rider_verdicts(plan))
+
+
+def without_riders(
+    plan: Mapping[str, Any],
+    rider_ids: Collection[int],
+    *,
+    untouched: Collection[str],
+    carried: Mapping[int, Collection[str]],
+) -> PlanDocument:
+    """*plan* once the carries of *rider_ids* are over: without their verdicts and pending steps.
+
+    A file such a rider added leaves the plan only if the branch left it *untouched*; a touched one
+    is the host's now. One that a rider still *carried* declares stays, as that rider's to take back.
+    """
+    staying = {rider_id: files for rider_id, files in carried.items() if rider_id not in rider_ids}
+    document = _copied(plan)
+    for rider_id in rider_ids:
+        document = _without_pending_steps(
+            _verdict_withdrawn(document, rider_id, declared_by=staying, may_leave=untouched), rider_id,
+        )
+    return document
+
+
 def pass_mode(mode: RiderMode, *, run_id: str, host_id: int, sample: float) -> RiderMode:
     """The mode one dispatch runs in: *mode* itself, except a shadow host outside the *sample*, which only observes.
 
@@ -581,26 +679,39 @@ def _without_rider(plan: Mapping[str, Any], rider_id: int) -> PlanDocument:
 
 
 def _without_verdict(plan: Mapping[str, Any], rider_id: int) -> PlanDocument:
-    """*plan* with *rider_id*'s verdict gone and its added files taken back.
+    """*plan* with *rider_id*'s verdict gone and its added files taken back, during an open pass."""
+    offered = {offer.rider_id: offer.files for offer in _Offers.of(plan).by_rider.values()}
+    return _verdict_withdrawn(plan, rider_id, declared_by=offered)
 
-    A file another accepted rider also declares stays, and becomes that rider's to take back.
+
+def _verdict_withdrawn(
+    plan: Mapping[str, Any],
+    rider_id: int,
+    *,
+    declared_by: Mapping[int, Collection[str]],
+    may_leave: Collection[str] | None = None,
+) -> PlanDocument:
+    """*plan* with *rider_id*'s verdict gone, and its added files too, or only those that *may_leave*.
+
+    A file another accepted rider also declares, by *declared_by*, stays, and becomes that rider's
+    to take back.
     """
     withdrawn = [verdict for verdict in rider_verdicts(plan) if verdict.rider_id == rider_id]
     kept = [verdict for verdict in rider_verdicts(plan) if verdict.rider_id != rider_id]
-    offered = _Offers.of(plan).by_rider
-    for path in (path for verdict in withdrawn for path in verdict.added_files):
+    added = [path for verdict in withdrawn for path in verdict.added_files]
+    for path in added:
         heir = next(
             (
                 index for index, verdict in enumerate(kept)
-                if verdict.accepted and verdict.rider_id in offered and path in offered[verdict.rider_id].files
+                if verdict.accepted and path in declared_by.get(verdict.rider_id, ())
             ),
             None,
         )
         if heir is not None:
             kept[heir] = dataclasses.replace(kept[heir], added_files=(*kept[heir].added_files, path))
-    taken_back = {path for verdict in withdrawn for path in verdict.added_files} - {
-        path for verdict in kept for path in verdict.added_files
-    }
+    taken_back = set(added) - {path for verdict in kept for path in verdict.added_files}
+    if may_leave is not None:
+        taken_back &= set(may_leave)
     document = _with_verdicts(_copied(plan), kept)
     document['files'] = [path for path in document.get('files') or [] if path not in taken_back]
     return document

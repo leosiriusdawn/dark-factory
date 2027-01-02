@@ -19,7 +19,7 @@ from enum import StrEnum
 from functools import partial
 from typing import TYPE_CHECKING, Any, ClassVar, Final
 
-from pydantic import BaseModel, ConfigDict, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from shared.agent_identity import parse_agent_identity
 from shared.external_dep import ExternalDep
 from shared.followup_hold_records import (
@@ -781,12 +781,17 @@ async def protection_refusal(
 
 
 class PromotionDeferral(BaseModel):
-    """The answer, from the finding-set rule or a registered guard, that a held task must not be promoted yet, and why."""
+    """The answer, from the finding-set rule or a registered guard, that a held task must not be promoted yet, and why.
+
+    ``stamp`` is metadata the guard wants kept on the task it defers. A guard has no store handle,
+    so the promotion walk merges it. It appears in no event and no error.
+    """
 
     model_config = ConfigDict(frozen=True, extra='forbid')
 
     guard: str
     reason: str
+    stamp: Mapping[str, Any] | None = Field(default=None, exclude=True)
 
 
 PromotionGuard = Callable[[Mapping[str, object], str, str | None], PromotionDeferral | None]
@@ -844,7 +849,7 @@ async def promote(
     no write in between. Each closure level is ONE backend write (``drop_edges_with_metadata``)
     that drops every promoted task's holder edge and stamps its ``followup_hold.promoted``, then
     one ``followup_promoted`` event per task; ``pending_since`` is never written. A deferral
-    leaves its task held, emits ``followup_promotion_deferred`` and promotes
+    leaves its task held, writes the deferral's ``stamp``, emits ``followup_promotion_deferred`` and promotes
     none of that task's dependencies: a ``citation`` of a task carrying ``finding_set_hold`` is
     deferred before any registered guard runs, and then a registered guard's deferral, or a guard
     that raises, defers too. A task that is not held now promotes nothing. Returns the promoted ids in promotion order; an unknown *by*
@@ -976,7 +981,7 @@ async def _stamp_human_release(
         metadata=json.dumps(_promoted_record(record, PromotionCause.HUMAN, _UPDATE_REF)),
         metadata_mode='merge',
     )
-    await _emit_promoted(emit, task_id, PromotionCause.HUMAN, _UPDATE_REF)
+    await emit_promoted(emit, task_id, PromotionCause.HUMAN, _UPDATE_REF)
     row = await _live_row(tm, project_root, task_id)
     seeds = [] if row is None else _dependent_seeds(task_id, _local_dependencies(row))
     return [int(task_id), *(await _promote_frontier(tm, project_root, seeds, emit)).promoted]
@@ -1041,7 +1046,7 @@ async def _promote_frontier(
 
     The first seed naming a task attributes it. Each level's promotable tasks land in ONE
     ``drop_edges_with_metadata`` write, and only then is each one's ``followup_promoted`` emitted,
-    in promotion order; a deferral is emitted as it is found.
+    in promotion order; a deferral writes its stamp and is emitted as it is found.
     """
     level: list[_Seed] = list(seeds)
     seen: set[int] = set()
@@ -1054,24 +1059,39 @@ async def _promote_frontier(
                 continue
             seen.add(task_id)
             row = await _live_row(tm, project_root, task_id)
-            record = None if row is None else _current_hold(row)
-            if row is None or record is None:
+            drop = None if row is None else promotion_drop(row, cause, ref)
+            if row is None or drop is None:
                 continue
             deferral = _first_deferral(row, cause, ref)
             if deferral is not None:
                 deferred[task_id] = deferral
+                if deferral.stamp:
+                    await tm.update_task(
+                        str(task_id), project_root, metadata=json.dumps(deferral.stamp), metadata_mode='merge',
+                    )
                 await _emit_deferred(emit, task_id, cause, ref, deferral)
                 continue
-            promotable.append((EdgeDrop(task_id, record.holder, _promoted_record(record, cause, ref)), cause, ref))
+            promotable.append((drop, cause, ref))
         if not promotable:
             break
         remaining = await tm.drop_edges_with_metadata(project_root, [drop for drop, _, _ in promotable])
         level = []
         for drop, cause, ref in promotable:
-            await _emit_promoted(emit, drop.task_id, cause, ref)
+            await emit_promoted(emit, drop.task_id, cause, ref)
             promoted.append(drop.task_id)
             level.extend(_dependent_seeds(drop.task_id, remaining.get(drop.task_id, [])))
     return _Walk(promoted=tuple(promoted), deferred=deferred)
+
+
+def promotion_drop(row: Mapping[str, object], cause: PromotionCause, ref: str | None) -> EdgeDrop | None:
+    """What promoting *row* writes on it, its holder edge and its stamped record; None when it is not held now.
+
+    A writer that puts it in a write of its own must emit :func:`emit_promoted` once that lands.
+    """
+    record = _current_hold(row)
+    if record is None:
+        return None
+    return EdgeDrop(int(str(row['id'])), record.holder, _promoted_record(record, cause, ref))
 
 
 def _dependent_seeds(task_id: int | str, dependencies: Iterable[object]) -> list[_Seed]:
@@ -1079,7 +1099,7 @@ def _dependent_seeds(task_id: int | str, dependencies: Iterable[object]) -> list
     return [(int(str(dependency)), PromotionCause.DEPENDENT, str(task_id)) for dependency in dependencies]
 
 
-async def _emit_promoted(emit: HoldEmit, task_id: int | str, cause: PromotionCause, ref: str | None) -> None:
+async def emit_promoted(emit: HoldEmit, task_id: int | str, cause: PromotionCause, ref: str | None) -> None:
     await emit(EventType.followup_promoted, {'task_id': str(task_id), 'by': cause.value, 'ref': ref})
 
 

@@ -159,6 +159,10 @@ _KEY_FOR_FULL_PAYLOAD: dict[EventType, str | None] = {
     EventType.holder_protected: None,
     EventType.followup_promoted: None,
     EventType.followup_promotion_deferred: None,
+    EventType.rider_released: None,
+    EventType.rider_close_failed: None,
+    EventType.rider_closed: None,
+    EventType.rider_reconciled: None,
 }
 
 

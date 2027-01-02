@@ -1,7 +1,7 @@
-"""Follow-up hold events are recorded ledger rows, outside the reconciliation backlog (task 11406).
+"""Follow-up hold and rider events are recorded ledger rows, outside the reconciliation backlog (task 11406).
 
-Each ``models.reconciliation.LEDGER_EVENT_TYPES`` event restates a task's own followup_hold
-record, or refuses a write to a holder, so reconciliation has no work for it. ``EventBuffer.push`` stores it with status
+Each ``models.reconciliation.LEDGER_EVENT_TYPES`` event restates a task's own followup_hold or rider
+records, reports a sweep of them, or refuses a write to a holder, so reconciliation has no work for it. ``EventBuffer.push`` stores it with status
 ``recorded``: never counted, triggered on, drained or folded, read back by ``peek_recorded``
 and swept with drained rows by ``cleanup_drained``.
 """
@@ -46,6 +46,10 @@ _IS_LEDGER: dict[EventType, bool] = {
     EventType.holder_protected: True,  # the registered holder's twin of followup_holder_protected
     EventType.followup_promoted: True,
     EventType.followup_promotion_deferred: True,
+    EventType.rider_released: True,
+    EventType.rider_close_failed: True,
+    EventType.rider_closed: True,
+    EventType.rider_reconciled: True,
 }
 
 
@@ -100,7 +104,7 @@ def test_every_event_type_is_decided():
     assert set(_IS_LEDGER) == set(EventType)
 
 
-def test_the_ledger_types_are_the_followup_hold_events_and_the_holder_refusals():
+def test_the_ledger_types_are_the_hold_and_rider_events_and_the_holder_refusals():
     assert {event_type for event_type, ledger in _IS_LEDGER.items() if ledger} == LEDGER_EVENT_TYPES
 
 

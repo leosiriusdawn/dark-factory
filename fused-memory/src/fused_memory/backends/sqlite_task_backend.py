@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import dataclasses
 import functools
 import json
 import logging
@@ -25,6 +26,7 @@ from collections.abc import (
     Sequence,
 )
 from datetime import UTC, datetime
+from enum import Enum, auto
 from types import MappingProxyType
 from typing import Any, Final, cast, overload
 
@@ -92,6 +94,7 @@ from fused_memory.backends.metadata_lookup import (
     DEFAULT_LOOKUP_LIMIT,
     validate_metadata_lookup,
 )
+from fused_memory.backends.row_patch import RowPatch, RowPatchError
 from fused_memory.backends.task_backend_errors import (
     INVALID_TASK_ID,
     AppendUnsupportedFieldError,
@@ -211,7 +214,11 @@ _PROMPT_TITLE_MAX = 200
 # Sentinel distinguishing "leave the claimant column untouched" (default) from
 # "clear it to NULL" (explicit None). Module-level and private — never
 # compared across processes, only used as an in-process default marker.
-_UNSET = object()
+class _Unset(Enum):
+    UNSET = auto()
+
+
+_UNSET: Final = _Unset.UNSET
 
 # Store-level vocabulary floor (PRD task-status-authority C2, finding 6.4):
 # set_task_status/add_task reject any status outside this set instead of
@@ -249,7 +256,8 @@ class _StatusWriteNotPersisted(Exception):
     neither). Raised by the shared :meth:`SqliteTaskBackend._write_status_and_verify`
     tail and always caught by the public method that invoked it
     (``set_task_status`` / ``set_status_and_stamp_audit``) and mapped to
-    :meth:`to_error_dict`; never escapes to a caller.
+    :meth:`to_error_dict`, or by the row patch it belongs to and re-raised as
+    ``RowPatchError``; never escapes to a caller.
     """
 
     def __init__(self, task_id: str, requested_status: str, actual_status: str | None):
@@ -289,6 +297,15 @@ def task_timestamp_now() -> str:
     monotone-non-decreasing invariant cannot tolerate.
     """
     return format_task_timestamp(datetime.now(UTC))
+
+
+def _refuse_unknown_status(status: str) -> None:
+    if status not in _VALID_STATUSES:
+        raise TaskmasterError(
+            'TASKMASTER_TOOL_ERROR',
+            f'Invalid status {status!r}. Must be one of '
+            f'{sorted(s.value for s in _VALID_STATUSES)}.',
+        )
 
 
 def _parse_task_id(raw: str | int) -> int:
@@ -2900,8 +2917,8 @@ class SqliteTaskBackend:
         actor: ActorClass,
         reopen_reason: str | None,
         row_candidate_key: str | None,
-        claimant_run_id: str | None,
-        heartbeat_at: str | None,
+        claimant_run_id: str | _Unset | None,
+        heartbeat_at: str | _Unset | None,
         project_root: str,
         caller_name: str,
         write_desc: str,
@@ -3067,12 +3084,7 @@ class SqliteTaskBackend:
         await self.ensure_connected()
         tag = tag or DEFAULT_TAG
         tid = _parse_task_id(task_id)
-        if status not in _VALID_STATUSES:
-            raise TaskmasterError(
-                'TASKMASTER_TOOL_ERROR',
-                f'Invalid status {status!r}. Must be one of '
-                f'{sorted(s.value for s in _VALID_STATUSES)}.',
-            )
+        _refuse_unknown_status(status)
         try:
             async with self._write_unit(project_root) as conn:
                 cursor = await conn.execute(
@@ -3139,6 +3151,100 @@ class SqliteTaskBackend:
             }],
         }
 
+    async def _land_status_and_audit(
+        self,
+        conn: aiosqlite.Connection,
+        task_id: str,
+        status: str,
+        *,
+        project_root: str,
+        tag: str,
+        tid: int,
+        audit_fields: dict[str, Any],
+        clear_keys: frozenset[str],
+        actor: ActorClass,
+        reopen_reason: str | None = None,
+        claimant_run_id: str | _Unset | None = _UNSET,
+        heartbeat_at: str | _Unset | None = _UNSET,
+        pending_since_now: str | None = None,
+    ) -> tuple[str, str]:
+        """Land *status* and *audit_fields* on one row of the open write unit; its old and its read-back status.
+
+        The one body of an audit-carrying status write, shared by
+        :meth:`set_status_and_stamp_audit`, whose docstring is its contract, and
+        a :class:`RowPatch` that lands a status.
+        """
+        cursor = await conn.execute(
+            'SELECT status, metadata, candidate_key FROM tasks WHERE tag = ? AND id = ?',
+            (tag, tid),
+        )
+        row = await cursor.fetchone()
+        if row is None:
+            raise TaskmasterError(
+                'TASKMASTER_TOOL_ERROR',
+                f'No tasks found for ID(s): {task_id}',
+            )
+        old_status = row['status']
+        row_candidate_key = row['candidate_key']
+        # SANITIZE the caller's audit fields FIRST: composition order
+        # alone is not an authority check. The original comment here
+        # claimed that merging audit fields before stamping meant a
+        # caller passing `pending_since` inside `audit_fields` "cannot
+        # bypass the transition table" — MEASURED FALSE on an
+        # ANCHORLESS row, which persisted {"reopen_reason": "x",
+        # "pending_since": "2000-01-01T00:00:00.000Z"}. The merge
+        # injects the key FIRST, so the helper below then sees it as
+        # already present and returns "unchanged". The claim held only
+        # for a row that already had an anchor. Stripping here is what
+        # makes it true for every row.
+        sanitized_audit = strip_machine_authored_metadata(
+            audit_fields, project_root=project_root, tag=tag, task_id=tid,
+        )
+        new_metadata = _merge_metadata(
+            row['metadata'], json.dumps(sanitized_audit),
+            mode='merge',
+            project_root=project_root, tag=tag, task_id=tid,
+        )
+        # Wait anchor (task 3816, PRD §C1), composed audit-merge
+        # FIRST and anchor SECOND: the anchor is applied to the
+        # post-audit blob, so neither write can clobber the other,
+        # and the blob the helper reads now carries only
+        # machine-legitimate anchors. This writer already emits the
+        # metadata column, so a stamp substitutes the value rather
+        # than widening the UPDATE.
+        stamped = stamp_pending_since(
+            new_metadata,
+            old_status=old_status,
+            new_status=status,
+            now=pending_since_now or task_timestamp_now(),
+            project_root=project_root, tag=tag, task_id=tid,
+        )
+        if stamped is not None:
+            new_metadata = stamped
+        new_metadata = _metadata_without_keys(new_metadata, clear_keys)
+
+        set_columns = ['status = ?', 'metadata = ?', 'updated_at = ?']
+        set_values: list[Any] = [status, new_metadata, task_timestamp_now()]
+        persisted_status = await self._write_status_and_verify(
+            conn,
+            set_columns=set_columns,
+            set_values=set_values,
+            tag=tag,
+            tid=tid,
+            task_id=task_id,
+            status=status,
+            old_status=old_status,
+            actor=actor,
+            reopen_reason=reopen_reason,
+            row_candidate_key=row_candidate_key,
+            claimant_run_id=claimant_run_id,
+            heartbeat_at=heartbeat_at,
+            project_root=project_root,
+            caller_name='set_status_and_stamp_audit',
+            write_desc='status+metadata',
+        )
+        return old_status, persisted_status
+
     async def set_status_and_stamp_audit(
         self,
         task_id: str,
@@ -3153,6 +3259,7 @@ class SqliteTaskBackend:
         claimant_run_id: str | None = _UNSET,  # type: ignore[assignment]
         heartbeat_at: str | None = _UNSET,  # type: ignore[assignment]
         pending_since_now: str | None = None,
+        row_patches: Sequence[RowPatch] = (),
     ) -> SetTaskStatusResult | StatusWriteNotPersistedResult:
         """Atomically update ``status`` AND merge ``audit_fields`` into metadata.
 
@@ -3199,6 +3306,12 @@ class SqliteTaskBackend:
         :meth:`set_task_status` for why the interceptor's CSV branch passes
         one value for a whole batch.
 
+        ``row_patches`` land in the same unit, before this row, under the rules of
+        :meth:`apply_row_patches`; one of them may name this row. A patch that
+        cannot be applied raises :class:`RowPatchError` naming its own row, and a
+        failure of this row is reported exactly as it is without patches. Either
+        way no row is written.
+
         Declared on ``task_backend_protocol.py::PrivilegedAuditWriter``, not
         :class:`TaskBackendProtocol`, so other callers do not treat it as
         sanctioned public surface.
@@ -3208,85 +3321,23 @@ class SqliteTaskBackend:
                 f'set_status_and_stamp_audit cannot clear {sorted(unclearable)}; '
                 f'clearable keys are {sorted(_STATUS_CLEARABLE_KEYS)}'
             )
+        patches = _checked_row_patches(
+            row_patches, writer='set_status_and_stamp_audit', project_root=project_root,
+        )
         await self.ensure_connected()
         tag = tag or DEFAULT_TAG
         tid = _parse_task_id(task_id)
-        if status not in _VALID_STATUSES:
-            raise TaskmasterError(
-                'TASKMASTER_TOOL_ERROR',
-                f'Invalid status {status!r}. Must be one of '
-                f'{sorted(s.value for s in _VALID_STATUSES)}.',
-            )
+        _refuse_unknown_status(status)
         try:
             async with self._write_unit(project_root) as conn:
-                cursor = await conn.execute(
-                    'SELECT status, metadata, candidate_key FROM tasks WHERE tag = ? AND id = ?',
-                    (tag, tid),
-                )
-                row = await cursor.fetchone()
-                if row is None:
-                    raise TaskmasterError(
-                        'TASKMASTER_TOOL_ERROR',
-                        f'No tasks found for ID(s): {task_id}',
-                    )
-                old_status = row['status']
-                row_candidate_key = row['candidate_key']
-                # SANITIZE the caller's audit fields FIRST: composition order
-                # alone is not an authority check. The original comment here
-                # claimed that merging audit fields before stamping meant a
-                # caller passing `pending_since` inside `audit_fields` "cannot
-                # bypass the transition table" — MEASURED FALSE on an
-                # ANCHORLESS row, which persisted {"reopen_reason": "x",
-                # "pending_since": "2000-01-01T00:00:00.000Z"}. The merge
-                # injects the key FIRST, so the helper below then sees it as
-                # already present and returns "unchanged". The claim held only
-                # for a row that already had an anchor. Stripping here is what
-                # makes it true for every row.
-                sanitized_audit = strip_machine_authored_metadata(
-                    audit_fields, project_root=project_root, tag=tag, task_id=tid,
-                )
-                new_metadata = _merge_metadata(
-                    row['metadata'], json.dumps(sanitized_audit),
-                    mode='merge',
-                    project_root=project_root, tag=tag, task_id=tid,
-                )
-                # Wait anchor (task 3816, PRD §C1), composed audit-merge
-                # FIRST and anchor SECOND: the anchor is applied to the
-                # post-audit blob, so neither write can clobber the other,
-                # and the blob the helper reads now carries only
-                # machine-legitimate anchors. This writer already emits the
-                # metadata column, so a stamp substitutes the value rather
-                # than widening the UPDATE.
-                stamped = stamp_pending_since(
-                    new_metadata,
-                    old_status=old_status,
-                    new_status=status,
-                    now=pending_since_now or task_timestamp_now(),
-                    project_root=project_root, tag=tag, task_id=tid,
-                )
-                if stamped is not None:
-                    new_metadata = stamped
-                new_metadata = _metadata_without_keys(new_metadata, clear_keys)
-
-                set_columns = ['status = ?', 'metadata = ?', 'updated_at = ?']
-                set_values: list[Any] = [status, new_metadata, task_timestamp_now()]
-                persisted_status = await self._write_status_and_verify(
-                    conn,
-                    set_columns=set_columns,
-                    set_values=set_values,
-                    tag=tag,
-                    tid=tid,
-                    task_id=task_id,
-                    status=status,
-                    old_status=old_status,
-                    actor=actor,
-                    reopen_reason=reopen_reason,
-                    row_candidate_key=row_candidate_key,
-                    claimant_run_id=claimant_run_id,
-                    heartbeat_at=heartbeat_at,
-                    project_root=project_root,
-                    caller_name='set_status_and_stamp_audit',
-                    write_desc='status+metadata',
+                await self._apply_row_patches(conn, patches, project_root=project_root, tag=tag, actor=actor)
+                old_status, persisted_status = await self._land_status_and_audit(
+                    conn, task_id, status,
+                    project_root=project_root, tag=tag, tid=tid,
+                    audit_fields=audit_fields, clear_keys=clear_keys,
+                    actor=actor, reopen_reason=reopen_reason,
+                    claimant_run_id=claimant_run_id, heartbeat_at=heartbeat_at,
+                    pending_since_now=pending_since_now,
                 )
         except _StatusWriteNotPersisted as exc:
             return exc.to_error_dict()
@@ -3531,12 +3582,7 @@ class SqliteTaskBackend:
         refuse_pinned_priority(priority, task_id=None)
         await self.ensure_connected()
         tag = tag or DEFAULT_TAG
-        if status not in _VALID_STATUSES:
-            raise TaskmasterError(
-                'TASKMASTER_TOOL_ERROR',
-                f'Invalid status {status!r}. Must be one of '
-                f'{sorted(s.value for s in _VALID_STATUSES)}.',
-            )
+        _refuse_unknown_status(status)
 
         if not title and prompt:
             for line in prompt.splitlines():
@@ -4000,9 +4046,8 @@ class SqliteTaskBackend:
         """The metadata blob a caller write of *parsed* stores over *stored_raw*, past every in-transaction floor.
 
         The ONE home of update_task's in-transaction metadata floors and their
-        order, shared by :meth:`update_task` and
-        :meth:`drop_edges_with_metadata`, so a floor added here binds both
-        writers. *parsed* has passed :func:`_metadata_past_pre_connect_floors`;
+        order, shared by :meth:`update_task` and :meth:`_patch_row`, so a floor
+        added here binds every writer. *parsed* has passed :func:`_metadata_past_pre_connect_floors`;
         *mode* is the resolved metadata mode. Runs on the caller's open write
         unit, so a refusal rolls the whole write back.
         """
@@ -4058,62 +4103,111 @@ class SqliteTaskBackend:
         """See :meth:`TaskBackendProtocol.drop_edges_with_metadata`.
 
         Every payload passes update_task's pre-connect floors before the unit
-        opens (:func:`_metadata_past_pre_connect_floors`), and each row its
-        in-transaction floors inside it (:meth:`_metadata_past_write_floors`),
-        so a refusal anywhere in the batch rolls the whole unit back. A payload
-        carrying the retired ``files_to_modify`` is refused as retired
-        (:func:`shared.declared_files.refuse_retired_files_key`), and one
-        carrying ``files`` is refused rather than re-keyed: this writer does
-        not recompute ``candidate_key`` (:func:`_candidate_key_of`).
+        opens (:func:`_checked_row_patches`), and each row its in-transaction
+        floors inside it (:meth:`_metadata_past_write_floors`), so a refusal
+        anywhere in the batch rolls the whole unit back.
         """
         if not drops:
             return {}
         tag = tag or DEFAULT_TAG
-        payloads: list[dict] = []
-        seen: set[int] = set()
-        for drop in drops:
-            if drop.task_id in seen:
-                raise ValueError(
-                    f'drop_edges_with_metadata: task {drop.task_id} is named twice in one batch',
-                )
-            seen.add(drop.task_id)
-            refuse_retired_files_key(drop.metadata)
-            payload = dict(drop.metadata)
-            if DECLARED_FILES_KEY in payload:
-                raise ValueError(
-                    f'drop_edges_with_metadata: the payload for task {drop.task_id} carries '
-                    f'{[DECLARED_FILES_KEY]}, which candidate_key derives from',
-                )
-            payloads.append(_metadata_past_pre_connect_floors(
-                payload, str(drop.task_id), project_root=project_root, replace=False,
-            ))
-
+        patches = _checked_row_patches(
+            [
+                RowPatch(drop.task_id, metadata=drop.metadata, drop_edges=frozenset({drop.depends_on}))
+                for drop in drops
+            ],
+            writer='drop_edges_with_metadata', project_root=project_root,
+        )
         await self.ensure_connected()
         async with self._write_unit(project_root) as conn:
-            for drop, payload in zip(drops, payloads, strict=True):
-                cursor = await conn.execute(
-                    'SELECT metadata FROM tasks WHERE tag = ? AND id = ?', (tag, drop.task_id),
-                )
-                row = await cursor.fetchone()
-                if row is None:
-                    raise TaskNotFoundError(str(drop.task_id), tag=tag)
-                new_metadata = await self._metadata_past_write_floors(
-                    row['metadata'], payload, 'merge',
-                    project_root=project_root, tag=tag, task_id=drop.task_id,
-                    task_ref=str(drop.task_id),
-                )
-                await conn.execute(
-                    'UPDATE tasks SET metadata = ?, updated_at = ? WHERE tag = ? AND id = ?',
-                    (new_metadata, task_timestamp_now(), tag, drop.task_id),
-                )
-                await conn.execute(
-                    'DELETE FROM dependencies WHERE tag = ? AND task_id = ? AND depends_on = ?',
-                    (tag, drop.task_id, drop.depends_on),
-                )
+            for patch in patches:
+                await self._patch_row(conn, patch, project_root=project_root, tag=tag)
             remaining = await _fetch_dependencies(
                 conn.execute_fetchall, tag, [drop.task_id for drop in drops],
             )
         return {drop.task_id: remaining.get(drop.task_id, []) for drop in drops}
+
+    async def apply_row_patches(
+        self,
+        project_root: str,
+        patches: Sequence[RowPatch],
+        *,
+        actor: ActorClass,
+        tag: str | None = None,
+    ) -> None:
+        """Write every one of *patches* in ONE write unit, in order: all of them land, or none does.
+
+        Each patch passes the checks and floors of :meth:`drop_edges_with_metadata`,
+        and one landing a status the transition verdict for *actor* and the
+        read-back of :meth:`set_status_and_stamp_audit`. A patch refused by any of
+        them, or by the store, raises :class:`RowPatchError` naming its row.
+        ``details`` is written as given: it is generated text over the stored text,
+        so the leaked-markup refusal, which judges a caller's arguments, does not
+        apply. ``clear_keys`` may name no key another writer owns.
+
+        A malformed batch (a row named twice, a key no patch may touch) raises
+        ``ValueError`` before the unit opens.
+
+        Declared on ``task_backend_protocol.py::PrivilegedAuditWriter``, not
+        :class:`TaskBackendProtocol`: it lands statuses past the interceptor's gates.
+        """
+        checked = _checked_row_patches(patches, writer='apply_row_patches', project_root=project_root)
+        if not checked:
+            return
+        await self.ensure_connected()
+        async with self._write_unit(project_root) as conn:
+            await self._apply_row_patches(
+                conn, checked, project_root=project_root, tag=tag or DEFAULT_TAG, actor=actor,
+            )
+
+    async def _apply_row_patches(
+        self,
+        conn: aiosqlite.Connection,
+        patches: Sequence[RowPatch],
+        *,
+        project_root: str,
+        tag: str,
+        actor: ActorClass,
+    ) -> None:
+        """Apply checked *patches* on the open write unit; the first that fails raises :class:`RowPatchError`."""
+        for patch in patches:
+            try:
+                await self._patch_row(conn, patch, project_root=project_root, tag=tag)
+                if patch.status is not None:
+                    await self._land_status_and_audit(
+                        conn, str(patch.task_id), patch.status,
+                        project_root=project_root, tag=tag, tid=patch.task_id,
+                        audit_fields=dict(patch.audit_fields), clear_keys=frozenset(), actor=actor,
+                    )
+            except Exception as exc:
+                raise RowPatchError(patch.task_id, exc) from exc
+
+    async def _patch_row(
+        self, conn: aiosqlite.Connection, patch: RowPatch, *, project_root: str, tag: str,
+    ) -> None:
+        """Write everything of a checked *patch* but its status, on the open write unit."""
+        cursor = await conn.execute(
+            'SELECT metadata FROM tasks WHERE tag = ? AND id = ?', (tag, patch.task_id),
+        )
+        row = await cursor.fetchone()
+        if row is None:
+            raise TaskNotFoundError(str(patch.task_id), tag=tag)
+        merged = await self._metadata_past_write_floors(
+            row['metadata'], dict(patch.metadata), 'merge',
+            project_root=project_root, tag=tag, task_id=patch.task_id, task_ref=str(patch.task_id),
+        )
+        set_columns = ['metadata = ?', 'updated_at = ?']
+        set_values: list[Any] = [_metadata_without_keys(merged, patch.clear_keys), task_timestamp_now()]
+        if patch.details is not None:
+            set_columns.append('details = ?')
+            set_values.append(patch.details)
+        await conn.execute(
+            f'UPDATE tasks SET {", ".join(set_columns)} WHERE tag = ? AND id = ?',
+            [*set_values, tag, patch.task_id],
+        )
+        await conn.executemany(
+            'DELETE FROM dependencies WHERE tag = ? AND task_id = ? AND depends_on = ?',
+            [(tag, patch.task_id, depends_on) for depends_on in sorted(patch.drop_edges)],
+        )
 
     async def apply_defect_events(
         self,
@@ -4852,7 +4946,7 @@ def _metadata_past_pre_connect_floors(
     """A caller metadata payload past update_task's pre-connect floors, in order.
 
     The ONE home of those floors, shared by ``SqliteTaskBackend.update_task``
-    and ``SqliteTaskBackend.drop_edges_with_metadata``: outside *replace* a
+    and :func:`_checked_row_patches`: outside *replace* a
     passthrough-only key is refused (under replace it is judged against the
     stored row in-transaction, :func:`_assert_passthrough_only_keys`), then
     every machine-authored key is stripped
@@ -4983,6 +5077,47 @@ STATUS_OWNED_METADATA_KEYS: frozenset[str] = frozenset(_STATUS_OWNED_REFUSALS)
 
 _STATUS_CLEARABLE_KEYS: frozenset[str] = STATUS_OWNED_METADATA_KEYS | GATE_EPISODE_STAMP_KEYS
 """Keys a status exit may clear: every status-owned key, plus the gate episode stamps."""
+
+
+_PATCH_UNCLEARABLE_KEYS: frozenset[str] = (
+    STATUS_OWNED_METADATA_KEYS | PASSTHROUGH_ONLY_METADATA_KEYS | _MACHINE_AUTHORED_METADATA_KEYS
+    | {DECLARED_FILES_KEY}
+)
+"""Keys no :class:`RowPatch` may remove: each belongs to another writer, and ``candidate_key`` derives from ``files``."""
+
+
+def _checked_row_patches(
+    patches: Sequence[RowPatch], *, writer: str, project_root: str,
+) -> list[RowPatch]:
+    """*patches* past every check made before a write unit opens, their metadata sanitised; *writer* names the caller.
+
+    A payload carrying the retired ``files_to_modify`` is refused as retired
+    (:func:`shared.declared_files.refuse_retired_files_key`), and one carrying
+    ``files`` is refused rather than re-keyed: no patch recomputes
+    ``candidate_key`` (:func:`_candidate_key_of`).
+    """
+    checked: list[RowPatch] = []
+    seen: set[int] = set()
+    for patch in patches:
+        if patch.task_id in seen:
+            raise ValueError(f'{writer}: task {patch.task_id} is named twice in one batch')
+        seen.add(patch.task_id)
+        refuse_retired_files_key(patch.metadata)
+        if DECLARED_FILES_KEY in patch.metadata:
+            raise ValueError(
+                f'{writer}: the payload for task {patch.task_id} carries '
+                f'{[DECLARED_FILES_KEY]}, which candidate_key derives from',
+            )
+        if unclearable := patch.clear_keys & _PATCH_UNCLEARABLE_KEYS:
+            raise ValueError(
+                f'{writer}: the patch of task {patch.task_id} may not clear {sorted(unclearable)}',
+            )
+        if patch.status is not None:
+            _refuse_unknown_status(patch.status)
+        checked.append(dataclasses.replace(patch, metadata=_metadata_past_pre_connect_floors(
+            dict(patch.metadata), str(patch.task_id), project_root=project_root, replace=False,
+        )))
+    return checked
 
 
 def _key_slice(blob: dict | None, key: str) -> object:

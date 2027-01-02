@@ -53,6 +53,7 @@ from shared.cancel_dispositions import (
 )
 from shared.followup_hold_records import FOLLOWUP_HOLD_METADATA_KEY
 from shared.mcp_envelope import write_failure_reason
+from shared.rider_ledger import RIDER_OF_METADATA_KEY
 from shared.task_metadata_wire import MetadataMode
 from shared.task_statuses import ACTIVE, TERMINAL, TaskStatus
 
@@ -158,13 +159,15 @@ def _same_disposition(
 @dataclass(frozen=True)
 class Relative:
     """A task related to the parent, of any status, and where it lives; ``held`` when it is
-    parked behind the parent as the parent's held follow-up."""
+    parked behind the parent as the parent's held follow-up, ``carried`` when it is a rider
+    the parent carries (rider_carry.py)."""
 
     key: ChildKey
     relation: ChildRelation
     status: str | None
     project_root: str
     held: bool = False
+    carried: bool = False
 
     @property
     def task_id(self) -> int:
@@ -209,8 +212,8 @@ class Family:
 
     @property
     def to_disposition(self) -> tuple[Relative, ...]:
-        """PRD §4.3's L."""
-        return tuple(relative for relative in self.live if not relative.held)
+        """PRD §4.3's L: the live relatives the parent's own transition does not settle."""
+        return tuple(relative for relative in self.live if not (relative.held or relative.carried))
 
     def task_is_live(self, task: int) -> bool:
         """A local task's liveness from the store, relative or only stamped (PRD §4.3's V)."""
@@ -365,7 +368,7 @@ async def enumerate_family(
     parent: Mapping[str, Any] | None = None,
 ) -> Family:
     """The parent's relatives of every status, read fresh from the store, a holder's held
-    follow-ups marked held; without read_live_children the family cannot say which tasks
+    follow-ups marked held and a host's riders carried; without read_live_children the family cannot say which tasks
     have live children. *parent* is the parent's row when the caller has just read it."""
     project_id = resolve_project_id(project_root)
     spawned = await _spawned_from(reader, project_root, parent_id, tag)
@@ -378,6 +381,10 @@ async def enumerate_family(
     }
     dependents = {task for task, deps in depends_on.items() if parent_id in deps}
     held = await _held_behind(reader, project_root, parent_id, tag, parent)
+    carried = {
+        row['task_id']
+        for row in await find_all(reader, project_root, RIDER_OF_METADATA_KEY, parent_id, tag=tag)
+    }
     local = tuple(
         Relative(
             key=task,
@@ -385,6 +392,7 @@ async def enumerate_family(
             status=statuses.get(task, spawned.get(task)),
             project_root=project_root,
             held=task in held,
+            carried=task in carried,
         )
         for task in sorted(set(spawned) | dependents)
         if task != parent_id
@@ -635,17 +643,18 @@ def _target_status(family: Family) -> dict[int, TaskStatus | None]:
 
 
 def _defaulted_keep(family: Family, request: CancelRequest) -> set[ChildKey]:
+    """The live children kept unless the request says otherwise: the named superseders, and the
+    riders the parent carries, which its own cancel releases."""
     to_disposition = {relative.key for relative in family.to_disposition}
-    return {
-        task for task in request.superseded_by
-        if task in to_disposition and task not in request.children
-    }
+    riders = {relative.key for relative in family.live if relative.carried}
+    superseders = {task for task in request.superseded_by if task in to_disposition}
+    return (superseders | (riders - request.co_cancelled)) - request.children.keys()
 
 
 def _uncovered(
     family: Family, request: CancelRequest, dispositioned: Collection[ChildKey],
 ) -> tuple[set[ChildKey], set[ChildKey]]:
-    """The live children nothing covers, and the named superseders defaulted to keep."""
+    """The live children nothing covers, and those defaulted to keep."""
     to_disposition = {relative.key for relative in family.to_disposition}
     defaulted_keep = _defaulted_keep(family, request)
     uncovered = to_disposition - set(dispositioned) - defaulted_keep - request.co_cancelled
@@ -1274,7 +1283,7 @@ class CancelChildrenGate:
             executed=executed,
             defaulted_keep=verdict.defaulted_keep,
             already_terminal=verdict.already_terminal,
-            reports_children=bool(family.to_disposition) or request.names_children,
+            reports_children=bool(family.to_disposition or verdict.defaulted_keep) or request.names_children,
         )
         result = await transition(plan)
         if write_failure_reason(result) is not None:

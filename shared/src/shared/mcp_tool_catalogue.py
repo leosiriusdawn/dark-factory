@@ -68,15 +68,15 @@ FUSED_MEMORY_TOOLS: tuple[str, ...] = (
     'list_tickets', 'lookup_defect_ref', 'merge_entities', 'propose_consolidation',
     'reassign_edge', 'rebuild_candidate_key_index', 'rebuild_entity_summaries',
     'record_defect_outcome', 'redact_episode_content', 'refile_task',
-    'refile_task_preview', 'refresh_entity_summary',
+    'refile_task_preview', 'refresh_entity_summary', 'release_rider',
     'reload_config', 'remove_dependency', 'remove_task', 'rename_entity',
     'reorder_pin_queue', 'replay_dead_letters', 'replay_event_dead_letters',
     'replay_to_graphiti', 'request_park_eviction', 'resolve_ticket',
     'resync_capability_manifests', 'scan_memory_content', 'search', 'search_tasks',
     'set_entity_summary', 'set_task_claimant', 'set_task_priority_override',
-    'set_task_status', 'split_entity', 'stamp_legacy_cancel_reason', 'submit_task',
-    'trigger_reconciliation', 'unhalt_reconciliation', 'update_edge',
-    'update_memory', 'update_task',
+    'set_task_status', 'split_entity', 'stamp_legacy_cancel_reason',
+    'stamp_rider_deliverability', 'submit_task', 'trigger_reconciliation',
+    'unhalt_reconciliation', 'update_edge', 'update_memory', 'update_task',
 )
 
 # escalation.server.create_server's tools plus the operator tools the harness
@@ -106,7 +106,8 @@ _WORKFLOW_ONLY = (
     ' (plans/defect-tests-prd.md decision 7)'
 )
 _RIDER_RECORDS = (
-    'rider records, written only by the orchestrator workflow, never by a dispatched session'
+    'rider records, written by the orchestrator workflow, and by an operator through release_rider,'
+    ' never by a dispatched session'
     ' (plans/followup-riders-prd.md decision 7)'
 )
 _UNCALLED = (
@@ -163,7 +164,9 @@ OPERATOR_ONLY: Mapping[str, str] = MappingProxyType({
         'claim_warm_worktree', 'get_warm_lane_status', 'release_warm_worktree',
     )),
     **_reasons(_FM, _WORKFLOW_ONLY, ('record_defect_outcome',)),
-    **_reasons(_FM, _RIDER_RECORDS, ('apply_rider_verdicts',)),
+    **_reasons(_FM, _RIDER_RECORDS, (
+        'apply_rider_verdicts', 'release_rider', 'stamp_rider_deliverability',
+    )),
     **_reasons(_FM, _UNCALLED, (
         'cancel_ticket', 'commit_planning', 'find_tasks_by_landed_files',
         'get_cancel_children', 'get_external_statuses', 'get_status_counts',

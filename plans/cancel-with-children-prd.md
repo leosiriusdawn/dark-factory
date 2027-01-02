@@ -129,7 +129,10 @@ is `keep` plus the canceller's own `update_task` edit; done-on-main is the cance
 child `done` (`done_provenance.kind=found_on_main`) BEFORE the cancel, after which it is terminal and
 not listed. No `defer` action (D4). Seam with the follow-up hold: a `repoint` or `fold` of a held
 child moves only its parent edge and leaves its follow-up holder edge, and `keep` leaves it held
-(plans/follow-up-filing-shape-prd.md §5).
+(plans/follow-up-filing-shape-prd.md §5). Seam with follow-up riders: a rider the cancelled host
+carries (`metadata.rider_of`) needs no disposition and is not in `get_cancel_children`; it defaults to
+`keep`, is reported in `defaulted_keep`, and the host's own cancel releases it
+(plans/followup-riders-prd.md §3 decision 10).
 
 `superseded_by`: list of ≥1 distinct ints; each exists in the project, is not the parent, is not
 `cancelled` (any other status is legal: a `done` superseder is the found-on-main case).

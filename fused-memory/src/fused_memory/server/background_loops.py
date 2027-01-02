@@ -592,6 +592,33 @@ def start_followup_repromote_sweep(
     return asyncio.create_task(sweep_real_roots(), name='followup_repromote_sweep')
 
 
+def start_rider_carry_sweep(
+    config: FusedMemoryConfig,
+    reconcile: Callable[[str], Awaitable[object]],
+    project_roots: Iterable[str],
+    *,
+    sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
+) -> asyncio.Task[None]:
+    """Spawn the sweep that ends carries their host can no longer deliver, and RETURN its handle for teardown.
+
+    *reconcile* is one project's pass, ``rider_carry.py::reconcile_carries``; the first runs at once.
+    """
+    interval_secs = config.riders.carry_sweep_interval_secs
+    roots = tuple(project_roots)
+
+    async def sweep_real_roots() -> None:
+        real_roots = await _real_project_roots(roots, label='Rider carry sweep')
+        logger.info(
+            '  Rider carry sweep: at startup, then every %.0fs, %d project root(s)', interval_secs, len(real_roots),
+        )
+        await run_per_root_sweep(
+            reconcile, real_roots,
+            interval_secs=interval_secs, log=logger, failure_label='rider_carry_sweep_failed', sleep=sleep,
+        )
+
+    return asyncio.create_task(sweep_real_roots(), name='rider_carry_sweep')
+
+
 def start_manifest_resync_sweep(
     config: FusedMemoryConfig,
     task_interceptor: ResyncTaskStore,

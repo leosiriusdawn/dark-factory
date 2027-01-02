@@ -1,7 +1,8 @@
 """``metadata.rider_of`` and ``metadata.rider_ledger`` are refused from any caller (plans/followup-riders-prd.md §4.6 row 18).
 
 Each row drives the public MCP tools against a real SQLite store, ticket store and interceptor.
-Their one writer, ``rider_carry.py``, writes through the backend, below these guards.
+Their one writer, ``rider_carry.py``, writes through the backend, below these guards. So does the
+curator's combine, which therefore refuses a carried rider as its target.
 """
 
 from __future__ import annotations
@@ -10,10 +11,16 @@ import json
 from typing import Any
 
 import pytest
-from _submit_stack import Stack
+from _curator_helpers import combine_audit_records
+from _rider_carry_fixtures import RiderWorld
+from _rider_carry_fixtures import world as world
+from _submit_stack import CuratorScript, Stack
 from _submit_stack import curator_creates as curator_creates
+from _submit_stack import curator_script as curator_script
 from _submit_stack import passthrough_main_checkout as passthrough_main_checkout
 from _submit_stack import stack as stack
+
+from fused_memory.middleware.curator_types import CuratorDecision, RewrittenTask
 
 pytestmark = pytest.mark.medium
 
@@ -140,3 +147,43 @@ async def test_an_update_naming_neither_key_is_accepted(stack: Stack, mode: str)
     after = await stack.metadata(task_id)
     assert after['x_note'] == 'silent'
     assert (after['rider_of'], after['rider_ledger']) == (_HOST, _STORED['rider_ledger'])
+
+
+@pytest.mark.asyncio
+async def test_a_combine_aimed_at_a_carried_rider_creates_its_candidate_instead(
+    world: RiderWorld, curator_script: CuratorScript,
+) -> None:
+    _, rider = await world.carried('Tidy a')
+    before = await world.row(rider)
+    curator_script.decisions.append(CuratorDecision(
+        action='combine', target_id=str(rider), target_fingerprint='Tidy a', justification='the same helper',
+        rewritten_task=RewrittenTask(
+            title='Tidy a and b', description='Both.', details='- a\n- b', files=['src/tidy_a.py'], priority='low',
+        ),
+    ))
+
+    created = await world.file_rider('Tidy b')
+
+    assert created != rider
+    assert (await world.row(created))['title'] == 'Tidy b'
+    assert await world.row(rider) == before
+    [audit] = combine_audit_records()
+    assert audit['refused_reason'] == 'target_is_carried'
+
+
+@pytest.mark.asyncio
+async def test_a_combine_target_with_no_metadata_is_no_rider(world: RiderWorld, curator_script: CuratorScript) -> None:
+    created = await world.stack.backend.add_task(project_root=world.root, title='Bare')
+    target = str(created['id'])
+    curator_script.decisions.append(CuratorDecision(
+        action='combine', target_id=target, target_fingerprint='Bare', justification='the same helper',
+        rewritten_task=RewrittenTask(
+            title='Bare and b', description='Both.', details='- a\n- b', files=['src/bare.py'], priority='low',
+        ),
+    ))
+
+    _, resolved = await world.stack.submit(
+        title='Tidy b', description='One observation.', priority='medium', metadata={'files': ['src/bare.py']},
+    )
+
+    assert (resolved['status'], resolved['task_id']) == ('combined', target)

@@ -40,6 +40,7 @@ from orchestrator.config import GitConfig, OrchestratorConfig
 from orchestrator.delivered_checks import DeliveredChecksBlock
 from orchestrator.event_store import EventStore, EventType
 from orchestrator.git_ops import GitOps
+from orchestrator.riders import RiderCarriesUnsettled
 from orchestrator.task_priority import TaskPriority, TaskPriorityLookup
 from orchestrator.workflow import TaskWorkflow, WorkflowOutcome
 from orchestrator.workflow_types import WorkflowState
@@ -247,6 +248,23 @@ class TestReadyToMergeHappyPath:
         assert req.branch.bare_id == _TASK_ID
         assert req.snapshot_tip == _TIP
         assert req.pre_rebased is False
+
+    @pytest.mark.defect('review:8440:e6b48dbdb260')
+    async def test_unconfirmed_rider_carries_keep_the_branch_out_of_the_queue(self, tmp_path: Path):
+        f = _make(tmp_path=tmp_path)
+        f.artifacts.write_plan({'_riders': [
+            {
+                'rider_id': 7, 'verdict': 'accept', 'step_ids': ['s1'], 'authority': 'architect',
+                'reason': '', 'note': '', 'added_files': [], 'merged_keys': [],
+            },
+        ]})
+        f.scheduler.dispatch_tool = AsyncMock(side_effect=ConnectionError('unreachable'))
+
+        with pytest.raises(RiderCarriesUnsettled):
+            await _report(f, _TIP)
+
+        assert f.merge_queue.empty()
+        assert f.marker_stamps() == []
 
     async def test_tags_the_merge_queued_event_source(self, tmp_path: Path):
         """``source='architect-desync'`` keeps this submit distinguishable from

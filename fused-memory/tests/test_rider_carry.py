@@ -337,6 +337,7 @@ class TestOfferArm:
             ledger = metadata['rider_ledger']
             assert (ledger['offers'], ledger['declines'], ledger['merged_keys']) == (1, 0, ['r0'])
             assert datetime.fromisoformat(ledger['carried_at']).utcoffset() is not None
+            assert 'waited_on_host' not in ledger
 
             stored = await world.row(host)
             assert await _item_keys(world, host) == ['r0']
@@ -462,7 +463,9 @@ class TestOfferArm:
 
             assert result.outcomes[0].applied is RiderApplied.CARRIED
             assert sorted(dependency_ids(await world.row(r1))) == sorted([str(holder), str(host)])
-            assert (await _metadata(world, r1))['rider_of'] == host
+            metadata = await _metadata(world, r1)
+            assert metadata['rider_of'] == host
+            assert metadata['rider_ledger']['waited_on_host'] is True
 
     async def test_an_unanswered_offer_writes_nothing(self, tmp_path: Path) -> None:
         async with sweep_world(tmp_path) as world:

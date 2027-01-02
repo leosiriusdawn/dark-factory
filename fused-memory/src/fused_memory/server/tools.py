@@ -30,7 +30,7 @@ from shared.mcp_envelope import error_envelope, wire_error_type
 from shared.pin_vocab import PinActor
 from shared.project_layout import park_eviction_requests_db, scheduler_overrides_db
 from shared.pure_gate_provenance import PURE_GATE_FROM_KEY
-from shared.rider_ledger import OfferedRider, RiderMode
+from shared.rider_ledger import CALLER_RELEASE_REASONS, OfferedRider, RiderMode, RiderReleaseReason
 from shared.scheduler_overrides import (
     OverrideStore,
     OverrideValidationError,
@@ -1184,6 +1184,13 @@ def _parse_rider_offers(offers: object) -> list[OfferedRider]:
     other shape, which the tool's ``mcp_tool_errors`` turns into an ``{error, error_type}`` reply.
     """
     return _RIDER_OFFERS.validate_python(json.loads(offers) if isinstance(offers, str) else offers)
+
+
+def _parse_release_reason(reason: str) -> RiderReleaseReason:
+    """A ``release_rider`` reason; raises ``ValueError`` on one no caller may give."""
+    if reason not in CALLER_RELEASE_REASONS:
+        raise ValueError(f'reason {reason!r} is not one of {sorted(CALLER_RELEASE_REASONS)}')
+    return RiderReleaseReason(reason)
 
 
 # Cap on the un-paginated full-population get_statuses response (task 3064).
@@ -10544,6 +10551,63 @@ def create_mcp_server(
             host_id=host_id,
             offers=_parse_rider_offers(offers),
             mode=RiderMode(mode),
+        )
+        return result.model_dump(mode='json')
+
+    @mcp.tool()
+    @mcp_tool_errors()
+    async def release_rider(
+        project_root: ProjectRoot,
+        host_id: int,
+        rider_id: int,
+        reason: str = RiderReleaseReason.HUMAN.value,
+    ) -> dict[str, Any]:
+        """Take a carried rider off its host and put it back in the held pool (plans/followup-riders-prd.md §4.5).
+
+        The operator's manual unfold, and the orchestrator harness's own release. host_id names the
+        host the caller believes carries the rider: when the store disagrees, nothing is written.
+        Otherwise the rider loses rider_of and the carry's edge, the host loses the rider's items and
+        its line in the Riders: block, and a promotion the carry deferred is applied. The rider's
+        status is not changed.
+
+        Args:
+        - project_root: absolute path of the project root. host_id, rider_id: the two tasks.
+        - reason: 'human' (default), 'steps_undone', 'step_removed', 'file_dropped' or
+          'records_lost'; any other is an {error, error_type} reply.
+
+        Reply: {host_id, rider_id, released, host}. host is the host row as it now stands, with its
+        text fingerprints before and after, or null when there is no such task.
+        """
+        _normalized = await asyncio.to_thread(_normalize_project_root, project_root)
+        if isinstance(_normalized, dict):
+            return _normalized
+        result = await task_interceptor.release_rider(
+            _normalized, host_id=host_id, rider_id=rider_id, reason=_parse_release_reason(reason),
+        )
+        return result.model_dump(mode='json')
+
+    @mcp.tool()
+    @mcp_tool_errors()
+    async def stamp_rider_deliverability(
+        project_root: ProjectRoot, host_id: int, rider_id: int, deliverable: bool,
+    ) -> dict[str, Any]:
+        """Record whether a host has done all of a carried rider's steps (plans/followup-riders-prd.md §4.5).
+
+        The orchestrator harness is the one caller. A rider stamped deliverable is closed with its
+        host when the host lands; one without the stamp is released.
+
+        Args:
+        - project_root: absolute path of the project root. host_id, rider_id: the two tasks.
+        - deliverable: true to stamp, false to withdraw the stamp.
+
+        Reply: {host_id, rider_id, stamped}. stamped is false, with nothing written, when host_id
+        does not carry the rider.
+        """
+        _normalized = await asyncio.to_thread(_normalize_project_root, project_root)
+        if isinstance(_normalized, dict):
+            return _normalized
+        result = await task_interceptor.stamp_rider_deliverability(
+            _normalized, host_id=host_id, rider_id=rider_id, deliverable=deliverable,
         )
         return result.model_dump(mode='json')
 
