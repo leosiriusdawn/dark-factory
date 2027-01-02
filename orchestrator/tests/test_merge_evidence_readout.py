@@ -12,7 +12,7 @@ import dataclasses
 import sqlite3
 import uuid
 from collections import Counter, defaultdict
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from contextlib import closing
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -99,12 +99,19 @@ NO_ROWS_KIND_BY_SECTION = {
     'verify time torn down behind a red batch, by batch size': 'merge_verify_cancelled',
     'builds cut short': 'chain_build',
     'queue depth by day': 'merge_heartbeat',
-    'queue wait by day': 'merge_finalized',
+    'queued to first verify, by day of landing': 'merge_finalized',
+    'queued to landed, by day of landing': 'merge_finalized',
     'verifies that passed over a known red': 'over_known_red merge_verify',
     'known-red releases, by source and by release count': 'merge_main_red_release',
     'leaks by class': 'classified merge_schedule_leak',
     'landed requests named as a causing landing': 'cause_task_id merge_schedule_leak',
 }
+
+#: The batch evidence's sections that open with their counting rule.
+COUNTED_SECTIONS = frozenset({
+    'queued to first verify, by day of landing',
+    'queued to landed, by day of landing',
+})
 
 #: The lineage shadow's sections (task 13293), after the batch evidence's; each opens with its counting rule.
 LINEAGE_SECTIONS = (
@@ -145,18 +152,18 @@ def no_rows_line(kind: str) -> str:
 
 
 def counted(lines: list[str]) -> list[str]:
-    """A lineage section's lines under its counting rule, which must open it."""
+    """A section's lines under its counting rule, which must open it."""
     assert lines and lines[0].startswith(COUNTING_PREFIX), lines
     return lines[1:]
 
 
 def assert_no_rows_report(out: str) -> None:
-    """Every section of *out* prints its no-rows line; a lineage section's sits under its counting rule."""
+    """Every section of *out* prints its no-rows line, under its counting rule where it has one."""
     found = sections(out)
     assert list(found) == [*NO_ROWS_KIND_BY_SECTION, *LINEAGE_SECTIONS]
-    assert {title: found[title] for title in NO_ROWS_KIND_BY_SECTION} == {
-        title: [no_rows_line(kind)] for title, kind in NO_ROWS_KIND_BY_SECTION.items()
-    }
+    assert {
+        title: counted(found[title]) if title in COUNTED_SECTIONS else found[title] for title in NO_ROWS_KIND_BY_SECTION
+    } == {title: [no_rows_line(kind)] for title, kind in NO_ROWS_KIND_BY_SECTION.items()}
     assert {title: counted(found[title]) for title in LINEAGE_SECTIONS} == {
         title: [no_rows_line('merge_lineage_shadow')] for title in LINEAGE_SECTIONS
     }
@@ -199,8 +206,12 @@ async def scene_rows(db: Path, event_type: EventType, now: datetime, days: int =
     return await asyncio.to_thread(read)
 
 
+def stamp(row: Row) -> datetime:
+    return datetime.fromisoformat(row['timestamp']).astimezone(UTC)
+
+
 def day_of(row: Row) -> str:
-    return datetime.fromisoformat(row['timestamp']).astimezone(UTC).date().isoformat()
+    return stamp(row).date().isoformat()
 
 
 def per_day(rows: list[Row], keep: Callable[[dict[str, Any]], bool] = lambda data: True) -> Counter[str]:
@@ -341,9 +352,34 @@ def per_landing(verifies: int, landings: int) -> str:
     return f'{verifies / landings:.2f}' if landings else '-'
 
 
-def utc_day_bounds(day: str) -> tuple[datetime, datetime]:
-    lo = datetime.fromisoformat(day).replace(tzinfo=UTC)
-    return lo, lo + timedelta(days=1)
+def landing_waits(queued: list[Row], verifies: list[Row], finalized: list[Row]) -> list[tuple[str, float, float]]:
+    """Each landing's UTC day, and its minutes from its first queue row to its first verify's start and to the landing."""
+    def minutes_from_queued(request_id: str, until: datetime) -> float:
+        first = min(stamp(row) for row in queued if row['data']['request_id'] == request_id)
+        return (until - first).total_seconds() / 60
+
+    def first_verify_start(request_id: str) -> datetime:
+        return min(
+            stamp(row) - timedelta(milliseconds=row['data']['duration_ms'])
+            for row in verifies if request_id in row['data']['chain_request_ids']
+        )
+
+    landed = [(row, row['data']['request_id']) for row in finalized if row['data']['state'] == 'done']
+    return [
+        (day_of(row), minutes_from_queued(rid, first_verify_start(rid)), minutes_from_queued(rid, stamp(row)))
+        for row, rid in landed
+    ]
+
+
+def by_day(waits: list[tuple[str, float, float]]) -> list[tuple[str, list[tuple[float, float]]]]:
+    days: dict[str, list[tuple[float, float]]] = defaultdict(list)
+    for day, first, landed in waits:
+        days[day].append((first, landed))
+    return sorted(days.items())
+
+
+def minutes_line(values: Iterable[float]) -> str:
+    return readout.series_line(list(values), 'min').strip()
 
 
 @pytest.mark.asyncio
@@ -407,20 +443,18 @@ class TestAScannedRedBatch:
             for day, rows in sorted(rows_by_day(heartbeats).items())
         ]
 
-        queued, dequeued, verify_rows, finalized = [
-            await scene_rows(db, event_type, now) for event_type in (
-                EventType.merge_queued, EventType.merge_dequeued, EventType.merge_verify, EventType.merge_finalized,
-            )
+        queued, verify_rows = [
+            await scene_rows(db, event_type, now) for event_type in (EventType.merge_queued, EventType.merge_verify)
         ]
-        leads = {
-            day: mlt.compute_lead_time(queued, dequeued, verify_rows, rows, *utc_day_bounds(day))
-            for day, rows in sorted(rows_by_day(finalized).items())
-        }
-        matched = sum(lead['matched'] for lead in leads.values())
-        assert matched == sum(1 for row in finalized if row['data']['state'] == 'done')
-        assert 0 < sum(lead['wait']['n'] for lead in leads.values()) <= matched
-        assert out['queue wait by day'] == [
-            f'  {day}  {readout.figures(lead["wait"], "min")}' for day, lead in leads.items()
+        waits = landing_waits(queued, verify_rows, finalized_rows)
+        assert len(waits) == 3
+        assert counted(out['queued to first verify, by day of landing']) == [
+            *(f'  {day}  {minutes_line(first for first, _landed in of_day)}' for day, of_day in by_day(waits)),
+            f'  overall  {minutes_line(first for _day, first, _landed in waits)}',
+        ]
+        assert counted(out['queued to landed, by day of landing']) == [
+            *(f'  {day}  {minutes_line(landed for _first, landed in of_day)}' for day, of_day in by_day(waits)),
+            f'  overall  {minutes_line(landed for _day, _first, landed in waits)}',
         ]
 
     async def test_a_window_that_cuts_the_red_batch_from_its_scan_leaves_each_half_unjoined(self, tmp_path, capsys):

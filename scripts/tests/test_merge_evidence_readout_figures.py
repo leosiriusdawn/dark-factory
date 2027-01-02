@@ -1,0 +1,147 @@
+"""scripts/merge_evidence_readout.py's figures over synthetic rows, each checked against a hand-computed answer.
+
+The rows come from ``merge_verify_rows``, whose payloads the lane's own writers
+build. The sections read over a running lane's rows are in
+orchestrator/tests/test_merge_evidence_readout.py and its boundary twin.
+"""
+from __future__ import annotations
+
+from collections.abc import Callable, Iterable
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+
+import merge_evidence_readout as readout
+import pytest
+from merge_verify_rows import Row, cancelled, finalized, queued, verified
+from orchestrator.known_red_wire import CoveredCheck, covered_checks_field
+from orchestrator.merge_lane.verify_cancellation import VerifyCancelCause
+
+#: A Sunday, 2026-W51; the default window is the seven days that end a day later.
+T0 = datetime(2026, 12, 20, 12, 0, tzinfo=UTC)
+WINDOW = (T0 - timedelta(days=6), T0 + timedelta(days=1))
+COUNTING_PREFIX = '  counting: '
+
+Report = Callable[..., dict[str, list[str]]]
+
+
+def at(minutes: float) -> datetime:
+    return T0 + timedelta(minutes=minutes)
+
+
+def sections(out: str) -> dict[str, list[str]]:
+    """Each ``-- <title>`` section of the report, with the lines under it."""
+    found: dict[str, list[str]] = {}
+    for line in out.splitlines():
+        if line.startswith(readout.SECTION_PREFIX):
+            found[line.removeprefix(readout.SECTION_PREFIX)] = []
+        elif found:
+            found[next(reversed(found))].append(line)
+    return found
+
+
+@pytest.fixture
+def report(make_runs_db, tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> Report:
+    """The report's sections over a runs.db of *rows*, for the window *lo* to *hi*."""
+    def run(rows: Iterable[Row], *, lo: datetime = WINDOW[0], hi: datetime = WINDOW[1]) -> dict[str, list[str]]:
+        db = make_runs_db(list(rows))
+        window = f'{lo.isoformat()}..{hi.isoformat()}'
+        code = readout.main(['--db', str(db), '--project-root', str(tmp_path), '--window', window], now=hi)
+        captured = capsys.readouterr()
+        assert code == 0, captured.err
+        return sections(captured.out)
+    return run
+
+
+def counted(lines: list[str]) -> list[str]:
+    """A section's lines under its counting rule, which must open it."""
+    assert lines and lines[0].startswith(COUNTING_PREFIX), lines
+    return lines[1:]
+
+
+class TestWaiting:
+    TO_FIRST_VERIFY = 'queued to first verify, by day of landing'
+    TO_LANDED = 'queued to landed, by day of landing'
+
+    def test_a_batch_follower_waits_as_its_owner_does(self, report):
+        """Neither request has a merge_dequeued row, which a follower never gets."""
+        out = report([
+            queued('t1', 'mr-1', at(0)), queued('t2', 'mr-2', at(6)),
+            verified('t1', ['mr-1', 'mr-2'], at(40), 30 * 60.0),
+            finalized('t1', 'mr-1', at(42)), finalized('t2', 'mr-2', at(43)),
+        ])
+
+        waits = 'n 2  p50 7.0min  p90 9.4min  max 10.0min'
+        assert counted(out[self.TO_FIRST_VERIFY]) == [f'  2026-12-20  {waits}', f'  overall  {waits}']
+        leads = 'n 2  p50 39.5min  p90 41.5min  max 42.0min'
+        assert counted(out[self.TO_LANDED]) == [f'  2026-12-20  {leads}', f'  overall  {leads}']
+
+    def test_the_wait_ends_where_the_first_verify_starts_although_that_one_was_cancelled(self, report):
+        out = report([
+            queued('t1', 'mr-1', at(0)),
+            cancelled('t1', at(20), 10 * 60.0, VerifyCancelCause.CASCADE),
+            verified('t1', ['mr-1'], at(60), 30 * 60.0),
+            finalized('t1', 'mr-1', at(61)),
+        ])
+
+        assert counted(out[self.TO_FIRST_VERIFY])[-1] == '  overall  n 1  p50 10.0min  p90 10.0min  max 10.0min'
+
+    def test_a_request_enqueued_again_under_its_id_waits_from_its_first_row(self, report):
+        out = report([
+            queued('t1', 'mr-1', at(0)), queued('t1', 'mr-1', at(15)),
+            verified('t1', ['mr-1'], at(50), 30 * 60.0),
+            finalized('t1', 'mr-1', at(51)),
+        ])
+
+        assert counted(out[self.TO_FIRST_VERIFY])[-1] == '  overall  n 1  p50 20.0min  p90 20.0min  max 20.0min'
+        assert counted(out[self.TO_LANDED])[-1] == '  overall  n 1  p50 51.0min  p90 51.0min  max 51.0min'
+
+    def test_each_utc_day_of_landing_has_its_line_oldest_first_then_the_window(self, report):
+        day = 24 * 60
+        out = report([
+            queued('t1', 'mr-1', at(0)), verified('t1', ['mr-1'], at(30), 20 * 60.0), finalized('t1', 'mr-1', at(31)),
+            queued('t2', 'mr-2', at(-day)), verified('t2', ['mr-2'], at(-day + 50), 20 * 60.0),
+            finalized('t2', 'mr-2', at(-day + 51)),
+        ])
+
+        assert counted(out[self.TO_FIRST_VERIFY]) == [
+            '  2026-12-19  n 1  p50 30.0min  p90 30.0min  max 30.0min',
+            '  2026-12-20  n 1  p50 10.0min  p90 10.0min  max 10.0min',
+            '  overall  n 2  p50 20.0min  p90 28.0min  max 30.0min',
+        ]
+
+    def test_a_landing_early_in_the_window_finds_the_rows_from_before_it_and_no_other_figure_reads_them(self, report):
+        passed_over = covered_checks_field([CoveredCheck(None, 'tests/test_a.py::test_a', 'tests/test_a.py')])
+        out = report([
+            queued('t1', 'mr-1', at(-60)),
+            verified('t1', ['mr-1'], at(-10), 35 * 60.0, over_known_red=passed_over),
+            finalized('t1', 'mr-1', at(5)),
+        ], lo=at(0))
+
+        assert counted(out[self.TO_FIRST_VERIFY])[-1] == '  overall  n 1  p50 15.0min  p90 15.0min  max 15.0min'
+        assert counted(out[self.TO_LANDED])[-1] == '  overall  n 1  p50 65.0min  p90 65.0min  max 65.0min'
+        assert out['verifies that passed over a known red'] == ['  no over_known_red merge_verify rows yet']
+        assert out['verifies per landing by day'] == ['  no merge_observation rows yet']
+
+    def test_a_landing_no_verify_names_and_one_with_no_queue_row_are_each_counted_on_their_own_line(self, report):
+        out = report([
+            queued('t1', 'mr-1', at(0)), finalized('t1', 'mr-1', at(10)),
+            verified('t2', ['mr-2'], at(30), 60.0), finalized('t2', 'mr-2', at(31)),
+        ])
+
+        assert counted(out[self.TO_FIRST_VERIFY]) == [
+            '  overall  n 0', '  no verify that names them: 1', '  no merge_queued row: 1',
+        ]
+        assert counted(out[self.TO_LANDED]) == [
+            '  2026-12-20  n 1  p50 10.0min  p90 10.0min  max 10.0min',
+            '  overall  n 1  p50 10.0min  p90 10.0min  max 10.0min',
+            '  no merge_queued row: 1',
+        ]
+
+    def test_a_request_that_did_not_land_is_not_counted(self, report):
+        out = report([
+            queued('t1', 'mr-1', at(0)), verified('t1', ['mr-1'], at(30), 60.0, passed=False),
+            finalized('t1', 'mr-1', at(31), state='blocked'),
+        ])
+
+        for title in (self.TO_FIRST_VERIFY, self.TO_LANDED):
+            assert counted(out[title]) == ['  overall  n 0']
