@@ -6,8 +6,9 @@ central servers, and makes the production broker between them.
 
 from __future__ import annotations
 
-from collections.abc import AsyncIterator, Collection, Mapping
-from contextlib import asynccontextmanager
+import sqlite3
+from collections.abc import AsyncIterator, Collection, Iterator, Mapping
+from contextlib import asynccontextmanager, closing, contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Final
@@ -52,9 +53,16 @@ class ToolScene:
     """The hosts the operator no longer trusts."""
     ref: RequestRef | None = None
 
-    def ledger(self) -> AgentLedger:
+    def ledger(self, **overrides: Any) -> AgentLedger:
         """The journal as a controller that has just started opens it."""
-        return AgentLedger(self.journal, policy=self.policy, wall_time_source=self.clock)
+        return AgentLedger(self.journal, **{'policy': self.policy, 'wall_time_source': self.clock, **overrides})
+
+    @contextmanager
+    def unwritable(self) -> Iterator[None]:
+        """Another program keeps the journal from being written; it can still be read."""
+        with closing(sqlite3.connect(self.journal, isolation_level=None, check_same_thread=False)) as other:
+            other.execute('BEGIN IMMEDIATE')
+            yield
 
     async def start(self) -> None:
         ledger = self.ledger()
@@ -75,7 +83,7 @@ class ToolScene:
 
     def broker(
         self, *, ref: RequestRef | None = None, servers: Collection[McpServer] = tuple(McpServer),
-        policies: Mapping[McpServer, Mapping[str, ToolPolicy]] | None = None,
+        policies: Mapping[McpServer, Mapping[str, ToolPolicy]] | None = None, ledger: AgentLedger | None = None,
     ) -> AgentToolBroker:
         """The production broker of the attempt, for the *servers* its role is granted."""
         relayed = relayed_tools(IMPLEMENTER) if policies is None else policies
@@ -84,7 +92,7 @@ class ToolScene:
             McpServer.ESCALATION: self.escalation.entry(**{IDENTITY_HEADER: CALLER.agent_id}),
         }
         return AgentToolBroker(
-            ledger=self.ledger(), ref=ref or self.attempt, caller=CALLER,
+            ledger=ledger or self.ledger(), ref=ref or self.attempt, caller=CALLER,
             relayed={server: relayed[server] for server in servers},
             servers={
                 server: CentralServer.from_entry(entries[server], caller=CALLER, retry_backoffs=(0.0, 0.0))

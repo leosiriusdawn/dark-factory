@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from collections.abc import AsyncIterator, Mapping
 from pathlib import Path
@@ -14,8 +15,9 @@ from _agent_tool_bridge import CALLER, IDENTITY_HEADER, ROOT, ToolScene, text_of
 from _central_server_fake import listed_tool, tool_result
 from shared.mcp_tool_catalogue import McpServer
 
+from orchestrator.agent_attempt_state import Effect, EffectOutcome
 from orchestrator.agent_channel import ToolAnswer
-from orchestrator.agent_protocol import RequestRef
+from orchestrator.agent_protocol import RequestRef, ToolCall
 
 pytestmark = [pytest.mark.asyncio, pytest.mark.medium, pytest.mark.real_mcp_session]
 
@@ -191,6 +193,238 @@ async def test_another_generation_than_the_journals_reaches_no_server(scene: Too
 
     assert 'this attempt' in text_of(await scene.broker(ref=later).answer(scene.call('search', {'query': 'q'})))
     assert scene.asked == 0
+
+
+# --- Calls that change something ---------------------------------------------
+
+
+def _filing(scene: ToolScene, call_id: str = 'call-1', **arguments: Any) -> ToolCall:
+    """A call that no server applies only once."""
+    return scene.call('submit_task', {'title': SECRET, **arguments}, call_id=call_id)
+
+
+def _update(scene: ToolScene, call_id: str = 'call-1', **arguments: Any) -> ToolCall:
+    """A call that the server applies once for one key."""
+    return scene.call('update_task', {'title': SECRET, **arguments}, call_id=call_id)
+
+
+async def _only_effect(scene: ToolScene) -> Effect:
+    [effect] = (await scene.record()).effects
+    return effect
+
+
+async def test_the_intent_is_durable_before_the_server_is_asked(scene: ToolScene) -> None:
+    release = scene.memory.tool('submit_task').hold()
+    scene.memory.tool('submit_task').answer = lambda arguments: tool_result({'ticket': 'tkt_1'})
+
+    answering = asyncio.create_task(scene.broker().answer(_filing(scene)))
+    await scene.memory.has_applied('submit_task')
+    record = await scene.record()
+    begun = await _only_effect(scene)
+    release.set()
+    answer = await answering
+    ended = await _only_effect(scene)
+
+    assert (begun.call.call_id, begun.call.server, begun.call.tool) == ('call-1', FM, 'submit_task')
+    assert begun.call.idempotency_key is None
+    assert begun.outcome is None
+    assert SECRET not in record.model_dump_json()
+    assert answer == ToolAnswer(tool_result({'ticket': 'tkt_1'}), is_error=False)
+    assert ended.outcome is EffectOutcome.APPLIED
+    assert ended.response == {'result': answer.result, 'is_error': False}
+
+
+async def test_a_repeated_call_gets_the_stored_answer_and_changes_nothing(scene: ToolScene) -> None:
+    scene.memory.tool('submit_task').answer = lambda arguments: tool_result({'ticket': len(scene.memory.applied)})
+    first = await scene.broker().answer(_filing(scene))
+
+    again = await scene.broker().answer(_filing(scene))
+    spelled_out = await scene.broker().answer(
+        _filing(scene, project_root=f'{ROOT}/', agent_id=CALLER.agent_id))
+
+    assert first == again == spelled_out
+    assert len(scene.memory.applied) == 1
+
+
+@pytest.mark.parametrize('other', [
+    ('submit_task', {'title': 'another'}), ('add_memory', {'content': SECRET}),
+], ids=['other arguments', 'another tool'])
+async def test_a_call_id_is_used_for_one_call(scene: ToolScene, other: tuple[str, dict[str, str]]) -> None:
+    await scene.broker().answer(_filing(scene))
+
+    refused = await scene.broker().answer(scene.call(*other))
+
+    assert 'other arguments' in text_of(refused)
+    assert len(scene.memory.applied) == 1
+
+
+async def test_a_call_that_arrives_twice_at_once_has_one_effect_and_two_equal_answers(scene: ToolScene) -> None:
+    release = scene.memory.tool('submit_task').hold()
+    broker = scene.broker()
+
+    answering = [asyncio.create_task(broker.answer(_filing(scene))) for _ in range(2)]
+    await scene.memory.has_applied('submit_task')
+    other = await broker.answer(_filing(scene, title='another'))
+    release.set()
+    first, second = await asyncio.gather(*answering)
+
+    assert first == second
+    assert not first.is_error
+    assert 'other arguments' in text_of(other)
+    assert len(scene.memory.calls('submit_task')) == 1
+
+
+@pytest.mark.parametrize('result', [
+    tool_result({'error': 'not now'}, is_error=True), tool_result({'error': 'not now', 'error_type': 'WriteModeError'}),
+], ids=['tool error', 'refusal'])
+async def test_a_change_the_server_refused_is_passed_on_and_not_applied(
+    scene: ToolScene, result: dict[str, Any],
+) -> None:
+    scene.memory.tool('submit_task').answer = lambda arguments: result
+
+    answer = await scene.broker().answer(_filing(scene))
+
+    assert answer == ToolAnswer(result, is_error=result['isError'])
+    assert (await _only_effect(scene)).outcome is EffectOutcome.NOT_APPLIED
+
+
+async def test_a_change_that_reached_no_server_changed_nothing(scene: ToolScene) -> None:
+    scene.memory.go_down()
+    broker = scene.broker()
+
+    answer = await broker.answer(_filing(scene))
+
+    assert 'nothing was changed' in text_of(answer)
+    assert (await _only_effect(scene)).outcome is EffectOutcome.NOT_APPLIED
+    assert await broker.answer(_filing(scene)) == answer
+    assert not (await broker.answer(scene.call('escalate_info', server=ESC, call_id='call-2'))).is_error
+
+
+async def test_a_keyed_change_whose_reply_is_lost_is_applied_once(scene: ToolScene) -> None:
+    scene.memory.tool('update_task').cuts = 1
+    scene.memory.tool('update_task').answer = lambda arguments: tool_result({'reply': len(scene.memory.applied)})
+    broker = scene.broker()
+
+    answer = await broker.answer(_update(scene))
+    effect = await _only_effect(scene)
+    await broker.answer(_update(scene, 'call-2'))
+
+    first, repeated, second = scene.memory.calls('update_task')
+    assert answer == ToolAnswer(tool_result({'reply': 1}), is_error=False)
+    assert effect.outcome is EffectOutcome.APPLIED
+    assert first == repeated
+    assert first['client_op_id'] == effect.call.idempotency_key
+    assert second['client_op_id'] != first['client_op_id']
+    assert len(scene.memory.applied) == 2
+
+
+async def test_an_unkeyed_change_whose_reply_is_lost_ends_every_further_change(scene: ToolScene) -> None:
+    scene.memory.tool('submit_task').cuts = 1
+    broker = scene.broker()
+
+    lost = await broker.answer(_filing(scene))
+    effect = await _only_effect(scene)
+    asked = scene.asked
+    later = [
+        await broker.answer(_filing(scene, 'call-2')), await broker.answer(_update(scene, 'call-3')),
+        await broker.answer(scene.call('escalate_info', server=ESC, call_id='call-4'))]
+    repeated = await broker.answer(_filing(scene))
+
+    assert 'unknown' in text_of(lost)
+    assert 'nothing shared any more' in text_of(lost)
+    assert effect.outcome is EffectOutcome.UNKNOWN
+    assert len(scene.memory.calls('submit_task')) == 1
+    for refused in (*later, repeated):
+        assert 'unknown' in text_of(refused)
+    assert scene.asked == asked
+    assert not (await broker.answer(scene.call('search', {'query': 'q'}, call_id='call-5'))).is_error
+
+
+async def test_an_effect_outlives_the_conversation_that_asked_for_it(scene: ToolScene) -> None:
+    release = scene.memory.tool('submit_task').hold()
+    broker = scene.broker()
+    answering = asyncio.create_task(broker.answer(_filing(scene)))
+    await scene.memory.has_applied('submit_task')
+
+    answering.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await answering
+    waiting = asyncio.create_task(broker.wait_for_effects())
+    await asyncio.sleep(0)
+    still_open = not waiting.done()
+    release.set()
+    await waiting
+
+    assert still_open
+    assert (await _only_effect(scene)).outcome is EffectOutcome.APPLIED
+
+
+async def test_there_is_nothing_to_wait_for_without_an_effect(scene: ToolScene) -> None:
+    await scene.broker().wait_for_effects()
+
+
+async def test_a_change_that_a_crash_cut_off_is_never_made_again(scene: ToolScene) -> None:
+    scene.memory.tool('submit_task').hold()
+
+    async def crash() -> None:
+        answering = asyncio.create_task(scene.broker().answer(_filing(scene)))
+        await scene.memory.has_applied('submit_task')
+        assert not answering.done()
+
+    await asyncio.to_thread(asyncio.run, crash())
+
+    assert (await _only_effect(scene)).is_open
+    assert 'unknown' in text_of(await scene.broker().answer(_filing(scene)))
+    assert len(scene.memory.calls('submit_task')) == 1
+
+
+async def test_a_change_whose_intent_cannot_be_recorded_is_not_made(scene: ToolScene) -> None:
+    broker = scene.broker(ledger=scene.ledger(busy_timeout_ms=1))
+
+    with scene.unwritable():
+        answer = await broker.answer(_filing(scene))
+
+    assert 'nothing was changed' in text_of(answer)
+    assert scene.asked == 0
+    assert (await scene.record()).effects == ()
+
+
+async def test_a_change_whose_outcome_cannot_be_recorded_stays_open(
+    scene: ToolScene, caplog: pytest.LogCaptureFixture,
+) -> None:
+    release = scene.memory.tool('submit_task').hold()
+    broker = scene.broker(ledger=scene.ledger(busy_timeout_ms=1))
+    answering = asyncio.create_task(broker.answer(_filing(scene)))
+    await scene.memory.has_applied('submit_task')
+
+    with scene.unwritable():
+        release.set()
+        answer = await answering
+
+    assert 'could not be recorded' in text_of(answer)
+    assert (await _only_effect(scene)).is_open
+    assert SECRET not in caplog.text
+
+
+@pytest.mark.parametrize('ends', [_expire, _revoke, _fence, _seal])
+async def test_an_attempt_that_may_not_act_any_more_begins_no_effect(scene: ToolScene, ends: Any) -> None:
+    await ends(scene)
+
+    assert 'this attempt' in text_of(await scene.broker().answer(_update(scene)))
+    assert (await scene.record()).effects == ()
+    assert scene.asked == 0
+
+
+async def test_an_effect_of_an_attempt_that_was_fenced_meanwhile_is_still_journaled(scene: ToolScene) -> None:
+    release = scene.memory.tool('submit_task').hold()
+    answering = asyncio.create_task(scene.broker().answer(_filing(scene)))
+    await scene.memory.has_applied('submit_task')
+
+    await _fence(scene)
+    release.set()
+    await answering
+
+    assert (await _only_effect(scene)).outcome is EffectOutcome.APPLIED
 
 
 # --- What is told of a call --------------------------------------------------
