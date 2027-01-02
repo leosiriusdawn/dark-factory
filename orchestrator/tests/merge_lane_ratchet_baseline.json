@@ -3576,6 +3576,7 @@
     "orchestrator/tests/test_transcript_archive_startup_sweeper.py": {"patch_targets": [], "private_reads": 59},
     "orchestrator/tests/test_unblock_types.py": {"patch_targets": [], "private_reads": 0},
     "orchestrator/tests/test_unmeasured_delivery.py": {"patch_targets": [], "private_reads": 0},
+    "orchestrator/tests/test_unsettled_landings.py": {"patch_targets": [], "private_reads": 0},
     "orchestrator/tests/test_verdict_servers_integration_gate.py": {"patch_targets": [], "private_reads": 32},
     "orchestrator/tests/test_verify_admission_call_sites.py": {"patch_targets": [], "private_reads": 3},
     "orchestrator/tests/test_verify_cache_remote_view.py": {"patch_targets": [], "private_reads": 0},
