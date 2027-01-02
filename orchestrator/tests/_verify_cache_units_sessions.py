@@ -33,14 +33,19 @@ def unit_report(
     decision: docs.TestUnitDecision = docs.TestUnitDecision.RUN,
     reason: docs.DecisionReason | None = None, ended: docs.TestUnitEnding | None = None,
     cites: docs.Citation | None = None, of_no_use_to_begin: bool = False, cpu_seconds: float = 0.5,
+    tracer_cpu_seconds: float | None = 0.25, unheld: docs.Unheld | None = None,
+    differing: tuple[docs.CommandPart, ...] = (),
 ) -> docs.TestUnitReport:
     """One unit of a report, consistent by construction: a replay or would-be replay is held; a
-    replay ended replayed with no CPU; a unit marking its recording of no use to begin ran because
-    its command differed; a cited recording's CPU is given exactly when it is cited."""
+    replay ended replayed with no CPU; a unit marking its recording of no use to begin, or with
+    *differing* parts, ran because its command differed (in its arguments, unless said otherwise), and
+    one with *unheld* because its recording did not hold; a cited recording's CPU is given exactly when
+    it is cited."""
     if reason is None:
         reason = (
             docs.DecisionReason.HELD if decision in _HOLDING
-            else docs.DecisionReason.COMMAND_DIFFERS if of_no_use_to_begin
+            else docs.DecisionReason.NOT_HELD if unheld is not None
+            else docs.DecisionReason.COMMAND_DIFFERS if of_no_use_to_begin or differing
             else docs.DecisionReason.NO_RECORDING
         )
     replayed = decision is docs.TestUnitDecision.REPLAY
@@ -49,10 +54,10 @@ def unit_report(
     ran = not replayed and ended is not docs.TestUnitEnding.UNENDED
     return docs.TestUnitReport(
         test_unit=test_unit, unit_class=unit_class, decision=decision, reason=reason, ended=ended,
-        cpu_seconds=cpu_seconds if ran else None, tracer_cpu_seconds=0.25 if ran else None,
+        cpu_seconds=cpu_seconds if ran else None, tracer_cpu_seconds=tracer_cpu_seconds if ran else None,
         cites=cites, cited_cpu_seconds=None if cites is None else cpu_seconds,
-        differing=(docs.CommandPart.ARGV,) if reason is docs.DecisionReason.COMMAND_DIFFERS else (),
-        differed=(), of_no_use_to_begin=of_no_use_to_begin,
+        differing=(differing or (docs.CommandPart.ARGV,)) if reason is docs.DecisionReason.COMMAND_DIFFERS else (),
+        differed=(), of_no_use_to_begin=of_no_use_to_begin, unheld=unheld,
     )
 
 

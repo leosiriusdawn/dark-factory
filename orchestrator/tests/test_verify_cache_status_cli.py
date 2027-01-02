@@ -23,6 +23,7 @@ from orchestrator.verify_cache.status import render_units_status, units_status_j
 from orchestrator.verify_cache.units import documents as docs
 from orchestrator.verify_cache.units import pins, state
 from orchestrator.verify_cache.units import store as units
+from orchestrator.verify_cache.units.parts import ObservationKind
 from orchestrator.verify_evidence import UnitTier
 
 _MODULE_KEY = keys.UnitKey.of('module:alpha:test', UnitTier.MODULE, 's', (('spec', 's'), ('tree:alpha', 'a' * 40)))
@@ -340,7 +341,9 @@ class TestTheConditionsOfTurningOn:
         assert said['merge_verifies'].startswith('not met, 3 merge verifies')
         assert said['checks'].startswith('not met, 1 held recordings')
         assert said['canary'].startswith('met, ') and 'runner-1' in said['canary']
-        assert lines[at + 1 + len(state.Condition)] == 'infra: log — nothing recorded yet'
+        economics, next_class = lines[at + 1 + len(state.Condition):at + 3 + len(state.Condition)]
+        assert economics.startswith('  economics: ')
+        assert next_class == 'infra: log — nothing recorded yet'
 
     def test_json_gives_each_as_an_object_with_the_classes_sightings_and_the_hosts_instants(self, tmp_path):
         summary = self._summary(tmp_path, docs.ClassState.LOG)
@@ -357,3 +360,86 @@ class TestTheConditionsOfTurningOn:
         assert status['classes']['infra']['conditions'] == []
         [host] = status['hosts']
         assert (host['verified_at'], host['merge_verified_at'], host['canary_failed_at']) == (NOW.isoformat(), None, None)
+
+
+async def _four_days_of(store_path: Path, now: datetime, unit: docs.TestUnitReport) -> None:
+    """rust had a verify of *unit* alone on each of the four days to *now*, and was decided after each."""
+    for ago in (3, 2, 1, 0):
+        at = now - timedelta(days=ago)
+        store = units.TestUnitStore(store_path, clock=lambda at=at: at)
+        await store.count_verify(verify_record(reported(report(units=(unit,)))), evidence_event_id=7)
+        await store.decide_states({docs.TestUnitClass.RUST})
+
+
+class TestWhatAClassCostAndSaved:
+    """A8 leaf H1's signal: each class's cost and saving over the last seven days, and the inhibition."""
+
+    _COSTS = unit_report(_PINNED, tracer_cpu_seconds=2.0)
+    _LIBRARY = docs.Unheld(ObservationKind.FILE, '/usr/lib/libc.so.6')
+
+    @staticmethod
+    def _economics_line(lines: list[str]) -> str:
+        [line] = [line for line in lines if line.startswith('  economics: ')]
+        return line
+
+    def test_a_class_that_does_not_pay_prints_its_figures_and_that_it_is_inhibited(self, tmp_path):
+        asyncio.run(_four_days_of(registry.registry_db_path(tmp_path), datetime.now(UTC), self._COSTS))
+
+        result = _units_status(_config(tmp_path))
+
+        assert result.exit_code == 0, result.output
+        line = self._economics_line(result.output.splitlines())
+        assert line.startswith('  economics: does not pay, cost 8.0 s and saving 0.0 s'), line
+        assert '4 of the last 7 days' in line, line
+        assert 'inhibited (economics) since' in _class_line(result.output, 'rust'), result.output
+
+    def test_a_cost_that_was_never_measured_does_not_read_as_a_measured_zero(self, tmp_path):
+        store_path = tmp_path / 'verify_cache.db'
+        asyncio.run(_four_days_of(store_path, NOW, unit_report(_PINNED, tracer_cpu_seconds=None)))
+        summary = asyncio.run(units.TestUnitStore(store_path, clock=lambda: NOW).summary())
+
+        line = self._economics_line(render_units_status(summary, NOW))
+
+        assert 'cost 0.0 s' in line and 'tracer CPU unknown for 4 of its runs' in line, line
+        economics = units_status_json(summary, NOW)['classes']['rust']['economics']
+        assert economics['tracer_cpu_unknown'] == 4
+        assert [day['tracer_cpu_unknown'] for day in economics['days']] == [1, 1, 1, 1]
+
+    def test_days_left_out_are_named_and_may_leave_too_few(self, tmp_path):
+        missed = unit_report(_PINNED, unheld=self._LIBRARY)
+        store_path = tmp_path / 'verify_cache.db'
+        asyncio.run(_four_days_of(store_path, NOW - timedelta(days=1), self._COSTS))
+        store = units.TestUnitStore(store_path, clock=lambda: NOW)
+        asyncio.run(store.count_verify(verify_record(reported(report(units=(missed,)))), evidence_event_id=8))
+
+        assert self._economics_line(render_units_status(asyncio.run(store.summary()), NOW)).endswith(
+            f'left out for a toolchain or host change: {NOW.date().isoformat()}')
+        later = NOW + timedelta(days=4)
+        assert '  economics: not enough days, ' in self._economics_line(
+            render_units_status(asyncio.run(store.summary()), later))
+
+    def test_a_class_no_verify_of_the_week_ran_claims_no_figure(self, tmp_path):
+        store = units.TestUnitStore(tmp_path / 'verify_cache.db', clock=lambda: NOW)
+        asyncio.run(store.write_class_record(class_record(docs.TestUnitClass.RUST, docs.ClassState.LOG)))
+
+        line = self._economics_line(render_units_status(asyncio.run(store.summary()), NOW))
+
+        assert line.startswith('  economics: not enough days, no verify') and '0.0' not in line, line
+
+    def test_json_gives_the_verdict_the_sums_and_each_day(self, tmp_path):
+        store_path = tmp_path / 'verify_cache.db'
+        asyncio.run(_four_days_of(store_path, NOW, self._COSTS))
+        summary = asyncio.run(units.TestUnitStore(store_path, clock=lambda: NOW).summary())
+
+        classes = units_status_json(summary, NOW)['classes']
+
+        economics = classes['rust']['economics']
+        assert (economics['verdict'], economics['cost_cpu_seconds'], economics['saved_cpu_seconds']) == (
+            'does_not_pay', 8.0, 0.0)
+        assert economics['tracer_cpu_unknown'] == 0
+        assert [day['day'] for day in economics['days']] == [f'2026-12-{day}' for day in (22, 23, 24, 25)]
+        assert economics['days'][0] == {
+            'day': '2026-12-22', 'cost_cpu_seconds': 2.0, 'saved_cpu_seconds': 0.0, 'tracer_cpu_unknown': 0,
+            'changed_units': 0, 'recorded_units': 0, 'left_out': False,
+        }
+        assert classes['infra']['economics'] is None

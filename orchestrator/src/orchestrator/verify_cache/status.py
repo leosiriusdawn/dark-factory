@@ -1,8 +1,8 @@
 """What `orchestrator verify-cache status` prints: each role's mode, the
 registry's recorded greens by tier, its per-test recordings by module, and the
 kill switch. And what `orchestrator verify-cache units status` prints: each
-test-unit class's state, counts, conditions of turning on and pins, and each
-host's canary."""
+test-unit class's state, counts, conditions of turning on, cost and saving
+over its last week, and pins, and each host's canary."""
 
 from __future__ import annotations
 
@@ -14,6 +14,7 @@ from typing import Any
 from orchestrator.config import VerifyCacheConfig
 from orchestrator.verify_cache.instants import iso_or_none
 from orchestrator.verify_cache.registry import PolicyState, RegistryError, RegistrySummary
+from orchestrator.verify_cache.units.economics import Week
 from orchestrator.verify_cache.units.pins import Pin
 from orchestrator.verify_cache.units.state import ClassRecord, ConditionStatus, HostRecord
 from orchestrator.verify_cache.units.store import ClassSummary, TestUnitStore, TestUnitSummary
@@ -89,12 +90,16 @@ def _class_lines(summary: ClassSummary, now: datetime) -> list[str]:
             f'inhibited ({inhibition.reason}) since {inhibition.since.isoformat()}' for inhibition in record.inhibitions)
     return [
         f'{name}: ' + '; '.join(parts), *(_condition_line(status) for status in summary.conditions(now)),
-        *(_pin_line(pin, now) for pin in summary.pins),
+        _economics_line(summary.week(now)), *(_pin_line(pin, now) for pin in summary.pins),
     ]
 
 
 def _condition_line(status: ConditionStatus) -> str:
     return f'  {status.condition}: {"met" if status.met else "not met"}, {status.detail}'
+
+
+def _economics_line(week: Week) -> str:
+    return f'  economics: {week.verdict.replace("_", " ")}, {week.detail}'
 
 
 def _pin_line(pin: Pin, now: datetime) -> str:
@@ -148,6 +153,7 @@ def _class_json(summary: ClassSummary, now: datetime) -> dict[str, Any]:
             {'condition': status.condition.value, 'met': status.met, 'detail': status.detail}
             for status in (summary.conditions(now) if summary.written else ())
         ],
+        'economics': _week_json(summary.week(now)) if summary.written else None,
         'sightings': [
             {'host': seen.host, 'kind': seen.kind.value, 'evidence_event_id': seen.evidence_event_id,
              'at': seen.at.isoformat()}
@@ -160,6 +166,24 @@ def _class_json(summary: ClassSummary, now: datetime) -> dict[str, Any]:
                 'pinned_at': pin.pinned_at.isoformat(), 'age_seconds': pin.age(now).total_seconds(),
             }
             for pin in summary.pins
+        ],
+    }
+
+
+def _week_json(week: Week) -> dict[str, Any]:
+    """The sums are over the days not left out; *days* has every day of the week a unit was reported on."""
+    return {
+        'verdict': week.verdict.value,
+        'cost_cpu_seconds': week.cost_cpu_seconds,
+        'saved_cpu_seconds': week.saved_cpu_seconds,
+        'tracer_cpu_unknown': week.tracer_cpu_unknown,
+        'days': [
+            {
+                'day': day.day.isoformat(), 'cost_cpu_seconds': day.cost_cpu_seconds,
+                'saved_cpu_seconds': day.saved_cpu_seconds, 'tracer_cpu_unknown': day.tracer_cpu_unknown,
+                'changed_units': day.changed_units, 'recorded_units': day.recorded_units, 'left_out': day.left_out,
+            }
+            for day in week.days
         ],
     }
 

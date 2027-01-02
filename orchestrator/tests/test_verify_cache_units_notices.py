@@ -8,8 +8,15 @@ from datetime import timedelta
 from pathlib import Path
 
 import pytest
-from _verify_cache_test_units import NOW
-from _verify_cache_units_sessions import class_record, report, reported, units_access, verify_record
+from _verify_cache_test_units import NOW, rust_unit
+from _verify_cache_units_sessions import (
+    class_record,
+    report,
+    reported,
+    unit_report,
+    units_access,
+    verify_record,
+)
 from escalation.categories import EscalationCategory
 from escalation.models import Escalation
 from escalation.queue import EscalationQueue
@@ -26,6 +33,7 @@ pytestmark = pytest.mark.medium
 
 RUST = docs.TestUnitClass.RUST
 _MINUTE, _HOUR, _DAY = timedelta(minutes=1), timedelta(hours=1), timedelta(days=1)
+_RAN = unit_report(rust_unit('beam::cantilever'))
 _UNUSABLE = LegSession.off('alpha', Leg.TEST, OffReason.NO_CLIENT)
 _FAILED = report(canary=docs.CanaryState.FAILED)
 _PASSED = report(canary=docs.CanaryState.PASSED)
@@ -68,6 +76,13 @@ class _Loop:
         await self.store.write_class_record(dataclasses.replace(
             class_record(RUST, docs.ClassState.LOG),
             filings=tuple(state.FilingDay(self.now.date() - timedelta(days=ago), state.TASKS_A_DAY) for ago in (1, 0))))
+        await self.store.decide_states({RUST})
+
+    async def cost_more_than_it_saves(self) -> None:
+        """Four days of verifies trace a rust unit that never holds, and rust is decided."""
+        for _ in range(4):
+            self.now += _DAY
+            await self.store.count_verify(verify_record(reported(report(units=(_RAN,)))), evidence_event_id=7)
         await self.store.decide_states({RUST})
 
     async def fail_the_canary_for_a_day(self, host: str = 'runner-1') -> None:
@@ -116,10 +131,11 @@ class TestAFaultOfTheLoop:
     @pytest.mark.asyncio
     @pytest.mark.parametrize(('happen', 'names'), [
         (_Loop.storm, 'rust'),
+        (_Loop.cost_more_than_it_saves, 'rust'),
         (lambda loop: loop.return_to_log(2 * _DAY, _DAY), 'rust'),
         (_Loop.fail_the_canary_for_a_day, 'runner-1'),
         (_Loop.be_unusable_three_times, 'runner-1'),
-    ], ids=['storm', 'third-return', 'canary-failing', 'cache-unusable'])
+    ], ids=['storm', 'not-paying', 'third-return', 'canary-failing', 'cache-unusable'])
     async def test_is_one_level_1_record_naming_its_class_or_host(self, loop, happen, names):
         await happen(loop)
 
@@ -127,6 +143,15 @@ class TestAFaultOfTheLoop:
 
         assert record.category == EscalationCategory.TEST_UNIT_CACHE_FAULT
         assert names in record.summary and record.suggested_action
+
+    @pytest.mark.asyncio
+    async def test_for_a_class_that_does_not_pay_proposes_to_set_its_switch_to_off(self, loop):
+        await loop.cost_more_than_it_saves()
+
+        [record] = await loop.deliver()
+
+        assert 'cost 1.0 s and saving 0.0 s' in record.detail
+        assert 'verify_cache.units_rust' in record.detail and 'off' in record.suggested_action.split()
 
     @pytest.mark.asyncio
     async def test_a_second_of_its_kind_and_host_adds_none_while_it_is_open(self, loop):

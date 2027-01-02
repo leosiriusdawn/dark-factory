@@ -4,8 +4,9 @@ loop's rules, and nothing else says them.
 
 A class in log turns on exactly when every one of conditions() is met. A class that is on returns to
 log after RETURN_MISSES missed inputs or wrong builds within RETURN_WITHIN since it turned on, or as
-soon as it is inhibited. A storm inhibits it: too many of its units held back by pins, or the day's cap of
-tasks reached too often. moved() applies all three, the storm first. Everything here is a pure function of the loop's rows
+soon as it is inhibited. Two things inhibit it: a storm, when too many of its units are held back by pins or
+the day's cap of tasks was reached too often, and a week in which it saved no more than it cost (economics.py).
+moved() settles both inhibitions before the switch. Everything here is a pure function of the loop's rows
 and an instant; store.py applies it in its transactions, and state_rows.py keeps the rows. A change
 comes with the notices that tell it, which the same transaction writes.
 """
@@ -29,6 +30,7 @@ from orchestrator.verify_cache.units.documents import (
     TestUnitDecision,
     rust_unit_program,
 )
+from orchestrator.verify_cache.units.economics import WINDOW_DAYS, ClassDay, Verdict, week
 from orchestrator.verify_cache.units.pins import Pin, PinSubject
 from orchestrator.verify_cache.units.verify_record import LegSession, TestUnitsRecord
 
@@ -177,12 +179,13 @@ class HostRecord:
 
 @dataclass(frozen=True)
 class ClassFacts:
-    """What a class is judged by beside its own record: its pins, every host's record, and the units
-    of it that have a live recording."""
+    """What a class is judged by beside its own record: its pins, every host's record, the units of it
+    that have a live recording, and what it cost and saved on each day."""
 
     pins: tuple[Pin, ...]
     hosts: tuple[HostRecord, ...]
     recorded_units: frozenset[str]
+    days: tuple[ClassDay, ...]
 
 
 class SightingKind(StrEnum):
@@ -212,6 +215,7 @@ class NoticeKind(StrEnum):
     STATE_CHANGED = 'state_changed'
     RETURNED_OFTEN = 'returned_often'
     STORM = 'storm'
+    NOT_PAYING = 'not_paying'
     CANARY_FAILING = 'canary_failing'
     CACHE_UNUSABLE = 'cache_unusable'
 
@@ -373,13 +377,14 @@ def missed(record: ClassRecord, count: int, now: datetime) -> ClassRecord:
 
 def moved(record: ClassRecord, facts: ClassFacts, now: datetime) -> Moved:
     """*record* in the state it has at *now*, given *facts*, and the notices of its change, if it
-    changed. The storm comes first, so one that starts now returns a class that is on to log now."""
-    settled = _storm_settled(record, facts, now)
-    if settled.record.state is ClassState.LOG:
-        switched = _turned_on(settled.record, conditions(settled.record, facts, now), now)
+    changed. The inhibitions come first, so one that starts now returns a class that is on to log now."""
+    storm = _storm_settled(record, facts, now)
+    paid = _economics_settled(storm.record, facts, now)
+    if paid.record.state is ClassState.LOG:
+        switched = _turned_on(paid.record, conditions(paid.record, facts, now), now)
     else:
-        switched = _returned_to_log(settled.record, now)
-    return Moved(switched.record, settled.notices + switched.notices)
+        switched = _returned_to_log(paid.record, now)
+    return Moved(switched.record, storm.notices + paid.notices + switched.notices)
 
 
 def _turned_on(record: ClassRecord, statuses: tuple[ConditionStatus, ...], now: datetime) -> Moved:
@@ -458,7 +463,7 @@ def _storm_settled(record: ClassRecord, facts: ClassFacts, now: datetime) -> Mov
         filing.day for filing in record.filings
         if filing.filed >= TASKS_A_DAY and (today - filing.day).days < STORM_WINDOW_DAYS
     ]
-    others = tuple(inhibition for inhibition in record.inhibitions if inhibition.reason is not InhibitionReason.STORM)
+    others = _inhibitions_but(record, InhibitionReason.STORM)
     if others != record.inhibitions:
         ended = not held_back.too_many and not capped
         return Moved(dataclasses.replace(record, inhibitions=others) if ended else record, ())
@@ -476,6 +481,33 @@ def _storm_settled(record: ClassRecord, facts: ClassFacts, now: datetime) -> Mov
     )
     storm = Inhibition(InhibitionReason.STORM, now)
     return Moved(dataclasses.replace(record, inhibitions=(*others, storm)), (notice,))
+
+
+# --- paying for itself ---------------------------------------------------------------------------
+
+
+def _economics_settled(record: ClassRecord, facts: ClassFacts, now: datetime) -> Moved:
+    """*record* inhibited from *now* when its week does not pay, and no longer once one does. A week of
+    too few days to judge changes nothing either way."""
+    judged = week(facts.days, day_of(now))
+    others = _inhibitions_but(record, InhibitionReason.ECONOMICS)
+    if others != record.inhibitions:
+        return Moved(dataclasses.replace(record, inhibitions=others) if judged.verdict is Verdict.PAYS else record, ())
+    if judged.verdict is not Verdict.DOES_NOT_PAY:
+        return Moved(record, ())
+    notice = Notice(
+        NoticeKind.NOT_PAYING, record.unit_class.value, now,
+        f'{record.unit_class} saves no more than it costs since {now.isoformat()}',
+        f'{judged.detail}. Cost is the tracer\'s CPU, saving the CPU of the runs that replays spared or, in log, would '
+        f'have. It stays in log, which costs as much, until its last {WINDOW_DAYS} days pay. Set '
+        f'verify_cache.units_{record.unit_class} to off to end the cost.',
+    )
+    unpaid = Inhibition(InhibitionReason.ECONOMICS, now)
+    return Moved(dataclasses.replace(record, inhibitions=(*others, unpaid)), (notice,))
+
+
+def _inhibitions_but(record: ClassRecord, reason: InhibitionReason) -> tuple[Inhibition, ...]:
+    return tuple(inhibition for inhibition in record.inhibitions if inhibition.reason is not reason)
 
 
 def _close_together(instants: Iterable[datetime], count: int, within: timedelta) -> tuple[datetime, ...]:
