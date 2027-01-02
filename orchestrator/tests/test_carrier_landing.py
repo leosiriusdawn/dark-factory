@@ -3,7 +3,9 @@
 ``orchestrator/src/orchestrator/carrier_landing.py::CarrierLandingCloser`` is
 the harness's ``UnawaitedLandingSink``. Part 1 drives ``settle`` directly over
 real repositories (the landing-detection scenes of ``_landing_git_scenarios``),
-a real escalation queue and the parked-task scheduler fake. Part 2 puts a real
+a real escalation queue, a real journal of unsettled landings and the
+parked-task scheduler fake; a second closer over the same journal file is a
+restarted process (task 15904). Part 2 puts a real
 closer behind a real merge lane, submits parked carriers through
 ``dedupe_merge_request``, and checks that the abandoned-member
 sweep then leaves a closed carrier alone.
@@ -16,19 +18,20 @@ import dataclasses
 import gc
 import logging
 import warnings
-from collections.abc import Coroutine
+from collections.abc import Callable, Coroutine
 from dataclasses import dataclass, field
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
 import pytest
-from _git_fixtures import README_SEED, seed_repo
+from _git_fixtures import README_SEED, GitScene, seed_repo
 from _landing_git_scenarios import (
     MERGED_LANDING_SCENE,
     REBASED_LANDING_SCENE,
     TASK_ID,
     UNLANDED_BRANCH_SCENE,
+    LandingFacts,
     Scenario,
     landing_scene,
 )
@@ -62,6 +65,7 @@ from orchestrator.merge_lane.landing_evidence import (
     LANDING_GIT_ERROR_STORM_SENTINEL,
 )
 from orchestrator.scheduler import StaleEvidenceRejection
+from orchestrator.unsettled_landings import UnsettledLandings
 
 pytestmark = [pytest.mark.asyncio, pytest.mark.medium]
 
@@ -88,6 +92,27 @@ class RefusingScheduler(ParkedScheduler):
         await super().mark_done(task_id, kind=kind, sha=sha, note=note)
 
 
+class BlockingScheduler(RefusingScheduler):
+    """Its ``mark_done`` sets ``writing``, then never returns."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.writing = asyncio.Event()
+
+    async def mark_done(self, task_id: str, *, kind: str, sha: str, note: str | None = None) -> None:
+        self.writing.set()
+        await asyncio.Event().wait()
+
+
+class YieldingScheduler(RefusingScheduler):
+    """Its ``mark_done`` lets every other ready task run before it writes."""
+
+    async def mark_done(self, task_id: str, *, kind: str, sha: str, note: str | None = None) -> None:
+        for _ in range(10):
+            await asyncio.sleep(0)
+        await super().mark_done(task_id, kind=kind, sha=sha, note=note)
+
+
 @dataclass
 class RecordingConflictSink:
     """Stands in for orchestrator/src/orchestrator/provenance_conflict.py::ProvenanceConflictSink."""
@@ -102,17 +127,36 @@ class RecordingConflictSink:
 class DeferredSchedule:
     """A ``ScheduleCoro`` that keeps each coroutine until the test runs it."""
 
-    scheduled: list[tuple[Coroutine[Any, Any, CarrierSettled], str]] = field(default_factory=list)
+    scheduled: list[tuple[Coroutine[Any, Any, Any], str]] = field(default_factory=list)
 
-    def __call__(self, coro: Coroutine[Any, Any, CarrierSettled], *, label: str) -> None:
+    def __call__(self, coro: Coroutine[Any, Any, Any], *, label: str) -> None:
         self.scheduled.append((coro, label))
 
-    async def run_all(self) -> list[tuple[str, CarrierSettled]]:
-        ran: list[tuple[str, CarrierSettled]] = []
+    async def run_all(self) -> list[tuple[str, Any]]:
+        """Run each coroutine in turn; its label with what it returned."""
+        ran: list[tuple[str, Any]] = []
         while self.scheduled:
             coro, label = self.scheduled.pop(0)
             ran.append((label, await coro))
         return ran
+
+    def drop_all(self) -> None:
+        """Forget every coroutine unrun, as a process that stops does."""
+        while self.scheduled:
+            self.scheduled.pop(0)[0].close()
+
+
+@dataclass
+class WallClock:
+    """A UTC clock that moves only when a test moves it."""
+
+    now: datetime = datetime(2027, 1, 2, 5, 24, tzinfo=UTC)
+
+    def __call__(self) -> datetime:
+        return self.now
+
+    def advance(self, delta: timedelta) -> None:
+        self.now += delta
 
 
 @dataclass
@@ -124,6 +168,7 @@ class _Closing:
     conflicts: RecordingConflictSink = field(default_factory=RecordingConflictSink)
     schedule: DeferredSchedule = field(default_factory=DeferredSchedule)
     consumed: list[str] = field(default_factory=list)
+    clock: WallClock = field(default_factory=WallClock)
     queue: EscalationQueue = field(init=False)
 
     def __post_init__(self) -> None:
@@ -137,18 +182,28 @@ class _Closing:
         delivered_checks: DeliveredChecksConfig | None = None,
         recovery_emission: RecoveryEmissionConfig | None = None,
     ) -> CarrierLandingCloser:
-        """The closer over *git_ops*; its delivered-checks gate is armed by the first two keywords."""
+        """The closer over *git_ops*, as a process starting now builds it.
+
+        Each call loads the journal file afresh, so a second call is a
+        restarted process. The delivered-checks gate is armed by the first two
+        keywords.
+        """
         return CarrierLandingCloser(
             tasks=self.sched,
             git_ops=git_ops,
             escalations=self.queue,
             provenance_conflict_sink=self.conflicts,
             schedule=self.schedule,
+            unsettled=self.journal(),
             consume_landed_row=self.consumed.append,
             project_root=project_root,
             delivered_checks=delivered_checks,
             recovery_emission=recovery_emission,
         )
+
+    def journal(self) -> UnsettledLandings:
+        """The journal as it is on disk."""
+        return UnsettledLandings(self.tmp_path / 'unsettled.json', now=self.clock)
 
     async def park(self, tid: str, metadata: dict[str, Any] | None = None) -> None:
         if metadata is not None:
@@ -286,7 +341,7 @@ class TestGates:
         assert result is CarrierSettled.STATUS_UNREADABLE
         assert closing.sched.statuses[TASK_ID] == ['merge-deferred']
         assert closing.consumed == []
-        assert closing.unclosed(TASK_ID) == [(1, 'info')]
+        assert closing.unclosed(TASK_ID) == []
 
 
 class TestNoSuchTask:
@@ -353,6 +408,16 @@ class TestAlreadyOnMain:
         assert closing.unclosed(TASK_ID) == [(1, 'info')]
         assert closing.consumed == []
 
+    async def test_a_second_unclosed_outcome_files_no_second_record(self, closing: _Closing) -> None:
+        sc = landing_scene(closing.tmp_path / 'repo', UNLANDED_BRANCH_SCENE)
+        await closing.park(TASK_ID, sc.metadata)
+        closer = closing.closer(_scene_git_ops(sc))
+
+        for _ in range(2):
+            await closer.settle(already_on_main())
+
+        assert closing.unclosed(TASK_ID) == [(1, 'info')]
+
     async def test_unreadable_landing_evidence_is_a_detector_fault_not_an_unattributed_landing(
         self, closing: _Closing,
     ) -> None:
@@ -370,7 +435,7 @@ class TestAlreadyOnMain:
         assert results == [CarrierSettled.EVIDENCE_UNREADABLE] * 2
         assert closing.sched.statuses[TASK_ID] == ['merge-deferred']
         assert closing.unattributed(TASK_ID) == []
-        assert closing.unclosed(TASK_ID) == [(1, 'info')]
+        assert closing.unclosed(TASK_ID) == []
         # Two git_errors against a rate of one trip the detector's storm escape
         # in the closer's own queue, whatever the process-wide tally held before.
         storms = closing.queue.get_by_task(LANDING_GIT_ERROR_STORM_SENTINEL, status='pending')
@@ -465,19 +530,208 @@ class TestRefusedWrites:
         assert closing.sched.statuses[TASK_ID] == ['merge-deferred']
         assert closing.conflicts.rejections == []
         assert closing.consumed == []
-        assert closing.unclosed(TASK_ID) == [(1, 'info')]
+        assert closing.unclosed(TASK_ID) == []
 
-    async def test_a_second_unclosed_outcome_files_no_second_record(self, closing: _Closing) -> None:
+
+@dataclass(frozen=True)
+class Outage:
+    """A cause that stops a landing from settling for a while, and the landing it stops."""
+
+    outcome: CarrierSettled
+    scene: GitScene[LandingFacts]
+    landing: Callable[[Scenario], UnawaitedLanding]
+    begin: Callable[[_Closing, Scenario], object]
+    end: Callable[[_Closing, Scenario], object]
+    done: Callable[[Scenario], tuple[str, str | None]]
+    """The provenance kind and commit of the done written once the outage is over."""
+
+
+def _landed_in(sc: Scenario) -> UnawaitedLanding:
+    assert sc.landed_sha is not None
+    return landed(sc.landed_sha)
+
+
+STORE_UNREADABLE = Outage(
+    outcome=CarrierSettled.STATUS_UNREADABLE,
+    scene=MERGED_LANDING_SCENE,
+    landing=_landed_in,
+    begin=lambda closing, sc: closing.sched.unreadable_status.add(TASK_ID),
+    end=lambda closing, sc: closing.sched.unreadable_status.clear(),
+    done=lambda sc: ('merged', sc.landed_sha),
+)
+STORE_REFUSES = Outage(
+    outcome=CarrierSettled.WRITE_REFUSED,
+    scene=MERGED_LANDING_SCENE,
+    landing=_landed_in,
+    begin=lambda closing, sc: setattr(closing.sched, 'refusal', RuntimeError('store refused the write')),
+    end=lambda closing, sc: setattr(closing.sched, 'refusal', None),
+    done=lambda sc: ('merged', sc.landed_sha),
+)
+BRANCH_REF_MISSING = Outage(
+    outcome=CarrierSettled.EVIDENCE_UNREADABLE,
+    scene=REBASED_LANDING_SCENE,
+    landing=lambda sc: already_on_main(),
+    begin=lambda closing, sc: sc.repo.git('branch', '-D', BRANCH),
+    end=lambda closing, sc: sc.repo.git('branch', BRANCH, sc.branch_tip_sha),
+    done=lambda sc: ('found_on_main', sc.main_sha),
+)
+EVERY_OUTAGE = pytest.mark.parametrize(
+    'outage', [STORE_UNREADABLE, STORE_REFUSES, BRANCH_REF_MISSING],
+    ids=lambda outage: outage.outcome.value,
+)
+
+
+async def _parked_scene(closing: _Closing, scene: GitScene[LandingFacts]) -> Scenario:
+    sc = landing_scene(closing.tmp_path / 'repo', scene)
+    await closing.park(TASK_ID, sc.metadata)
+    return sc
+
+
+def _assert_closed(closing: _Closing, done: tuple[str, str | None]) -> None:
+    """The carrier is done at *done*'s kind and commit, and the closer has nothing left to do for it."""
+    assert closing.sched.statuses[TASK_ID] == ['merge-deferred', 'done']
+    provenance = closing.sched.provenance[TASK_ID]
+    assert (provenance['kind'], provenance['commit']) == done
+    assert closing.queue.get_by_task(TASK_ID, status='pending') == []
+    assert closing.consumed == [TASK_ID]
+    assert closing.journal().all() == ()
+
+
+class TestRetries:
+    @EVERY_OUTAGE
+    @pytest.mark.defect('explore:20270102T052435:1')
+    async def test_a_landing_an_outage_stopped_settles_once_it_is_over(
+        self, closing: _Closing, outage: Outage,
+    ) -> None:
+        sc = await _parked_scene(closing, outage.scene)
+        closer = closing.closer(_scene_git_ops(sc))
+        outage.begin(closing, sc)
+        closer.note_unawaited_landing(outage.landing(sc))
+        assert [result for _, result in await closing.schedule.run_all()] == [outage.outcome]
+        await closer.retry_unsettled()
+        assert closing.sched.statuses[TASK_ID] == ['merge-deferred']
+
+        outage.end(closing, sc)
+        await closer.retry_unsettled()
+
+        _assert_closed(closing, outage.done(sc))
+
+    @EVERY_OUTAGE
+    @pytest.mark.defect('explore:20270102T052435:1')
+    async def test_a_restarted_process_settles_what_the_last_one_could_not(
+        self, closing: _Closing, outage: Outage,
+    ) -> None:
+        sc = await _parked_scene(closing, outage.scene)
+        outage.begin(closing, sc)
+        closing.closer(_scene_git_ops(sc)).note_unawaited_landing(outage.landing(sc))
+        assert [result for _, result in await closing.schedule.run_all()] == [outage.outcome]
+
+        outage.end(closing, sc)
+        closing.closer(_scene_git_ops(sc)).resume_unsettled()
+        await closing.schedule.run_all()
+
+        _assert_closed(closing, outage.done(sc))
+
+    @pytest.mark.defect('explore:20270102T052435:1')
+    async def test_a_process_that_stops_before_its_first_settle_leaves_it_to_the_next(
+        self, closing: _Closing,
+    ) -> None:
+        sc = await _parked_scene(closing, MERGED_LANDING_SCENE)
+        closing.closer(_scene_git_ops(sc)).note_unawaited_landing(_landed_in(sc))
+        closing.schedule.drop_all()
+
+        closing.closer(_scene_git_ops(sc)).resume_unsettled()
+        await closing.schedule.run_all()
+
+        _assert_closed(closing, ('merged', sc.landed_sha))
+
+    async def test_a_settle_cancelled_midway_leaves_its_landing_to_the_next_process(
+        self, closing: _Closing,
+    ) -> None:
+        sc = await _parked_scene(closing, MERGED_LANDING_SCENE)
+        closing.sched = sched = BlockingScheduler()
+        await closing.park(TASK_ID, sc.metadata)
+        settling = asyncio.create_task(closing.closer(_scene_git_ops(sc)).settle(_landed_in(sc)))
+        await wait_responsive(sched.writing.wait(), timeout=30.0, label='the done-write to begin')
+
+        settling.cancel()
+        await asyncio.gather(settling, return_exceptions=True)
+
+        assert settling.cancelled()
+        assert [entry.landing for entry in closing.journal().all()] == [_landed_in(sc)]
+
+    async def test_a_note_and_a_retry_pass_together_write_done_once(self, closing: _Closing) -> None:
+        sc = await _parked_scene(closing, MERGED_LANDING_SCENE)
+        closing.sched = YieldingScheduler()
+        await closing.park(TASK_ID, sc.metadata)
+        closer = closing.closer(_scene_git_ops(sc))
+        closer.note_unawaited_landing(_landed_in(sc))
+
+        await asyncio.gather(closing.schedule.run_all(), closer.retry_unsettled())
+
+        _assert_closed(closing, ('merged', sc.landed_sha))
+
+    async def test_a_process_with_nothing_unsettled_schedules_nothing(self, closing: _Closing) -> None:
+        sc = await _parked_scene(closing, MERGED_LANDING_SCENE)
+
+        closing.closer(_scene_git_ops(sc)).resume_unsettled()
+
+        assert closing.schedule.scheduled == []
+
+
+class TestSettledLandingsAreNotRetried:
+    """Every outcome but the three an outage causes takes the landing out of the journal."""
+
+    async def _settle(
+        self, closing: _Closing, sc: Scenario, landing: UnawaitedLanding,
+    ) -> CarrierSettled:
+        closing.closer(_scene_git_ops(sc)).note_unawaited_landing(landing)
+        [(_, result)] = await closing.schedule.run_all()
+        return result
+
+    async def test_a_landing_that_names_no_task(self, closing: _Closing) -> None:
         sc = landing_scene(closing.tmp_path / 'repo', MERGED_LANDING_SCENE)
         assert sc.landed_sha is not None
-        await closing.park(TASK_ID, sc.metadata)
-        closing.sched.refusal = RuntimeError('store refused the done write')
-        closer = closing.closer(_scene_git_ops(sc))
 
-        for _ in range(2):
-            await closer.settle(landed(sc.landed_sha))
+        result = await self._settle(closing, sc, landed(sc.landed_sha, tid='deploy-x', branch='deploy-x'))
 
-        assert closing.unclosed(TASK_ID) == [(1, 'info')]
+        assert result is CarrierSettled.NOT_PARKED
+        assert closing.journal().all() == ()
+
+    async def test_a_task_no_longer_parked(self, closing: _Closing) -> None:
+        sc = await _parked_scene(closing, MERGED_LANDING_SCENE)
+        await closing.sched.set_task_status(TASK_ID, 'pending')
+
+        result = await self._settle(closing, sc, _landed_in(sc))
+
+        assert result is CarrierSettled.NOT_PARKED
+        assert closing.journal().all() == ()
+
+    async def test_a_task_a_workflow_holds(self, closing: _Closing) -> None:
+        sc = await _parked_scene(closing, MERGED_LANDING_SCENE)
+        closing.sched.held.add(TASK_ID)
+
+        result = await self._settle(closing, sc, _landed_in(sc))
+
+        assert result is CarrierSettled.WORKFLOW_HELD
+        assert closing.journal().all() == ()
+
+    async def test_a_refuted_landing(self, closing: _Closing) -> None:
+        sc = await _parked_scene(closing, UNLANDED_BRANCH_SCENE)
+
+        result = await self._settle(closing, sc, already_on_main())
+
+        assert result is CarrierSettled.LANDING_REFUTED
+        assert closing.journal().all() == ()
+
+    async def test_a_done_write_refused_as_stale(self, closing: _Closing) -> None:
+        sc = await _parked_scene(closing, MERGED_LANDING_SCENE)
+        closing.sched.refusal = _stale(TASK_ID)
+
+        result = await self._settle(closing, sc, _landed_in(sc))
+
+        assert result is CarrierSettled.STALE_EVIDENCE
+        assert closing.journal().all() == ()
 
 
 async def test_a_noted_landing_schedules_one_settle_labelled_with_the_task(
@@ -495,14 +749,14 @@ async def test_a_noted_landing_schedules_one_settle_labelled_with_the_task(
     assert closing.sched.provenance[TASK_ID]['kind'] == 'merged'
 
 
-async def test_a_landing_that_cannot_be_scheduled_is_logged_and_never_raises(
+async def test_a_landing_that_cannot_be_scheduled_is_logged_and_left_to_a_later_pass(
     closing: _Closing, caplog: pytest.LogCaptureFixture,
 ) -> None:
     sc = landing_scene(closing.tmp_path / 'repo', MERGED_LANDING_SCENE)
     assert sc.landed_sha is not None
     await closing.park(TASK_ID, sc.metadata)
 
-    def refuse(coro: Coroutine[Any, Any, CarrierSettled], *, label: str) -> None:
+    def refuse(coro: Coroutine[Any, Any, Any], *, label: str) -> None:
         raise RuntimeError(f'the loop is closing; {label} not scheduled')
 
     closer = dataclasses.replace(closing.closer(_scene_git_ops(sc)), schedule=refuse)
@@ -515,6 +769,10 @@ async def test_a_landing_that_cannot_be_scheduled_is_logged_and_never_raises(
     # The unscheduled settle is closed, not left to be collected unawaited.
     assert [w for w in caught if 'never awaited' in str(w.message)] == []
     assert closing.sched.statuses[TASK_ID] == ['merge-deferred']
+
+    await closer.retry_unsettled()
+
+    _assert_closed(closing, ('merged', sc.landed_sha))
 
 
 # ---------------------------------------------------------------------------
