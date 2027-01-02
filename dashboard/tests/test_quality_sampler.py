@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import os
 import sqlite3
 from collections.abc import AsyncIterator
@@ -20,7 +21,8 @@ from shared.project_id import project_id_for_root
 from shared.project_layout import runs_db
 from shared.quality_series.landings import GitCrossCheck
 from shared.quality_series.rows import FIRST_UNIT_GIT_FLOOR_S
-from shared.tasks_db_readonly import TaskDbUnreadable, connect_ro
+from shared.runs_read.query import open_runs_db
+from shared.tasks_db_readonly import SqliteStore, TaskDbProblem, TaskDbUnreadable
 
 from dashboard.config import DashboardConfig
 from dashboard.data.quality_sampler import (
@@ -169,15 +171,60 @@ async def _assert_one_gap(
 async def test_an_absent_runs_db_is_a_gap_naming_the_refusal(
     conn: aiosqlite.Connection, project: QualityProject,
 ) -> None:
-    """The refusal's own fields, not its remedy prose, which is written for tasks.db."""
+    """The refusal's own fields, not its remedy prose."""
     runs_db(project.root).unlink()
     with pytest.raises(TaskDbUnreadable) as refusal:
-        connect_ro(runs_db(project.root))
+        open_runs_db(runs_db(project.root))
     now = _settled(project)
 
     await collect_quality(conn, [project.root], now=now)
 
     await _assert_one_gap(conn, project, now, f'TaskDbUnreadable: {refusal.value.path}: absent')
+
+
+def _warnings(caplog: pytest.LogCaptureFixture) -> list[logging.LogRecord]:
+    return [r for r in caplog.records if r.name == 'dashboard.data.quality_sampler']
+
+
+async def test_an_absent_runs_db_is_logged_once_per_absence_without_a_traceback(
+    conn: aiosqlite.Connection, project: QualityProject, caplog: pytest.LogCaptureFixture,
+) -> None:
+    caplog.set_level(logging.WARNING, logger='dashboard.data.quality_sampler')
+    path = runs_db(project.root)
+    stored = path.read_bytes()
+    path.unlink()
+
+    await collect_quality(conn, [project.root], now=_settled(project))
+    await collect_quality(conn, [project.root], now=_settled(project) + timedelta(minutes=10))
+
+    [record] = _warnings(caplog)
+    assert record.levelno == logging.WARNING
+    assert record.exc_info is None
+    assert f'{path}: absent' in record.getMessage()
+
+    path.write_bytes(stored)
+    await collect_quality(conn, [project.root], now=_settled(project) + timedelta(minutes=20))
+    path.unlink()
+    caplog.clear()
+    await collect_quality(conn, [project.root], now=_settled(project) + timedelta(minutes=30))
+
+    assert [r.exc_info for r in _warnings(caplog)] == [None]
+
+
+async def test_any_other_refusal_is_a_runs_db_one_logged_with_its_traceback_on_every_tick(
+    conn: aiosqlite.Connection, project: QualityProject, caplog: pytest.LogCaptureFixture,
+) -> None:
+    caplog.set_level(logging.WARNING, logger='dashboard.data.quality_sampler')
+    runs_db(project.root).write_bytes(b'')
+
+    await collect_quality(conn, [project.root], now=_settled(project))
+    await collect_quality(conn, [project.root], now=_settled(project) + timedelta(minutes=10))
+
+    refusals = [r.exc_info[1] for r in _warnings(caplog) if r.exc_info]
+    assert len(refusals) == 2
+    for refusal in refusals:
+        assert isinstance(refusal, TaskDbUnreadable)
+        assert (refusal.store, refusal.reason) == (SqliteStore.RUNS, TaskDbProblem.EMPTY_STUB)
 
 
 async def test_a_sample_write_that_fails_leaves_a_gap_naming_the_failure(

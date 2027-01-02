@@ -257,24 +257,49 @@ async def test_an_absent_runs_db_records_the_refusal_and_keeps_the_previous_stat
     )
 
 
-async def test_an_absent_runs_db_is_refused_as_a_runs_db(
+def _warnings(caplog: pytest.LogCaptureFixture) -> list[logging.LogRecord]:
+    return [r for r in caplog.records if r.name == 'dashboard.data.quality_marker_sampler']
+
+
+async def test_an_absent_runs_db_is_logged_once_per_absence_without_a_traceback(
     conn: aiosqlite.Connection, project: Root, factory: Path, no_curated: Path,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
+    caplog.set_level(logging.WARNING, logger='dashboard.data.quality_marker_sampler')
     project.runs_db.unlink()
 
-    with caplog.at_level(logging.WARNING, logger='dashboard.data.quality_marker_sampler'):
-        await _tick(conn, [project.root], factory, no_curated)
+    await _tick(conn, [project.root], factory, no_curated)
+    await _tick(conn, [project.root], factory, no_curated)
 
-    (record,) = [r for r in caplog.records if r.getMessage().startswith('Quality marker refresh failed')]
-    assert record.exc_info is not None
-    refusal = record.exc_info[1]
-    assert isinstance(refusal, TaskDbUnreadable)
-    assert refusal.store is SqliteStore.RUNS
-    assert refusal.reason is TaskDbProblem.ABSENT
-    stored = await read_marker_state(conn, project.project_id)
-    assert stored is not None
-    assert stored.failure == f'TaskDbUnreadable: {refusal.path}: absent'
+    [record] = _warnings(caplog)
+    assert record.levelno == logging.WARNING
+    assert record.exc_info is None
+    assert f'{project.runs_db}: absent' in record.getMessage()
+
+    write_project_runs_db(project.root, REVIEWER_FLIP)
+    await _tick(conn, [project.root], factory, no_curated)
+    project.runs_db.unlink()
+    caplog.clear()
+    await _tick(conn, [project.root], factory, no_curated)
+
+    assert [r.exc_info for r in _warnings(caplog)] == [None]
+
+
+async def test_any_other_refusal_is_logged_with_its_traceback_on_every_tick(
+    conn: aiosqlite.Connection, project: Root, factory: Path, no_curated: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    caplog.set_level(logging.WARNING, logger='dashboard.data.quality_marker_sampler')
+    project.runs_db.write_bytes(b'')
+
+    await _tick(conn, [project.root], factory, no_curated)
+    await _tick(conn, [project.root], factory, no_curated)
+
+    refusals = [r.exc_info[1] for r in _warnings(caplog) if r.exc_info]
+    assert len(refusals) == 2
+    for refusal in refusals:
+        assert isinstance(refusal, TaskDbUnreadable)
+        assert (refusal.store, refusal.reason) == (SqliteStore.RUNS, TaskDbProblem.EMPTY_STUB)
 
 
 def _put_git_first_on_path(monkeypatch: pytest.MonkeyPatch, directory: Path, body: str) -> None:
