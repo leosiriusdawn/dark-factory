@@ -1491,6 +1491,25 @@ class TestSettleDispatch:
         cohorts = store.journal.pending('proj', after_seq=0, limit=10).cohorts
         assert cohorts == (DispatchCohort('proj', 'A', _JOURNAL_AT, OverrideSource.OPERATOR, 1),)
 
+    @pytest.mark.parametrize('main_health_fix', [False, True])
+    def test_armed_reserve_now_ends_and_the_rest_of_the_row_stays(
+        self, tmp_path: Path, main_health_fix: bool,
+    ) -> None:
+        store = _journal_store(tmp_path)
+        if main_health_fix:
+            store.pin_main_health_fix('proj', 'A')
+        else:
+            store.set_override('proj', 'A', reserve_now=True, boost_tier='high')
+        armed = store.get_overrides('proj')['A']
+        assert armed.reserve_now is True
+
+        assert store.settle_dispatch('proj', 'A', dispatched_at=_JOURNAL_AT) is False
+
+        settled = store.get_overrides('proj')['A']
+        assert settled.reserve_now is False
+        assert (settled.source, settled.pinned, settled.pin_order, settled.boost_tier) == (
+            armed.source, armed.pinned, armed.pin_order, armed.boost_tier)
+
     @pytest.mark.parametrize('pinned', [False, None])
     def test_unpinned_or_absent_records_nothing(self, tmp_path: Path, pinned: bool | None) -> None:
         from shared.pin_vocab import PinActor

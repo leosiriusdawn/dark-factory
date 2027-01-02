@@ -163,8 +163,8 @@ class TestReserveNowConsumedShortCircuit:
     async def test_reserve_now_consumed_emitted_when_parks_install(self, schedulers: Schedulers, tmp_path):
         """reserve_now_consumed fires when parks are installed for reserve_now=True task.
 
-        Mirrors TestReserveNowShortCircuit setup: A's modules are pre-held so
-        parks survive the tick.  Asserts:
+        A's modules are pre-held, so A cannot start and its parks survive the
+        tick.  Asserts:
         (a) exactly one reserve_now_consumed event with task_id='A',
             data['modules'] covering A's modules, data['priority'] = A's tier;
         (b) NO reservation_installed event with data.get('reason') == 'reserve_now'

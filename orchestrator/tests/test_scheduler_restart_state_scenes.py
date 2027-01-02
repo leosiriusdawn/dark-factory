@@ -1,4 +1,4 @@
-"""Restart tests for the scheduler state the register marks rebuilt and no other test restarts.
+"""Restart tests for the scheduler state the register marks rebuilt or restored and no other test restarts.
 
 The register is ``orchestrator/src/orchestrator/scheduler_restart_state.py``.
 Each test here builds a fresh Scheduler through its public constructor over
@@ -63,6 +63,31 @@ def restore_working_hold(scheduler: Scheduler, task_id: str, key: str) -> None:
         attempt_origin=AttemptOrigin.REJOIN_STAMP, waiting_since=NOW,
     )
     assert taken.acquired == (key,)
+
+
+@pytest.mark.parametrize(('armed', 'winner'), [(True, None), (False, 'L')])
+async def test_a_restarted_scheduler_reinstalls_a_reserve_now_park_from_its_row(
+    schedulers: Schedulers, tmp_path: Path, armed: bool, winner: str | None,
+) -> None:
+    overrides = OverrideStore(tmp_path / 'overrides.db')
+    if armed:
+        overrides.set_override(str(tmp_path), 'Q', reserve_now=True)
+    rows = [
+        make_task('Q', 'high', ['a.py', 'b.py']),
+        make_task('L', 'low', ['a.py']),
+        make_task('H', 'low', ['b.py'], status='in-progress'),
+    ]
+
+    for process in PROCESSES:
+        scheduler = start(schedulers, tmp_path, override_store=overrides)
+        restore_working_hold(scheduler, 'H', 'b.py')
+
+        assert await pick(scheduler, *rows) == winner, process
+        assert ('Q' in scheduler.get_state_snapshot().parks) is armed, process
+
+    if armed:
+        scheduler.release('H')
+        assert await pick(scheduler, *rows) == 'Q'
 
 
 @pytest.mark.parametrize(('holder_depends_on', 'winner'), [(['P'], 'P'), ([], None)])

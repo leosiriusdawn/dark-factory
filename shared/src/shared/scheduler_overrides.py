@@ -881,12 +881,13 @@ class OverrideStore:
         dispatched_at: datetime,
         actor: PinActor = PinActor.ORCHESTRATOR,
     ) -> bool:
-        """Record the pin *task_id* held at dispatch, and release a watchdog row.
+        """Record the pin *task_id* held at dispatch, and end what the dispatch fulfils.
 
         A pinned task gets a ``dispatch_pin_cohorts`` row carrying its source
-        and order at *dispatched_at*.  A row the watchdog owns is deleted in
-        the same transaction, as :meth:`release_watchdog_pin` would.  Returns
-        True iff a row was deleted.
+        and order at *dispatched_at*.  In the same transaction a row the
+        watchdog owns is deleted, as :meth:`release_watchdog_pin` would, and
+        any other row's armed ``reserve_now`` is cleared, leaving the rest of
+        the row as it was.  Returns True iff a row was deleted.
         """
         if dispatched_at.tzinfo is None:
             raise OverrideValidationError(
@@ -894,15 +895,15 @@ class OverrideStore:
             )
         with self._journaled_write(
             project_root, reason=PinTransitionReason.DISPATCH_RELEASE, actor=actor,
-        ) as (conn, _):
+        ) as (conn, at):
             row = conn.execute(
-                'SELECT source, pinned, pin_order FROM overrides '
+                'SELECT source, pinned, pin_order, reserve_now FROM overrides '
                 'WHERE project_root=? AND task_id=?',
                 (project_root, task_id),
             ).fetchone()
             if row is None:
                 return False
-            source, pinned, pin_order = row
+            source, pinned, pin_order, reserve_now = row
             if pinned:
                 conn.execute(
                     'INSERT OR IGNORE INTO dispatch_pin_cohorts '
@@ -914,6 +915,10 @@ class OverrideStore:
                     ),
                 )
             if source != OverrideSource.STARVATION_WATCHDOG:
+                if reserve_now:
+                    conn.execute(
+                        _CLEAR_FIELD_SQL['reserve_now'], (at.isoformat(), project_root, task_id),
+                    )
                 return False
             conn.execute(
                 'DELETE FROM overrides WHERE project_root=? AND task_id=? AND source=?',

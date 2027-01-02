@@ -41,6 +41,8 @@ PIN_PHASE = NotSchedulingState('held by one pin phase and dropped with it; no de
 HELD_KEY_INDEX = NotSchedulingState(
     'a lookup view of ModuleLockTable._held, rewritten by the same call that writes it, so what a restart rebuilds there it rebuilds here')
 LAST_TICK_ANSWER = NotSchedulingState("the last tick's answer, which every tick resets before the run loop reads it")
+LAST_PASS_ROWS = NotSchedulingState(
+    "compared with this pass's rows only to release parks this process installed, and a restarted process has installed none")
 STREAK_STORAGE = NotSchedulingState(
     'the storage every streak counter has; what losing one counter means is the entry of the attribute holding it')
 
@@ -70,7 +72,6 @@ DISPATCHES = Dropped('a restart ends every dispatch and workflow, and what is ke
 
 MID_WORK_HOLD = Dropped(
     "a task that was working holds nothing until its next start, so another task may take its keys first", OwnerTask(13856))
-RESERVE_NOW_PARK = Dropped('the owner loses its reservation: its reserve_now flag was cleared before the park was installed', OwnerTask(15761))
 
 SCENES = TESTS + 'test_scheduler_restart_state_scenes.py'
 RECOVERED_HOLDS = TESTS + 'test_recovered_merge_holds.py'
@@ -88,7 +89,8 @@ HELD_LOCKS = ByKind(parts=(
 PARKS = ByKind(parts=(
     ('pin park', Rebuilt("the override store's pin rows", RestartTest(
         TESTS + 'test_scheduler_pin_reservations.py', 'test_restart_rebuilds_the_reservation'))),
-    ('reserve_now park', RESERVE_NOW_PARK),
+    ('reserve_now park', Restored("the override store's armed reserve_now rows", RestartTest(
+        SCENES, 'test_a_restarted_scheduler_reinstalls_a_reserve_now_park_from_its_row'))),
 ))
 MAIN_CONFLICTS = ByKind(parts=(
     ('verdict', Restored('the main-replay-conflict ledger', RestartTest(
@@ -206,10 +208,11 @@ ENTRIES: Entries = (
         '_backfill_outcomes', '_backfill_outcomes_factor', '_blocked_task_ids_in_window', '_blocked_transitions',
         '_fallback_warned', '_heal_lookup_failing', '_last_cap_report', '_last_dispatch_deferred_log', '_last_snapshot_payload',
         '_last_snapshot_write_ts', '_override_store_warned', '_park_stop_trip_evidence_ts',
-        '_prev_overrides_snapshot', '_psi_degradation_logged_at', '_recovery_queue_absent_emitted', '_snapshot_guard_warned',
+        '_psi_degradation_logged_at', '_recovery_queue_absent_emitted', '_snapshot_guard_warned',
         '_streak_delivered_check_error', '_streak_delivered_hold', '_streak_fm_read_failure', '_streak_hold',
         '_streak_local_backfill', '_streak_milestone_malformed', '_streak_park_install_blocked',
         '_warm_base_hard_down_since', '_warm_base_l2_promoted', '_withheld_for_remote_attempts'), OBSERVED),
+    *_held('scheduler.py', 'Scheduler', ('_prev_overrides_snapshot',), LAST_PASS_ROWS),
     *_held('scheduler.py', 'Scheduler', ('_last_tick_reserve_hold',), LAST_TICK_ANSWER),
     *_held('scheduler.py', 'Scheduler', ('_restored_holds',), Rebuilt(HOLD_ROWS, RestartTest(
         RECOVERED_HOLDS, 'TestOneStatusRuleForAStampOwnedHold::test_across_a_restart'))),
