@@ -96,7 +96,7 @@ NO_ROWS_KIND_BY_SECTION = {
     'predicted pass against verdict': 'rule_plan',
     'culprits returned unchanged and passed': 'merge_scan',
     'cleared members later named culprit': 'cleared',
-    'verify time torn down behind a red batch, by batch size': 'merge_verify_cancelled',
+    "verify time a cascade cancelled, by the cancelled batch's own size": 'merge_verify_cancelled',
     'builds cut short': 'chain_build',
     'queue depth by day': 'merge_heartbeat',
     'queued to first verify, by day of landing': 'merge_finalized',
@@ -845,7 +845,7 @@ def torn_down_lines(observations: list[Row], cancels: list[Row]) -> list[str]:
             verifies[data['batch_size']] += 1
             torn[data['batch_size']] += data['elapsed_ms'] / 1000 if data['cause'] == 'cascade' else 0.0
     lines = [
-        f'  {size} own members: {torn[size]:.1f}s of {total[size]:.1f}s torn down '
+        f'  {size} own members: {torn[size]:.1f}s of {total[size]:.1f}s cancelled by a cascade '
         f'({f"{torn[size] / total[size]:.2f}" if total[size] else "-"}), n {verifies[size]}'
         for size in sorted(total)
     ]
@@ -881,7 +881,7 @@ class TestTornDownAndCutShort:
         cancels = await scene_rows(scene.events_db, EventType.merge_verify_cancelled, now)
         assert ('cascade', 2) in [(row['data']['cause'], row['data']['batch_size']) for row in cancels]
         observations = await scene_rows(scene.events_db, EventType.merge_observation, now)
-        assert out['verify time torn down behind a red batch, by batch size'] == torn_down_lines(observations, cancels)
+        assert out["verify time a cascade cancelled, by the cancelled batch's own size"] == torn_down_lines(observations, cancels)
 
     async def test_with_no_cancel_of_a_recorded_size_no_share_is_printed(self, tmp_path, capsys):
         """A batch of 2 passes; then the one cancel a parked gate's shutdown teardown writes.
@@ -909,7 +909,7 @@ class TestTornDownAndCutShort:
         out = await readout_of_scene(scene, capsys)
 
         assert out['batch sizes'] == ['  2 own members: 1']
-        assert out['verify time torn down behind a red batch, by batch size'] == [
+        assert out["verify time a cascade cancelled, by the cancelled batch's own size"] == [
             no_rows_line('sized merge_verify_cancelled'), '  size not recorded: 1',
         ]
 
