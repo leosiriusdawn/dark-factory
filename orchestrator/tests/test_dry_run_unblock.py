@@ -27,6 +27,7 @@ from _orch_helpers import (
     stamp_stock_routing_config,
 )
 from _packaged_defaults import load_packaged_defaults
+from pydantic import ValidationError
 from shared.account_reserve import WorkClass, WorkKind, resolve_work_class
 from shared.agent_failure import AgentFailureKind, classify_agent_failure
 from shared.cap_markers import REAL_CLI_CAP_HIT_MESSAGES
@@ -46,7 +47,12 @@ from orchestrator.agents.invoke import invoke_agent
 from orchestrator.agents.lane_task_guidance import UNLINKED_TASK_STATE_GUIDANCE
 from orchestrator.agents.tool_surface import named_surfaces
 from orchestrator.artifacts import TaskArtifacts
-from orchestrator.config import OrchestratorConfig, TranscriptArchiveConfig
+from orchestrator.config import (
+    RELOADABLE_FIELDS,
+    OrchestratorConfig,
+    TranscriptArchiveConfig,
+    UnblockAutoConfig,
+)
 from orchestrator.dry_run_unblock import _TASK_EMPTY_STATE, _TASK_UNAVAILABLE_STATE
 from orchestrator.mcp_lifecycle import ESCALATION_IDENTITY_ENV
 from orchestrator.scheduler import Scheduler
@@ -78,6 +84,22 @@ class TestUnblockAutoConfigDefaults:
         assert ua.attended_b3_enabled is False
         assert ua.b3_merge_cap_per_24h == 6
         assert ua.b3_proposal_keep_last == 5
+        assert ua.per_task_max_investigations_24h == 15
+        assert ua.per_task_budget_usd == pytest.approx(12.0)
+
+    @pytest.mark.parametrize(
+        'never_investigates',
+        [{'per_task_max_investigations_24h': 0}, {'per_task_budget_usd': 0.0}],
+    )
+    def test_a_per_task_cap_that_refuses_everything_is_rejected(self, never_investigates):
+        with pytest.raises(ValidationError):
+            UnblockAutoConfig(**never_investigates)
+
+    def test_the_per_task_caps_are_hot_reloadable(self):
+        assert {
+            'unblock_auto.per_task_max_investigations_24h',
+            'unblock_auto.per_task_budget_usd',
+        } <= RELOADABLE_FIELDS
 
     def test_defaults_yaml_has_unblock_auto_section(self):
         data = load_packaged_defaults()
