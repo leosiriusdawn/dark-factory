@@ -232,7 +232,7 @@ class TestWhatAVerifyRestsOn:
     def test_a_leg_rests_on_replays_when_a_unit_replayed_or_a_program_was_left_out(self):
         replayed = unit_report(_ADDS, decision=_DECISION.REPLAY, cites=docs.Citation(3, 7))
         would = unit_report(_PLATE, decision=_DECISION.WOULD_REPLAY, cites=docs.Citation(4, 7))
-        left_out = docs.ProgramTests('fixture-core@debug', ('tests::adds',))
+        left_out = docs.LeftOutProgram('fixture-core@debug', ('tests::adds',), docs.BuildCitation(5, 7))
 
         assert _session(report_=report(units=(replayed,))).replayed is True
         assert _session(report_=report(left_out=(left_out,))).replayed is True
@@ -257,7 +257,7 @@ class TestEventFields:
             ),
             recordings=(run(_BEAM),),
             built=(docs.ProgramTests('reify-eval::harness_modal@debug', ('beam::cantilever',)),),
-            left_out=(docs.ProgramTests('fixture-core@debug', ('tests::adds',)),),
+            left_out=(docs.LeftOutProgram('fixture-core@debug', ('tests::adds',), docs.BuildCitation(5, 7)),),
             not_recorded={docs.NotRecordedReason.FAILED: 1},
         )
         lint = report(

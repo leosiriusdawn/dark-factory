@@ -27,7 +27,7 @@ LOG, ON = docs.ClassState.LOG, docs.ClassState.ON
 NOT_YET = os.EX_TEMPFAIL
 _HOUR, _DAY = timedelta(hours=1), timedelta(days=1)
 _UNIT_OF = {RUST: rust_unit('beam::cantilever'), INFRA: 'scripts/check.sh'}
-_LEFT_OUT = docs.ProgramTests(PROGRAM, ('beam::cantilever',))
+_LEFT_OUT = docs.LeftOutProgram(PROGRAM, ('beam::cantilever',), docs.BuildCitation(1, 7))
 
 
 class _Project:
@@ -50,7 +50,7 @@ class _Project:
     def verify(
         self, unit_class: docs.TestUnitClass | None = RUST, *, ago: timedelta = _HOUR, host: str = 'runner-1',
         role: VerifyRole = 'merge', decision: docs.TestUnitDecision = docs.TestUnitDecision.WOULD_REPLAY,
-        left_out: tuple[docs.ProgramTests, ...] = (), event: int = 7,
+        left_out: tuple[docs.LeftOutProgram, ...] = (), event: int = 7,
     ) -> None:
         """A verify admitted *ago* that decided one unit of *unit_class* so, or none."""
         shown = () if unit_class is None else (

@@ -623,7 +623,7 @@ class TestCounting:
         ('merge', (_replayed(rust_unit('beam::a')),), (), {state.SightingKind.HELD, state.SightingKind.REPLAYED}),
         ('task', (_checked(rust_unit('beam::a')),), (), set()),
         ('task', (_replayed(rust_unit('beam::a')),), (), {state.SightingKind.REPLAYED}),
-        ('task', (), (docs.ProgramTests(PROGRAM, ('beam::a',)),), {state.SightingKind.LEFT_OUT}),
+        ('task', (), (docs.LeftOutProgram(PROGRAM, ('beam::a',), docs.BuildCitation(1, 7)),), {state.SightingKind.LEFT_OUT}),
         ('merge', (unit_report(rust_unit('beam::a')),), (), set()),
     ], ids=['merge-held', 'merge-replayed', 'task-held', 'task-replayed', 'task-left-out', 'merge-ran'])
     async def test_what_a_verify_shows_is_remembered_for_its_class_and_host(self, store, role, units_, left_out, seen):
