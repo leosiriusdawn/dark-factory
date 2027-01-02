@@ -30,6 +30,7 @@ import enum
 import logging
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
+from datetime import timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol
 
@@ -50,7 +51,7 @@ from orchestrator.merge_lane.landing_evidence import (
 )
 from orchestrator.recovered_merge_owner import ScheduleCoro
 from orchestrator.scheduler import StaleEvidenceRejection
-from orchestrator.unsettled_landings import UnsettledLandings
+from orchestrator.unsettled_landings import UnsettledLanding, UnsettledLandings
 
 if TYPE_CHECKING:
     from escalation.queue import EscalationQueue
@@ -61,7 +62,7 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 __all__ = [
-    'AGENT_ROLE', 'GATE_SOURCE', 'RETRIED_REASONS', 'RETRY_INTERVAL_SECS',
+    'AGENT_ROLE', 'ALARM_AFTER', 'GATE_SOURCE', 'RETRIED_REASONS', 'RETRY_INTERVAL_SECS',
     'UNATTRIBUTED_CATEGORY', 'UNCLOSED_REASONS',
     'CarrierLandingCloser', 'CarrierSettled', 'CarrierTasks',
 ]
@@ -74,6 +75,9 @@ UNATTRIBUTED_CATEGORY = 'provenance_unattributed'
 #: try git cannot answer counts towards recovery_emission.landing_git_error_rate_per_hour
 #: (default 10), so one landing whose branch is gone never raises the detector-storm L1 alone.
 RETRY_INTERVAL_SECS: float = 450.0
+
+#: How long a landing may stay unsettled before one info L1 says so.
+ALARM_AFTER = timedelta(minutes=30)
 
 
 class CarrierSettled(enum.StrEnum):
@@ -127,7 +131,9 @@ class CarrierLandingCloser:
 
     After a done-write the task's landed-outbox row is consumed. An outcome in
     :data:`RETRIED_REASONS` keeps the landing in *unsettled* for the next
-    :meth:`retry_unsettled` pass; every other outcome is final and removes it.
+    :meth:`retry_unsettled` pass, and once it has been there for
+    :data:`ALARM_AFTER` files one ``info`` L1, which the closer resolves when
+    the landing settles. Every other outcome is final and removes the landing.
     A final outcome in :data:`UNCLOSED_REASONS` files one ``info`` L1, so a
     landed carrier the closer left ``merge-deferred`` is not silent. An info
     record never pins, so the abandoned-member sweep can still recover an
@@ -177,9 +183,9 @@ class CarrierLandingCloser:
 
     async def settle(self, landing: UnawaitedLanding) -> CarrierSettled:
         async with self._settling:
-            self.unsettled.note(landing)
+            entry = self.unsettled.note(landing)
             settled = await self._attempt(landing)
-            self._dispose(landing, settled)
+            self._dispose(entry, settled)
         level = logging.INFO if settled in _QUIET else logging.WARNING
         logger.log(
             level, 'Task %s: %s landing of merge request %s settled: %s',
@@ -201,10 +207,14 @@ class CarrierLandingCloser:
             )
             return CarrierSettled.WRITE_REFUSED
 
-    def _dispose(self, landing: UnawaitedLanding, settled: CarrierSettled) -> None:
+    def _dispose(self, entry: UnsettledLanding, settled: CarrierSettled) -> None:
         """Act on one attempt's outcome. A final one leaves the journal last, so a crash before that repeats it."""
         if settled in RETRIED_REASONS:
+            self._file_if_overdue(entry, settled)
             return
+        landing = entry.landing
+        # Before any record of the final outcome: _file skips a category already open.
+        self._close_overdue_record(entry, settled)
         if settled is CarrierSettled.MARKED_DONE:
             self._consume(landing.task_id)
         elif settled in UNCLOSED_REASONS:
@@ -309,8 +319,7 @@ class CarrierLandingCloser:
 
     def _file_unclosed(self, landing: UnawaitedLanding, settled: CarrierSettled) -> None:
         """File the info L1 that says a landed carrier was left as it was."""
-        tid = landing.task_id
-        reached = 'landed' if landing.kind is UnawaitedLandingKind.LANDED else 'was found already on main'
+        tid, reached = landing.task_id, _reached_main(landing)
         self._file(
             tid,
             category=MERGE_DEFERRED_ABANDONED_CATEGORY,
@@ -331,25 +340,73 @@ class CarrierLandingCloser:
             ),
         )
 
+    def _file_if_overdue(self, entry: UnsettledLanding, settled: CarrierSettled) -> None:
+        """File the one info L1 of a landing still unsettled after :data:`ALARM_AFTER`."""
+        if entry.record_id is not None or self.unsettled.age(entry) < ALARM_AFTER:
+            return
+        landing = entry.landing
+        tid, reached = landing.task_id, _reached_main(landing)
+        record_id = self._file(
+            tid,
+            category=MERGE_DEFERRED_ABANDONED_CATEGORY,
+            severity='info',
+            suggested_action='check_task_store_and_git_health',
+            summary=f'Task {tid}: carrier merge request {landing.request_id} {reached}, but the task is still not marked done ({settled.value})',
+            detail=(
+                f'Merge request {landing.request_id} for branch {landing.branch!r} {reached}, '
+                f'and no workflow awaits it. The carrier-landing closer has tried to settle '
+                f'task {tid} every {RETRY_INTERVAL_SECS / 60:g} minutes since '
+                f'{entry.noted_at.isoformat(timespec="seconds")}. The last try ended '
+                f'{settled.value}, because {RETRIED_REASONS[settled]}.\n\n'
+                'The closer keeps trying, and resolves this record itself once the landing '
+                'settles. If the task store and git are healthy and it stays open, stamp '
+                'the task done by hand with the commit that carries its work and set '
+                'metadata.merge_carrier_hold false; the next try then closes this record. '
+                'This record never pins the task. Runbook: OPERATIONS.md, "A carrier is '
+                'marked done when its request lands".'
+            ),
+        )
+        if record_id is not None:
+            self.unsettled.record_filed(entry, record_id)
+
+    def _close_overdue_record(self, entry: UnsettledLanding, settled: CarrierSettled) -> None:
+        """Best-effort: resolve the overdue record *entry* names, if it has one."""
+        if entry.record_id is None or self.escalations is None:
+            return
+        try:
+            self.escalations.resolve(
+                entry.record_id,
+                f'The landing of merge request {entry.landing.request_id} settled: {settled.value}.',
+                resolved_by=AGENT_ROLE,
+                # An unnamed action reads as 'resume', and the harness would re-pend the task.
+                resolution_action='close_only',
+            )
+        except Exception:
+            logger.warning(
+                'Task %s: resolving the overdue-landing record %s raised',
+                entry.landing.task_id, entry.record_id, exc_info=True,
+            )
+
     def _file(
         self, tid: str, *, category: str, severity: str, suggested_action: str,
         summary: str, detail: str, citation_sha: str | None = None,
-    ) -> None:
-        """Best-effort: file one L1 on *tid*, unless one of *category* is already open."""
+    ) -> str | None:
+        """Best-effort: file one L1 on *tid*, unless one of *category* is already open. The id filed, or None."""
         queue = self.escalations
         if queue is None:
             logger.warning('Task %s: no escalation queue, so nothing filed: %s', tid, summary)
-            return
+            return None
         try:
             if queue.has_open_l1(tid, category=category):
-                return
-            queue.submit(Escalation(
+                return None
+            return queue.submit(Escalation(
                 id=queue.make_id(tid), task_id=tid, agent_role=AGENT_ROLE, level=1,
                 severity=severity, category=category, suggested_action=suggested_action,
                 summary=summary[:200], detail=detail, citation_sha=citation_sha,
             ))
         except Exception:
             logger.warning('Task %s: filing the %s escalation raised', tid, category, exc_info=True)
+            return None
 
     def _record_stale(self, exc: StaleEvidenceRejection) -> None:
         if self.provenance_conflict_sink is None:
@@ -370,6 +427,10 @@ class CarrierLandingCloser:
                 'Task %s is done, but consuming its landed-outbox row raised', tid,
                 exc_info=True,
             )
+
+
+def _reached_main(landing: UnawaitedLanding) -> str:
+    return 'landed' if landing.kind is UnawaitedLandingKind.LANDED else 'was found already on main'
 
 
 _QUIET: frozenset[CarrierSettled] = frozenset({
