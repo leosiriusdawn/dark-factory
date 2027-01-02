@@ -14,17 +14,31 @@ A divergence evicts and pins its subject, and writes what it does to its class's
 transaction, so nothing is ever evicted and left to replay from its next recording before anyone
 looked at it, or without counting against the class (A8.6). What a pin is, what a divergence does to
 one and when one lifts are pins.py's.
+
+An admission is several such writes, and no other may come between them, so each runs inside admitting,
+which the processes that admit into one registry file take in turns.
 """
 
 from __future__ import annotations
 
 import asyncio
+import fcntl
 import hashlib
 import json
 import logging
+import os
 import sqlite3
 from collections import Counter
-from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
+from collections.abc import (
+    AsyncIterator,
+    Callable,
+    Collection,
+    Iterable,
+    Iterator,
+    Mapping,
+    Sequence,
+)
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field, replace
 from datetime import date, datetime
 from pathlib import Path
@@ -266,6 +280,17 @@ class TestUnitSummary:
         return any(summary.written for summary in self.classes.values())
 
 
+#: How long an admission waits for its turn. A verify's caller waits for it, so it is bounded.
+ADMISSION_WAIT_SECONDS: Final = 120.0
+_ADMISSION_RETRY_SECONDS: Final = 0.05
+#: What the lock file beside a registry file is called after that file's name.
+_ADMITTING_SUFFIX: Final = '.admitting'
+
+
+class AdmissionBusy(TimeoutError):
+    """Another admission into the registry held the turn for as long as this one would wait."""
+
+
 class TestUnitStore:
     """Async access to the test-unit tables of one registry file; each method is one thread hop
     over one connection, so a dispatcher never blocks its event loop (I7)."""
@@ -274,10 +299,12 @@ class TestUnitStore:
 
     def __init__(
         self, db_path: Path, *, busy_timeout_ms: int = 5000, clock: Callable[[], datetime] = utc_now,
+        admission_wait_seconds: float = ADMISSION_WAIT_SECONDS,
     ) -> None:
         self._db_path = db_path
         self._busy_timeout_ms = busy_timeout_ms
         self._clock = clock
+        self._admission_wait_seconds = admission_wait_seconds
 
     @classmethod
     def of(cls, project_root: Path) -> TestUnitStore:
@@ -287,6 +314,32 @@ class TestUnitStore:
     @property
     def path(self) -> Path:
         return self._db_path
+
+    @asynccontextmanager
+    async def admitting(self) -> AsyncIterator[None]:
+        """This store's turn to admit into its registry file, which one admission has at a time, whichever
+        process or access makes it; AdmissionBusy once it waited its admission wait."""
+        lock = self._db_path.with_name(self._db_path.name + _ADMITTING_SUFFIX)
+        lock.parent.mkdir(parents=True, exist_ok=True)
+        descriptor = os.open(lock, os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o644)
+        try:
+            await self._take_turn(descriptor, lock)
+            yield
+        finally:
+            os.close(descriptor)
+
+    async def _take_turn(self, descriptor: int, lock: Path) -> None:
+        now = asyncio.get_running_loop().time
+        give_up_at = now() + self._admission_wait_seconds
+        while True:
+            try:
+                fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return
+            except BlockingIOError:
+                if now() >= give_up_at:
+                    raise AdmissionBusy(
+                        f'another admission held {lock} for the {self._admission_wait_seconds:g} s this one waits') from None
+            await asyncio.sleep(_ADMISSION_RETRY_SECONDS)
 
     async def record_runs(
         self, runs: Iterable[RecordedRun], *, host: str, evidence_event_id: int, run_id: str,

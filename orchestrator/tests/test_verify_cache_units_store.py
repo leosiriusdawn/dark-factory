@@ -1056,6 +1056,7 @@ class TestOneAdmissionAtATime:
 
         assert db_path.with_name('verify_cache.db.admitting').is_file()
 
+    @pytest.mark.medium
     @pytest.mark.asyncio
     async def test_a_second_store_that_waits_enters_when_the_first_leaves(self, db_path):
         first, second = _store(db_path), _store(db_path)

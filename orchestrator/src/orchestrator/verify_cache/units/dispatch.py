@@ -26,8 +26,8 @@ could be read of it, and never fails its command. The access's settle then gives
 its no-verdict: R1 from the sessions alone, else R2, every citation of a replay and of a program left
 out backed by the store in one read, and none of a session that is not trusted because its host's
 canary failed (state.py).
-Once the verify's event is emitted, the access's admit admits what it brought (admit.py), one verify
-at a time, files what the loop has to tell (notices.py), and asks for its divergences to be filed
+Once the verify's event is emitted, the access's admit admits what it brought (admit.py), one
+admission into the registry at a time, files what the loop has to tell (notices.py), and asks for its divergences to be filed
 (filing.py) in the background.
 
 The client is built by the deployed checkout's own df_verify_units.py --build, as a subprocess,
@@ -481,7 +481,6 @@ class TestUnitsAccess:
     notices: NoticeFiling | None = None
     host: Callable[[], str] = socket.gethostname
     _client: _ClientMemo = field(default_factory=_ClientMemo, init=False, repr=False)
-    _admitting: asyncio.Lock = field(default_factory=asyncio.Lock, init=False, repr=False)
 
     @classmethod
     def on_dispatcher(
@@ -635,11 +634,7 @@ class TestUnitsAccess:
         if record.cache_use is CacheUse.NOT_ASKED:
             return
         try:
-            async with self._admitting:
-                await admit_verify(
-                    self.store, record, evidence_event_id=evidence_event_id, run_id=run_id,
-                    keep_evidence=self._keep_evidence,
-                )
+            await self.admit_or_raise(record, evidence_event_id=evidence_event_id, run_id=run_id)
         except Exception as exc:
             logger.warning(
                 'verify_cache.units.not_admitted event=%d reports=%d: %s', evidence_event_id, len(record.reports), _said(exc),
@@ -651,6 +646,16 @@ class TestUnitsAccess:
                 logger.warning('verify_cache.units.nothing_told event=%d: %s', evidence_event_id, _said(exc))
         if self.filing is not None and record.reports:
             self.filing.ask(run_id)
+
+    async def admit_or_raise(self, record: TestUnitsRecord, *, evidence_event_id: int, run_id: str) -> None:
+        """Admit what *record* brought, citing event *evidence_event_id* of run *run_id*, when it is this
+        access's turn. What diverged is pinned with its evidence kept, and neither filed nor told: admit does
+        that after a verify, for whatever is waiting."""
+        async with self.store.admitting():
+            await admit_verify(
+                self.store, record, evidence_event_id=evidence_event_id, run_id=run_id,
+                keep_evidence=self._keep_evidence,
+            )
 
     async def _keep_evidence(self, divergences: Iterable[Divergence]) -> None:
         if self.filing is not None:

@@ -281,11 +281,12 @@ class TestAnAdmissionWhileAnotherProcessAdmits:
                 await access.admit_or_raise(record, evidence_event_id=7, run_id=_RUN_ID)
             await access.filing.settled()
 
-        assert tasks.created_tasks() == []
+        assert not tasks.created_tasks()
         [pin] = await access.store.pins()
         assert (pin.subject, pin.task) == (_SHARED, None)
-        assert EvidenceFiles.of(tmp_path).directory.is_dir()
-        assert len(await access.store.pending_notices()) == 1 and escalations.get_pending() == []
+        assert len(EvidenceFiles.of(tmp_path).names()) == 1
+        assert len(await access.store.pending_notices()) == 1
+        assert not escalations.get_pending()
 
 
 @pytest.mark.usefixtures('loop_clock_held')

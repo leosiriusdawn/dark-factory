@@ -15,8 +15,9 @@ first: what its canaries found decides which of its sessions are believed at all
 bring anything, their divergences included, since one found where observing is broken says nothing
 about a test. Their evidence is kept before anything is pinned, and their reports are admitted. Then
 they are counted, and last the states of the verify's classes are decided from all of it. One
-admission of a dispatcher runs at a time: a failure's eviction must not fall between another
-verify's being believed and its recordings. So the caller holds a lock around it.
+admission into a registry runs at a time, whichever process makes it: a failure's eviction must not fall
+between another verify's being believed and its recordings. So the caller runs it in the store's
+admitting(). The offline lane's command admits its recordings through it too (offline_record.py).
 """
 from __future__ import annotations
 
