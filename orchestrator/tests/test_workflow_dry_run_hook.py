@@ -24,6 +24,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 from _orch_helpers import pydantic_spec
+from escalation.queue import EscalationQueue
 from shared.task_submit import SubmitFailed, SubmitOutcome
 
 from orchestrator.artifacts import TaskArtifacts
@@ -504,17 +505,21 @@ class TestMarkBlockedForwardsResilienceContext:
     """_spawn_dry_run_unblock must forward self.usage_gate/self.cost_store
     into run_dry_run_unblock so the background investigation's
     invoke_with_cap_retry call can do account failover/cap detection like
-    every other orchestrator agent invocation.
+    every other orchestrator agent invocation.  It forwards
+    self.escalation_queue too, where a trip of the per-task cap files its L1.
     """
 
     @pytest.mark.asyncio
-    async def test_mark_blocked_forwards_usage_gate_and_cost_store(self, tmp_path):
+    async def test_mark_blocked_forwards_usage_gate_cost_store_and_escalation_queue(
+        self, tmp_path,
+    ):
         wf, _ = _make_workflow(tmp_path=tmp_path, task_id='50', enabled=True)
 
         usage_gate_sentinel = object()
         cost_store_sentinel = object()
         wf.usage_gate = usage_gate_sentinel  # type: ignore[assignment]
         wf.cost_store = cost_store_sentinel  # type: ignore[assignment]
+        wf.escalation_queue = EscalationQueue(tmp_path / 'esc')
 
         calls = []
 
@@ -531,6 +536,7 @@ class TestMarkBlockedForwardsResilienceContext:
         kwargs = calls[0]
         assert kwargs.get('usage_gate') is usage_gate_sentinel
         assert kwargs.get('cost_store') is cost_store_sentinel
+        assert kwargs.get('escalation_queue') is wf.escalation_queue
 
 
 # ---------------------------------------------------------------------------
