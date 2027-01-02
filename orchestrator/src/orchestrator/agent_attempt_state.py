@@ -108,6 +108,10 @@ class LeasePolicy:
         ):
             if getattr(self, name) <= 0:
                 raise ValueError(f'{name} must be positive, got {getattr(self, name)}')
+        if self.tool_call_secs >= self.delivery_secs:
+            raise ValueError(
+                f'tool_call_secs={self.tool_call_secs} is not below delivery_secs={self.delivery_secs}, '
+                'in which a workflow waits for its last tool calls')
 
     def window(self, state: AttemptState) -> timedelta:
         """How long an attempt that enters *state* may stay in it."""
