@@ -516,7 +516,7 @@ class _Lane:
         The commit's *subject* defaults to one that cites no task.
         """
         await gitops_task_branch(
-            self.git_ops, tid, {f'{tid}.txt': f'# {tid}\n'}, subject or f'Add {tid}',
+            self.git_ops, tid, {f'{tid}.txt': f'# {tid}\n'}, subject or 'Add the carrier file',
         )
         await self.closing.park(tid)
         req = single_request(self.config, tid, awaited_by_workflow=awaited_by_workflow)
@@ -546,28 +546,28 @@ def lane(closing: _Closing) -> _Lane:
 
 class TestThroughTheLane:
     async def test_a_merge_commit_landing_marks_the_carrier_merged(self, lane: _Lane) -> None:
-        req = await lane.parked_carrier('k1')
+        req = await lane.parked_carrier('7101')
         lane.advance_main()
 
         outcome = await lane.settle(req)
 
         assert outcome.status == 'done', outcome
-        assert lane.closing.sched.statuses['k1'] == ['merge-deferred', 'done']
-        provenance = lane.closing.sched.provenance['k1']
+        assert lane.closing.sched.statuses['7101'] == ['merge-deferred', 'done']
+        provenance = lane.closing.sched.provenance['7101']
         assert (provenance['kind'], provenance['commit']) == ('merged', outcome.merge_sha)
 
     async def test_a_citing_tip_already_on_main_marks_the_carrier_found_on_main(
         self, lane: _Lane,
     ) -> None:
-        req = await lane.parked_carrier('k2', subject='feat(k2): add k2')
-        tip = git(lane.repo, 'rev-parse', 'task/k2')
-        git(lane.repo, 'merge', '--ff-only', 'task/k2')
+        req = await lane.parked_carrier('7102', subject='feat(7102): add 7102')
+        tip = git(lane.repo, 'rev-parse', 'task/7102')
+        git(lane.repo, 'merge', '--ff-only', 'task/7102')
 
         outcome = await lane.settle(req)
 
         assert outcome.status == 'already_merged', outcome
-        assert lane.closing.sched.statuses['k2'] == ['merge-deferred', 'done']
-        provenance = lane.closing.sched.provenance['k2']
+        assert lane.closing.sched.statuses['7102'] == ['merge-deferred', 'done']
+        provenance = lane.closing.sched.provenance['7102']
         assert (provenance['kind'], provenance['commit']) == ('found_on_main', tip)
 
     async def test_an_uncited_tip_already_on_main_escalates_and_stays_parked(
@@ -576,14 +576,14 @@ class TestThroughTheLane:
         # A fast-forwarded tip has no patch-id twin on main, only itself, and
         # landing evidence never anchors on the tip (landing_evidence.py::
         # _resolve_main_reachable_evidence). With no citation it is unattributable.
-        req = await lane.parked_carrier('k6')
-        git(lane.repo, 'merge', '--ff-only', 'task/k6')
+        req = await lane.parked_carrier('7106')
+        git(lane.repo, 'merge', '--ff-only', 'task/7106')
 
         outcome = await lane.settle(req)
 
         assert outcome.status == 'already_merged', outcome
-        assert lane.closing.sched.statuses['k6'] == ['merge-deferred']
-        [detail] = lane.closing.unattributed('k6')
+        assert lane.closing.sched.statuses['7106'] == ['merge-deferred']
+        [detail] = lane.closing.unattributed('7106')
         # The record states what became of the carrier: held, not re-dispatched.
         assert 'It stays merge-deferred' in detail
         assert 'no agent is dispatched for it' in detail
@@ -592,8 +592,8 @@ class TestThroughTheLane:
     async def test_a_cherry_picked_landing_marks_the_carrier_found_on_main(
         self, lane: _Lane,
     ) -> None:
-        req = await lane.parked_carrier('k3')
-        tip = git(lane.repo, 'rev-parse', 'task/k3')
+        req = await lane.parked_carrier('7103')
+        tip = git(lane.repo, 'rev-parse', 'task/7103')
         lane.advance_main()
         git(lane.repo, 'cherry-pick', tip)
         picked = git(lane.repo, 'rev-parse', 'main')
@@ -601,28 +601,28 @@ class TestThroughTheLane:
         outcome = await lane.settle(req)
 
         assert outcome.status == 'already_merged', outcome
-        assert lane.closing.sched.statuses['k3'] == ['merge-deferred', 'done']
-        provenance = lane.closing.sched.provenance['k3']
+        assert lane.closing.sched.statuses['7103'] == ['merge-deferred', 'done']
+        provenance = lane.closing.sched.provenance['7103']
         assert (provenance['kind'], provenance['commit']) == ('found_on_main', picked)
 
     async def test_a_member_a_workflow_awaits_and_holds_stays_parked(self, lane: _Lane) -> None:
-        req = await lane.parked_carrier('k4', awaited_by_workflow=True)
-        lane.closing.sched.held.add('k4')
+        req = await lane.parked_carrier('7104', awaited_by_workflow=True)
+        lane.closing.sched.held.add('7104')
         lane.advance_main()
 
         outcome = await lane.settle(req)
 
         assert outcome.status == 'done', outcome
-        assert lane.closing.sched.statuses['k4'] == ['merge-deferred']
-        assert 'k4' not in lane.closing.sched.provenance
+        assert lane.closing.sched.statuses['7104'] == ['merge-deferred']
+        assert '7104' not in lane.closing.sched.provenance
 
     async def test_the_abandoned_member_sweep_leaves_a_closed_carrier_alone(
         self, lane: _Lane,
     ) -> None:
-        req = await lane.parked_carrier('k5')
+        req = await lane.parked_carrier('7105')
         lane.advance_main()
         await lane.settle(req)
-        closed = list(lane.closing.sched.statuses['k5'])
+        closed = list(lane.closing.sched.statuses['7105'])
         assert closed == ['merge-deferred', 'done']
         sweep = AbandonedMemberSweep()
 
@@ -636,6 +636,6 @@ class TestThroughTheLane:
 
         for report in reports:
             assert report.outcomes == {}
-            assert 'k5' not in report.suspects
-        assert lane.closing.sched.statuses['k5'] == closed
-        assert abandoned_records(lane.closing.queue, 'k5') == []
+            assert '7105' not in report.suspects
+        assert lane.closing.sched.statuses['7105'] == closed
+        assert abandoned_records(lane.closing.queue, '7105') == []

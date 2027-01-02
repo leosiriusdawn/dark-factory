@@ -71,16 +71,16 @@ async def test_a_landing_told_to_the_lanes_sink_marks_the_parked_carrier_merged(
     sched = DoneSignallingScheduler()
     merge_sha = git(Path(harness.git_ops.project_root), 'rev-parse', 'main')
     sink = await _sink_handed_to_the_lane(harness, sched, monkeypatch)
-    await sched.park('c1')
+    await sched.park('7101')
 
     sink.note_unawaited_landing(UnawaitedLanding(
-        task_id='c1', request_id='mr-c1', branch='task/c1',
+        task_id='7101', request_id='mr-7101', branch='task/7101',
         kind=UnawaitedLandingKind.LANDED, merge_sha=merge_sha,
     ))
-    await wait_responsive(sched.done.wait(), timeout=SETTLE_TIMEOUT, label='c1 carrier done')
+    await wait_responsive(sched.done.wait(), timeout=SETTLE_TIMEOUT, label='7101 carrier done')
 
-    assert sched.statuses['c1'] == ['merge-deferred', 'done']
-    provenance = sched.provenance['c1']
+    assert sched.statuses['7101'] == ['merge-deferred', 'done']
+    provenance = sched.provenance['7101']
     assert (provenance['kind'], provenance['commit']) == ('merged', merge_sha)
 
 
