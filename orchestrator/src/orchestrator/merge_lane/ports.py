@@ -145,6 +145,7 @@ class VerifyPort(Protocol):
         event_store: Any = None,
         usage_gate: Any = None,
         cost_store: Any = None,
+        escalation_queue: Any = None,
         block_class: BlockClass | None = None,
     ) -> Coroutine[Any, Any, None]:
         """Build the investigation coroutine; the worker schedules it fire-and-forget."""

@@ -295,12 +295,16 @@ class DryRunInvestigationHandles:
     ``self._background_tasks`` — a spawned investigation task's strong ref
     lives exactly as long as the worker, mirroring
     ``workflow.TaskWorkflow._background_tasks``.
+
+    ``escalation_queue`` is where a trip of the per-task investigation cap
+    files its L1.
     """
 
     scheduler: Any
     mcp: Any = None
     usage_gate: Any = None
     cost_store: Any = None
+    escalation_queue: Any = None
     background_tasks: set[asyncio.Task] = dataclasses.field(default_factory=set)
 
 
@@ -374,6 +378,7 @@ def spawn_merge_verify_dry_run(
                 event_store=event_store,
                 usage_gate=handles.usage_gate,
                 cost_store=handles.cost_store,
+                escalation_queue=handles.escalation_queue,
                 block_class=BlockClass.MERGE_VERIFY_RED,
             ),
             name=investigation_task_name(req.task_id),

@@ -21644,6 +21644,7 @@ class TaskWorkflow:
                 event_store=getattr(self, 'event_store', None),
                 usage_gate=self.usage_gate,
                 cost_store=self.cost_store,
+                escalation_queue=self.escalation_queue,
                 task_priority=self._task_priority,
                 block_class=block_class,
                 reviews_dir=(

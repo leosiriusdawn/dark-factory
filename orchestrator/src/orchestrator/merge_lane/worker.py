@@ -4985,7 +4985,8 @@ class SpeculativeMergeWorker:
         self._main_probe_turns = MainProbeTurns()
         self._dry_run_handles = DryRunInvestigationHandles(
             scheduler=scheduler, mcp=mcp, usage_gate=usage_gate,
-            cost_store=cost_store, background_tasks=self._background_tasks,
+            cost_store=cost_store, escalation_queue=escalation_queue,
+            background_tasks=self._background_tasks,
         )
         # Post-merge notification hook — called with (task_id, base_sha,
         # advanced_sha) after each 'done' merge.  Wrapped in try/except so a
