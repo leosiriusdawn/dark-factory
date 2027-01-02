@@ -31,8 +31,12 @@ from orchestrator.config import ModuleConfig, OrchestratorConfig
 from orchestrator.event_store import EventStore
 from orchestrator.git_ops import GitOps
 from orchestrator.merge_lane.gate_measurement import GateMeasurement, GateSettler
-from orchestrator.merge_lane.gates import PostMergePyrightResult
-from orchestrator.merge_lane.types import DiskGuardOutcome, EscalationRecord, MergeRequest
+from orchestrator.merge_lane.types import (
+    DiskGuardOutcome,
+    EscalationRecord,
+    MergeRequest,
+    PostMergePyrightResult,
+)
 from orchestrator.unblock_types import BlockClass
 from orchestrator.verify import VerifyResult
 from orchestrator.verify_cache.replay import CacheAccess

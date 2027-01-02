@@ -83,6 +83,7 @@ from orchestrator.merge_lane.types import (
     MergeOutcome,
     MergeRequest,
     OutcomeKind,
+    PostMergePyrightResult,
 )
 from orchestrator.narrow_gate_class import MergeGateResolution
 from orchestrator.rebase_drops import DroppedCommit, RebaseDropLedger
@@ -769,41 +770,6 @@ a landed merge must never be blocked by a flaky hang or infra error, so the
 check fails open on timeouts and worktree-create exceptions.  Whether a landing
 runs it at all is decided by
 ``orchestrator/src/orchestrator/merge_lane/typecheck_coverage.py::post_landing_typecheck``."""
-
-
-@dataclass
-class PostMergePyrightResult:
-    """Structured return value from :func:`_check_post_merge_pyright`.
-
-    Attributes:
-        failing_subprojects: Prefixes of subprojects whose unscoped
-            type-check command exited non-zero (genuine type failure, not
-            a timeout or infra error).  Empty list means clean.
-        timed_out_subprojects: Prefixes of subprojects whose unscoped
-            type-check command timed out.  A subproject can appear in both
-            this list and ``failing_subprojects`` when ``block_on_timeout=True``
-            (pre-advance gate), or only here when ``block_on_timeout=False``
-            (post-advance check).  Empty list means no timeouts.
-        detail: Bounded human-readable detail from the first failing
-            subproject's output, for inclusion in the escalation reason.
-        checked_tree: The tree of the worktree the check ran in, or None
-            when git could not name it.
-    """
-
-    failing_subprojects: list[str] = field(default_factory=list)
-    timed_out_subprojects: list[str] = field(default_factory=list)
-    detail: str = ''
-    checked_tree: str | None = None
-
-    @property
-    def broken(self) -> bool:
-        """True when at least one subproject's type-check genuinely failed."""
-        return bool(self.failing_subprojects)
-
-    @property
-    def timed_out(self) -> bool:
-        """True when at least one subproject's type-check timed out."""
-        return bool(self.timed_out_subprojects)
 
 
 def _measured_or(settled: T | OnUnmeasured, unmeasured: T) -> T:

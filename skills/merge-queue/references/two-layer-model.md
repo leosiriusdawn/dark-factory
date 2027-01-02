@@ -259,7 +259,7 @@ parameter.
 | `POST_MERGE_PYRIGHT_BROKEN_REASON_PREFIX` | merge_lane/gates.py | Reason prefix: post-merge unscoped type-check found a cross-PR union break |
 | `DropGuardResult` | merge_lane/gates.py | Structured return value from `_check_plan_targets_in_tree` |
 | `PlanFilesTouchedResult` | merge_lane/gates.py | Structured return value from `_check_plan_files_touched_in_branch`; `touched_set_error` set means the branch history was unreadable, so every declared entry is listed unmeasured (task 3918) |
-| `PostMergePyrightResult` | merge_lane/gates.py | Structured return value from `_check_post_merge_pyright` / `_run_unscoped_typechecks` |
+| `PostMergePyrightResult` | merge_lane/types.py | Structured return value from `_check_post_merge_pyright` / `_run_unscoped_typechecks` |
 | `_OVERLAP_GIT_ERROR_SENTINEL` | merge_lane/gates.py | Fail-CLOSED sentinel returned by `_rebase_delta_touched_overlap` on a git error |
 | `_check_plan_targets_in_tree()` | merge_lane/gates.py | Drop-guard: files on task HEAD but dropped from the merge commit; a git read that fails leaves it `Unmeasurable`, never an empty result (task 9139) |
 | `files_dropped_by_merge()` | merge_lane/gates.py | The drop-guard's settled finding, as `classify_and_merge` reads it: no files when the guard could not measure (task 9139) |
