@@ -118,4 +118,4 @@ class TestAConflictDecidedOnABaseThatThenFails:
         [voided] = _rows(db, EventType.verdict_voided, 'S')
         assert voided['point'] == 'dispatch'
         assert voided['dead_link'] == stacked['base_sha']
-        assert voided['killer'] == {'site': 'head_failed', 'task_id': 'P'}
+        assert voided['killer'] == {'site': 'head_failed', 'task_id': 'P', 'chain_id': None}

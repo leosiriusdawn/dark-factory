@@ -498,7 +498,7 @@ class VerifyDispatcher:
         if isinstance(replacement, DecidedItem):
             return _passthrough(replacement, item.speculative, self._clock.now())
         allocator = self._host_allocator(item.request.config)
-        if allocator.free_host_count() == 0:
+        if allocator.free_host_count(policy=merge_host_policy(item.request.config)) == 0:
             return NoHost(replacement)
         return await self._launch_replacement(
             replacement, allocator, item.speculative, _anchor_reason(replacement, True, stacking),
