@@ -32,7 +32,13 @@ import pytest
 from _free_space_fakes import ScriptedFreeSpace
 from _git import run as _run
 from _git_fixtures import RepoSeed, seed_repo
-from _merge_lane_fakes import make_lane, merge_through_lane, running_lane, times_out
+from _merge_lane_fakes import (
+    FakeVerifier,
+    make_lane,
+    merge_through_lane,
+    running_lane,
+    times_out,
+)
 from _orch_helpers import wire_scheduler_liveness_mock
 from shared.branch_names import QueuedBranch
 from shared.task_statuses import TaskStatus
@@ -2233,11 +2239,10 @@ class TestGate03TrainVerifyTimeoutLoopBreaker:
 
 @pytest.mark.asyncio
 class TestGate05TrainPostMergeEquivalence:
-    """step-05 RED: _do_train_merge never calls _check_post_merge_equivalence.
+    """A landed train is asked the equivalence check through the lane's verifier.
 
-    After step-06 (GREEN): trains route through _finalize_advanced_merge which
-    runs the equivalence check; failure → blocked/POST_MERGE_EQUIVALENCE prefix,
-    0 member flips, main DID advance (merge landed before the gate).
+    A failure → blocked/POST_MERGE_EQUIVALENCE prefix, 0 member flips, main DID
+    advance (the merge landed before the gate).
     """
 
     async def test_train_blocks_on_post_merge_equivalence_fail(
@@ -2249,22 +2254,16 @@ class TestGate05TrainPostMergeEquivalence:
         )
 
         queue: asyncio.Queue[MergeRequest] = asyncio.Queue()
-        lane = MergeLane(git_ops, queue)
+        verifier = FakeVerifier(post_merge_equivalence=Measured(["g-a/src/lib.rs"]))
+        lane = MergeLane(git_ops, queue, verifier=verifier)
 
-        with (
-            patch(
-                "orchestrator.merge_lane.worker.run_scoped_verification",
-                AsyncMock(return_value=_make_passing_verify_result()),
-            ),
-            patch(
-                "orchestrator.merge_lane.gates._check_post_merge_equivalence",
-                AsyncMock(return_value=Measured(["g-a/src/lib.rs"])),
-            ),
-        ):
-            outcome = await merge_through_lane(lane, queue, req)
+        outcome = await merge_through_lane(lane, queue, req)
 
         # (1) Outcome is blocked with equivalence-failure reason.
         assert outcome is not None
+        assert [(call.task_id, call.advanced_sha) for call in verifier.equivalence_calls] == [
+            (req.task_id, outcome.merge_sha)
+        ]
         assert outcome.status == "blocked", f"expected blocked, got: {outcome!r}"
         assert outcome.reason.startswith(POST_MERGE_EQUIVALENCE_FAILED_REASON_PREFIX), (
             f"expected POST_MERGE_EQUIVALENCE prefix, got: {outcome.reason!r}"

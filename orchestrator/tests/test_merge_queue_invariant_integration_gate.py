@@ -826,13 +826,12 @@ class TestScenario8CasRetryTipCarry:
 
     The rebuild the regression was about is ``dataclasses.replace(item,
     base_sha=rebased_onto)`` dropping ``merged_branch_tip``, which left the
-    post-merge equivalence gate comparing against a drifted HEAD. That the
-    gate is CALLED with ``merged_tip == ORIGINAL_TIP`` is pinned argument-wise
-    in test_merge_queue.py::TestMergedBranchTipCarryThroughRebuild — it can
-    only be seen by patching the gate function, which is not on the verify
-    port. What this gate adds is the composition: a request driven through
-    the real pipeline across that rebuild still lands, with the burst
-    quiescent afterwards.
+    post-merge equivalence gate comparing against a drifted HEAD.
+    test_merge_queue.py::TestMergedBranchTipCarryThroughRebuild pins the two
+    rebuilds one at a time. What this gate adds is the composition: a request
+    driven through the real pipeline across that rebuild still lands, its
+    equivalence check asked of the lane's verifier with the branch tip as
+    ``merged_tip``, and the burst is quiescent afterwards.
     """
 
     async def test_rebased_pending_reverify_lands_cleanly(
@@ -859,8 +858,11 @@ class TestScenario8CasRetryTipCarry:
                 )
             return AdvanceOutcome('advanced', advanced_sha='a' * 40)
 
-        async with _running_lane(git_ops, verifier=FakeVerifier()) as (lane, queue):
+        verifier = FakeVerifier()
+        async with _running_lane(git_ops, verifier=verifier) as (lane, queue):
             req = await _submitted(git_ops, config, 'row8', 'row8.py', 'row8 = 1\n')
+            rc, branch_head, _ = await _run(['git', 'rev-parse', 'HEAD'], cwd=req.worktree)
+            assert rc == 0
             with patch.object(git_ops, 'advance_main', side_effect=_fake_advance):
                 await queue.put(req)
                 outcome = await wait_responsive(
@@ -874,6 +876,9 @@ class TestScenario8CasRetryTipCarry:
             assert outcome.status == 'done', (
                 f'no phantom POST_MERGE_EQUIVALENCE_FAILED blocked expected; got {outcome!r}'
             )
+            assert [(call.task_id, call.merged_tip) for call in verifier.equivalence_calls] == [
+                ('row8', branch_head.strip())
+            ]
 
             main_sha = await git_ops.get_main_sha()
             _assert_quiescent(lane, main_sha, [req])

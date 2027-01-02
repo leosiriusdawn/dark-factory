@@ -1,10 +1,8 @@
-"""Shared helpers for the lane scenes that trace the post-landing type-check (task 10998).
+"""Shared helpers for the lane scenes that watch the post-landing type-check (task 10998).
 
-A module built by ``traced_type_module`` appends its label to ``<trace>/checks``
-each time its type check runs, so ``traced_checks`` reads which landings ran
-the post-landing check, in run order. ``landing_decision`` reads what a task's
-done ``merge_attempt`` row recorded about it. ``scene_git`` runs one git command
-in a scene repository, waiting out the index lock a live lane may hold.
+``landing_decision`` reads what a task's done ``merge_attempt`` row recorded
+about it. ``scene_git`` runs one git command in a scene repository, waiting out
+the index lock a live lane may hold.
 
 It imports no merge-lane module, so it is not one of the merge-lane ratchet's
 lane-importing test files. Imported by bare module name, like
@@ -13,29 +11,13 @@ lane-importing test files. Imported by bare module name, like
 
 from __future__ import annotations
 
-import shlex
 import subprocess
 from pathlib import Path
 from typing import Any
 
 from _poll_responsive import poll_responsive
 
-from orchestrator.config import ModuleConfig
 from orchestrator.event_store import EventStore, EventType
-
-
-def traced_type_module(trace: Path, label: str = 'ran') -> ModuleConfig:
-    """Module ``pkg``, whose type check appends *label* to the trace on each run."""
-    return ModuleConfig(
-        prefix='pkg', test_command=None, lint_command=None,
-        type_check_command=f'echo {shlex.quote(label)} >> {shlex.quote(str(trace / "checks"))}',
-    )
-
-
-def traced_checks(trace: Path) -> list[str]:
-    """The labels of the traced type checks that ran, in run order."""
-    path = trace / 'checks'
-    return path.read_text().split() if path.exists() else []
 
 
 def runs_store(directory: Path) -> EventStore:

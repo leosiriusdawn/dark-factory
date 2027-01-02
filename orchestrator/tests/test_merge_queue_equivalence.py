@@ -16,7 +16,13 @@ from unittest.mock import AsyncMock, patch
 
 import pytest
 from _git_fixtures import seed_repo
-from _merge_lane_fakes import FakeVerifier, lane_scene_config, make_lane, running_lane
+from _merge_lane_fakes import (
+    FakeVerifier,
+    PyrightCheckCall,
+    lane_scene_config,
+    make_lane,
+    running_lane,
+)
 from _orch_helpers import wait_responsive
 from shared.branch_names import QueuedBranch
 
@@ -25,7 +31,7 @@ from orchestrator.event_store import EventStore
 from orchestrator.git_ops import GitOps
 from orchestrator.merge_lane import POST_MERGE_PYRIGHT_BROKEN_REASON_PREFIX
 from orchestrator.merge_lane.gate_measurement import Measured, ProbeId, Unmeasurable
-from orchestrator.merge_lane.gates import PostMergePyrightResult
+from orchestrator.merge_lane.types import PostMergePyrightResult
 from orchestrator.merge_lane.worker import (
     MergeOutcome,
     MergeRequest,
@@ -532,25 +538,40 @@ def _make_merge_request(
 
 @pytest.mark.asyncio
 class TestMergeLanePyrightCallSite:
-    """The lane's verifier loop runs the post-advance type-check gate.
+    """What the lane does with the post-advance type check's answer.
 
-    The lane threads its injected ``VerifyPort`` into post-merge verify, so
-    ``FakeVerifier`` supplies a passing scoped verify and a clean PRE-advance
-    unscoped gate.  The POST-advance check reaches back to the module
-    function and is not a port call, so it runs the real command against the
-    landed tree — which is what these rows exercise.
+    The lane asks its injected ``VerifyPort`` for the check once main has
+    advanced, so ``FakeVerifier`` scripts the answer and records what was
+    asked.  The check itself, over real git and a real command, is
+    ``TestCheckPostMergePyrightBehavioral``'s subject.
     """
+
+    BROKEN = Measured(
+        PostMergePyrightResult(failing_subprojects=['subpkg'], detail='synthetic type error'),
+    )
+
+    @staticmethod
+    async def _assert_asked_once(
+        verifier: FakeVerifier, git_ops: GitOps, req: MergeRequest,
+    ) -> None:
+        """The lane asked for one check, of *req*'s modules on the commit now on main."""
+        assert verifier.pyright_calls == [PyrightCheckCall(
+            task_id=req.task_id,
+            advanced_sha=await git_ops.get_main_sha(),
+            module_configs=tuple(req.module_configs),
+        )]
 
     async def test_broken_pyright_blocks_lane_merge_without_push(
         self, git_ops: GitOps, config: OrchestratorConfig,
     ):
         """Broken pyright in the lane → blocked outcome, prefix in reason, no push."""
         worktree = (await git_ops.create_worktree('smw-pyright-broken')).path
-        (worktree / '.BROKEN_UNION').write_text('broken\n')
-        await git_ops.commit(worktree, 'Add .BROKEN_UNION marker')
+        (worktree / 'mod.py').write_text('x = 1\n')
+        await git_ops.commit(worktree, 'Add mod.py')
 
         queue: asyncio.Queue[MergeRequest] = asyncio.Queue()
-        worker = make_lane(git_ops, queue, verifier=FakeVerifier())
+        verifier = FakeVerifier(post_merge_pyright=self.BROKEN)
+        worker = make_lane(git_ops, queue, verifier=verifier)
 
         push_mock = AsyncMock(return_value='pushed')
         async with running_lane(worker):
@@ -568,6 +589,7 @@ class TestMergeLanePyrightCallSite:
         assert outcome.reason is not None
         assert outcome.reason.startswith(POST_MERGE_PYRIGHT_BROKEN_REASON_PREFIX)
         assert 'subpkg' in outcome.reason
+        await self._assert_asked_once(verifier, git_ops, req)
         push_mock.assert_not_awaited()
 
     async def test_clean_pyright_allows_lane_merge(
@@ -579,7 +601,8 @@ class TestMergeLanePyrightCallSite:
         await git_ops.commit(worktree, 'Add mod.py')
 
         queue: asyncio.Queue[MergeRequest] = asyncio.Queue()
-        worker = make_lane(git_ops, queue, verifier=FakeVerifier())
+        verifier = FakeVerifier()
+        worker = make_lane(git_ops, queue, verifier=verifier)
         async with running_lane(worker):
             req = _make_merge_request(
                 'smw-pyright-clean', 'smw-pyright-clean', worktree, config,
@@ -591,17 +614,19 @@ class TestMergeLanePyrightCallSite:
             )
 
         assert outcome.status == 'done'
+        await self._assert_asked_once(verifier, git_ops, req)
 
     async def test_broken_pyright_leaves_no_merge_worktree_behind(
         self, git_ops: GitOps, config: OrchestratorConfig,
     ):
         """Broken pyright → every merge worktree the attempt created is gone."""
         worktree = (await git_ops.create_worktree('smw-pyright-cleanup')).path
-        (worktree / '.BROKEN_UNION').write_text('broken\n')
-        await git_ops.commit(worktree, 'Add .BROKEN_UNION marker')
+        (worktree / 'mod.py').write_text('x = 1\n')
+        await git_ops.commit(worktree, 'Add mod.py')
 
         queue: asyncio.Queue[MergeRequest] = asyncio.Queue()
-        worker = make_lane(git_ops, queue, verifier=FakeVerifier())
+        verifier = FakeVerifier(post_merge_pyright=self.BROKEN)
+        worker = make_lane(git_ops, queue, verifier=verifier)
         async with running_lane(worker):
             req = _make_merge_request(
                 'smw-pyright-cleanup', 'smw-pyright-cleanup', worktree, config,
@@ -617,6 +642,7 @@ class TestMergeLanePyrightCallSite:
         # would otherwise satisfy this row and leave the pyright path unproven.
         assert outcome.reason is not None
         assert outcome.reason.startswith(POST_MERGE_PYRIGHT_BROKEN_REASON_PREFIX)
+        await self._assert_asked_once(verifier, git_ops, req)
         assert _merge_worktrees(git_ops) == []
 
     async def test_broken_pyright_emits_post_merge_pyright_broken_event(
@@ -627,11 +653,12 @@ class TestMergeLanePyrightCallSite:
         event_store = EventStore(db_path=db_path, run_id='test-run')
 
         worktree = (await git_ops.create_worktree('smw-pyright-event')).path
-        (worktree / '.BROKEN_UNION').write_text('broken\n')
-        await git_ops.commit(worktree, 'Add .BROKEN_UNION marker')
+        (worktree / 'mod.py').write_text('x = 1\n')
+        await git_ops.commit(worktree, 'Add mod.py')
 
         queue: asyncio.Queue[MergeRequest] = asyncio.Queue()
-        worker = make_lane(git_ops, queue, event_store=event_store)
+        verifier = FakeVerifier(post_merge_pyright=self.BROKEN)
+        worker = make_lane(git_ops, queue, verifier=verifier, event_store=event_store)
         async with running_lane(worker):
             req = _make_merge_request(
                 'smw-pyright-event', 'smw-pyright-event', worktree, config,
@@ -642,6 +669,7 @@ class TestMergeLanePyrightCallSite:
                 req.result, label='smw-pyright-event outcome (post_merge_pyright_broken event)',
             )
 
+        await self._assert_asked_once(verifier, git_ops, req)
         conn = sqlite3.connect(str(db_path))
         rows = conn.execute(
             "SELECT json_extract(data, '$.outcome') FROM events "
