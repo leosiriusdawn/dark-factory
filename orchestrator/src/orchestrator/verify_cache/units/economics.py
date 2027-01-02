@@ -171,7 +171,7 @@ def spent(verify: TestUnitsRecord, unit_class: TestUnitClass) -> Spent | None:
         return None
     return Spent(
         math.fsum(unit.tracer_cpu_seconds for unit in units if unit.tracer_cpu_seconds is not None),
-        math.fsum(unit.saved_cpu_seconds for unit in units),
+        verify.saved_cpu_seconds(unit_class),
         0 if unit_class in verify.unobserved else sum(_tracer_cpu_unknown(report, unit_class) for report in verify.reports),
     )
 

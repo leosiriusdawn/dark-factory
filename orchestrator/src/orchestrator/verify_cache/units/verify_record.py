@@ -257,6 +257,22 @@ class TestUnitsRecord:
         return tuple(session.report for session in self.sessions if session.report is not None)
 
     @property
+    def of_a_verify(self) -> bool:
+        """Whether a verify made it, and not an offline recording. That command runs only for the cache: what
+        replays in it spares nothing, and shows nothing of a verify."""
+        return self.role != RECORDING_ROLE
+
+    def saved_cpu_seconds(self, unit_class: TestUnitClass | None = None) -> float:
+        """The recorded CPU of the units of *unit_class*, or of any, that replayed or in log would have;
+        nothing for an offline recording."""
+        if not self.of_a_verify:
+            return 0.0
+        return math.fsum(
+            unit.saved_cpu_seconds for report in self.reports for unit in report.units
+            if unit_class is None or unit.unit_class is unit_class
+        )
+
+    @property
     def cache_use(self) -> CacheUse:
         """Whether the verify used the cache: it could not when it ran a second time, or when any session
         of it could not."""
@@ -352,7 +368,7 @@ class TestUnitsRecord:
             'checked': sum(report.checked for report in reports),
             'divergences': dict(Counter(
                 divergence.kind.value for report in reports for divergence in report.divergences)),
-            'saved_cpu_seconds': math.fsum(report.saved_cpu_seconds for report in reports),
+            'saved_cpu_seconds': self.saved_cpu_seconds(),
             'tracer_cpu_seconds': math.fsum(report.tracer_cpu_seconds for report in reports),
             'no_verdict': None if self.no_verdict is None else self.no_verdict.value,
             'second_run': self.second_run,

@@ -425,8 +425,8 @@ class TestUnitStore:
         return {record.host: record for record in await self.host_records()}.get(host)
 
     async def note_hosts(self, verify: TestUnitsRecord) -> None:
-        """Write what *verify* says of the host it ran on: what its sessions' canaries found, and whether
-        it could use the cache. A failed canary evicts every recording the host made since
+        """Write what *verify* says of the host it ran on: what its sessions' canaries found, and, of
+        a verify and not an offline recording, whether it could use the cache. A failed canary evicts every recording the host made since
         state.suspect_since, since they serve other hosts too. A verify that asked nothing of the cache opens no store."""
         host = verify.host
         if host is None or verify.cache_use is CacheUse.NOT_ASKED:
@@ -892,7 +892,8 @@ def _note_hosts(conn: sqlite3.Connection, verify: TestUnitsRecord, name: str, no
     evicted = _evict_from_host(conn, name, state.suspect_since(host, verify)) if verify.canary_failed else None
     noted = state.canaries_noted(host, verify, now)
     asked = state.asked_the_cache(
-        noted.record, could_use_it=verify.cache_use is CacheUse.USED, merge=verify.role == 'merge', now=now)
+        noted.record, could_use_it=verify.cache_use is CacheUse.USED, merge=verify.role == 'merge', now=now,
+    ) if verify.of_a_verify else state.HostMoved(noted.record)
     state_rows.write_host_record(conn, asked.record, now)
     state_rows.add_notices(conn, [*noted.notices, *asked.notices])
     return evicted
