@@ -239,6 +239,13 @@ def _assert_no_unretrieved_exception(caplog: pytest.LogCaptureFixture) -> None:
     assert unretrieved == []
 
 
+def _drop_a_failed_future(loop: asyncio.AbstractEventLoop) -> Exception:
+    error = BrokenPipeError()
+    loop.create_future().set_exception(error)
+    gc.collect()
+    return error
+
+
 # --- drain_leaked_tasks ------------------------------------------------------
 
 
@@ -389,6 +396,19 @@ async def test_a_leak_is_classified_by_how_it_ended(
     assert leak.outcome is outcome
     assert task.done()
     del task
+    _assert_no_unretrieved_exception(caplog)
+
+
+@pytest.mark.asyncio
+async def test_an_unretrieved_exception_is_reported_to_the_test_that_owns_its_loop_alone(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    caplog.set_level(logging.ERROR, logger='asyncio')
+    another = asyncio.new_event_loop()
+    another.close()
+
+    _drop_a_failed_future(another)
+
     _assert_no_unretrieved_exception(caplog)
 
 
