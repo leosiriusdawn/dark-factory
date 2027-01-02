@@ -35,12 +35,12 @@ from dashboard.data.quality_markers import (
 )
 from dashboard.data.quality_root_tick import (
     FACTORY_REPO,
+    RootFailureLog,
     describe_root_failure,
     git_checkouts,
     run_in_root_threads,
     store_root,
 )
-from dashboard.data.quality_sampler import RootFailureLog
 from dashboard.data.quality_store import (
     read_routing_fold,
     read_snapshot_identities,

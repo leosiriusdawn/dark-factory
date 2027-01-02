@@ -20,10 +20,9 @@ from shared.project_layout import runs_db
 from shared.quality_series.landings import GitCrossCheck, landings
 from shared.quality_series.rows import LandingRow, rows_for
 from shared.runs_read.query import open_runs_db
-from shared.streak import KeyedStreaks
-from shared.tasks_db_readonly import TaskDbProblem, TaskDbUnreadable
 
 from dashboard.data.quality_root_tick import (
+    RootFailureLog,
     describe_root_failure,
     describe_unreadable,
     git_checkouts,
@@ -44,7 +43,6 @@ __all__ = [
     'QUALITY_PER_ROOT_BUDGET_SECONDS',
     'QUALITY_REV_LIST_TIMEOUT_SECONDS',
     'QUALITY_SAMPLE_INTERVAL_SECONDS',
-    'RootFailureLog',
     'collect_quality',
     'describe_unreadable',
 ]
@@ -60,32 +58,6 @@ QUALITY_PER_ROOT_BUDGET_SECONDS = 180.0
 
 # How long a landing's own task_results row may trail it: decision 14's correction in the PRD.
 DISPATCH_ROW_SETTLE_SECONDS = 1800
-
-
-class RootFailureLog:
-    """The log of the roots one sampler fails on; build one per sampler and keep it across ticks.
-
-    A checkout with no run store is a standing state, not a fault to trace: it is one line, on the
-    tick the root enters it. Every other failure is logged with its traceback every time.
-    """
-
-    def __init__(self, log: logging.Logger, message: str) -> None:
-        """*message* takes the root as its one ``%s``."""
-        self._log = log
-        self._message = message
-        self._absent: KeyedStreaks[Path] = KeyedStreaks(threshold=1)
-
-    def note(self, root: Path, result: object) -> None:
-        """Take one root's tick *result*; anything but an absent store ends the root's absence."""
-        if isinstance(result, TaskDbUnreadable) and result.reason is TaskDbProblem.ABSENT:
-            if self._absent.failure(root).fired:
-                self._log.warning(f'{self._message}: %s (not repeated while it stays absent)',
-                                  root, describe_unreadable(result))
-            return
-        self._absent.success(root)
-        if isinstance(result, BaseException):
-            self._log.warning(self._message, root, exc_info=result)
-
 
 _root_failures = RootFailureLog(logger, 'Quality sampling failed for %s')
 
