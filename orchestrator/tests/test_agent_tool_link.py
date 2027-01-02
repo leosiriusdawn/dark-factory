@@ -9,13 +9,13 @@ import os
 import shutil
 import socket
 import sys
-import tempfile
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any, Final
 
 import pytest
 from _landlock_required import LANDLOCK_SKIP_REASON, skip_without_landlock
+from _var_tmp_scratch import var_tmp_scratch_dir
 from shared.sandbox import landlock_exec
 
 from orchestrator.agent_protocol import ToolMethod
@@ -204,16 +204,11 @@ except PermissionError:
 
 
 @pytest.fixture
-def outside_tmp(tmp_path: Path) -> Iterator[Path]:
+def outside_tmp() -> Iterator[Path]:
     """A directory the sandbox of an agent keeps from being written: it lets its child write anywhere in /tmp."""
-    try:
-        directory = Path(tempfile.mkdtemp(dir='/var/tmp', prefix='df-tool-link-'))
-    except OSError:
-        assert not tmp_path.resolve().is_relative_to('/tmp'), 'this host has no writable directory outside /tmp'
-        yield tmp_path
-    else:
-        yield directory
-        shutil.rmtree(directory)
+    directory = var_tmp_scratch_dir('df-tool-link-')
+    yield directory
+    shutil.rmtree(directory)
 
 
 @pytest.mark.skipif(skip_without_landlock(), reason=LANDLOCK_SKIP_REASON)

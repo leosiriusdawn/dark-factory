@@ -182,6 +182,7 @@ async def test_a_call_this_side_may_not_send_is_not_sent(scene: dict[str, Any], 
     assert 'nothing was sent' in str(answer.result)
 
 
+@pytest.mark.timing(reason='the time a reply may take is the behaviour under test')
 async def test_a_reply_that_never_comes_is_not_waited_for_for_ever() -> None:
     async with _scene(work_secs=0.2) as scene:
         [call] = scene.forward('call-1')
