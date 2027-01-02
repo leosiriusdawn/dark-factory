@@ -3653,6 +3653,7 @@ async def _do_train_merge(
     outcome = await _finalize_advanced_merge(
         git_ops, req, event_store,
         reporter=worker.gate_reporter,
+        verifier=PRODUCTION_VERIFIER,
         gates_unmeasured=(),
         merge_commit_fallback=merge_commit,
         base_sha=train_advance.landing_base,
@@ -3838,6 +3839,7 @@ class _WorkerDocsLandingPorts:
         return await _finalize_advanced_merge(
             worker._git_ops, req, worker._event_store,
             reporter=worker.gate_reporter,
+            verifier=PRODUCTION_VERIFIER,
             gates_unmeasured=self._gates_unmeasured,
             merge_commit_fallback=merge.merge_sha,
             base_sha=merge.base_sha,
@@ -14162,6 +14164,7 @@ class SpeculativeMergeWorker:
                 outcome = await _finalize_advanced_merge(
                     self._git_ops, link_req, self._event_store,
                     reporter=self.gate_reporter,
+                    verifier=PRODUCTION_VERIFIER,
                     gates_unmeasured=settler.unmeasured,
                     merge_commit_fallback=merge_commit,
                     base_sha=expected_main,
@@ -14404,6 +14407,7 @@ class SpeculativeMergeWorker:
         outcome = await _finalize_advanced_merge(
             self._git_ops, req, self._event_store,
             reporter=self.gate_reporter,
+            verifier=PRODUCTION_VERIFIER,
             gates_unmeasured=item.gates_unmeasured,
             merge_commit_fallback=landed_sha,
             base_sha=item.base_sha,
@@ -15277,6 +15281,7 @@ class SpeculativeMergeWorker:
         outcome = await _finalize_advanced_merge(
             self._git_ops, req, self._event_store,
             reporter=self.gate_reporter,
+            verifier=PRODUCTION_VERIFIER,
             gates_unmeasured=item.gates_unmeasured,
             merge_commit_fallback=merge_commit,
             base_sha=item.base_sha,
