@@ -774,7 +774,7 @@ class ModuleLockTable:
         **Hierarchical victim note**: for hierarchical (different-key) shadows,
         the hierarchical victim's own stack is NEVER touched during the
         preemptor's removal — the preemptor only appears in its own normalized
-        key's stack, so ``was_top`` only fires for that key.  The victim becomes
+        key's stack, so only that stack can expose a new top.  The victim becomes
         acquirable the instant the preemptor is removed (precedence-aware blocking in
         ``_is_parked_blocks`` stops gating on the now-absent foreign top), but no
         ``reservation_restored`` pair is returned and no event is emitted.  This
