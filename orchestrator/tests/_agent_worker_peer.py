@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import dataclasses
 import hashlib
 import socket
 import uuid
@@ -54,24 +55,39 @@ from orchestrator.agent_protocol import (
 )
 from orchestrator.agent_supervision import HostProcesses
 from orchestrator.agent_worker import AgentWorker
-from orchestrator.agent_worker_profiles import WorkerProfile, profile_for
+from orchestrator.agent_worker_profiles import WorkerProfile, profile_for, profile_named
 from orchestrator.agent_worker_store import StoredAttempt, WorkerStore
 from orchestrator.agent_workspace import AgentWorkspace
 from orchestrator.agents import sandbox_dispatch
 from orchestrator.agents.codex_login import CodexAuth
-from orchestrator.agents.roles import REVIEWER_COMPREHENSIVE
+from orchestrator.agents.roles import REVIEWER_COMPREHENSIVE, AgentRole
 from orchestrator.session_mcp_registration import required_session_servers
 
 __all__ = [
-    'NO_INPUTS', 'PLAN_TEXT', 'Checkouts', 'Controller', 'InProcessWorker', 'Peer', 'WorkerHost', 'connected_streams',
-    'input_objects', 'receive_files', 'review_manifest', 'review_spec', 'seal_review', 'stored_review', 'worker_host',
+    'NO_INPUTS', 'PLAN_TEXT', 'RELAYING_REVIEWER', 'Checkouts', 'Controller', 'InProcessWorker', 'Peer', 'WorkerHost', 'connected_streams',
+    'input_objects', 'receive_files', 'relaying_profile_for', 'review_manifest', 'review_spec', 'seal_review',
+    'stored_review', 'worker_host',
 ]
 
 NO_INPUTS = InputManifest(entries=())
 NO_OBJECTS: Mapping[str, bytes] = MappingProxyType({})
 PLAN_TEXT = '{"steps": []}'
 
+RELAYING_REVIEWER = dataclasses.replace(profile_named('reviewer'), role=dataclasses.replace(
+    REVIEWER_COMPREHENSIVE, mcp_families=REVIEWER_COMPREHENSIVE.mcp_families | {'orchestrator'},
+    allowed_tools=[
+        *REVIEWER_COMPREHENSIVE.allowed_tools, 'mcp__fused-memory__search', 'mcp__fused-memory__update_task',
+        'mcp__fused-memory__submit_task', 'mcp__escalation__escalate_info',
+    ]))
+"""A reviewer that also uses central tools, so whole attempts with a tool bridge can be run and delivered."""
+
 _F = TypeVar('_F', bound=FrameBase)
+
+
+def relaying_profile_for(spec: AgentAttemptSpec) -> WorkerProfile:
+    """``profile_for`` of a worker that knows only ``RELAYING_REVIEWER``."""
+    RELAYING_REVIEWER.check(spec)
+    return RELAYING_REVIEWER
 
 
 def review_spec(
@@ -80,6 +96,7 @@ def review_spec(
     generation: int = 1,
     task_id: str = '42',
     role: str = REVIEWER_COMPREHENSIVE.name,
+    role_policy: AgentRole = REVIEWER_COMPREHENSIVE,
     profile: str = 'reviewer',
     factory_sha: str = 'a' * 40,
     base_sha: str = 'b' * 40,
@@ -89,8 +106,7 @@ def review_spec(
     billing: BillingMode | None = BillingMode.POOL,
     **launch: Any,
 ) -> AgentAttemptSpec:
-    """The pinned spec of one review, as ``TaskWorkflow._invoke_session`` launches ``REVIEWER_COMPREHENSIVE``."""
-    role_policy = REVIEWER_COMPREHENSIVE
+    """The pinned spec of one review, as ``TaskWorkflow._invoke_session`` launches *role_policy*."""
     return AgentAttemptSpec(
         identity=AttemptIdentity(
             request_id=request_id or uuid.uuid4(), project_id='dark_factory', task_id=task_id,
@@ -105,7 +121,7 @@ def review_spec(
             'session_id': str(uuid.uuid4()), 'resume_session_id': None,
             'allowed_tools': tuple(role_policy.allowed_tools),
             'disallowed_tools': tuple(role_policy.disallowed_tools),
-            'strict_mcp_config': role_policy.strict_mcp_scope,
+            'strict_mcp_config': True,
             'required_mcp_servers': required_session_servers(role_policy),
             'spawn_env': {'CLAUDE_SPAWN_ROLE': role_policy.name, 'CLAUDE_SPAWN_TASK_ID': task_id},
             **launch,

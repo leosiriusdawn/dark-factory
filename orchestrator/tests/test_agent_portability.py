@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import logging
 from collections.abc import Callable
 from typing import Any
@@ -10,6 +11,7 @@ import pytest
 from _agent_recovery_rig import scene
 from _agent_review_scene import ReviewScene, reviews
 from _agent_transport_rig import rig, worker_host
+from _agent_worker_peer import RELAYING_REVIEWER
 from _scene_git import git
 from shared.backends import Backend
 from shared.billing_mode import BillingMode
@@ -19,34 +21,37 @@ from orchestrator.agent_execution import AgentAttemptSpec, AttemptContext, Launc
 from orchestrator.agent_pool import NotPlaced, NotPlacedReason
 from orchestrator.agent_portability import Departure, prepare_departure
 from orchestrator.agent_protocol import InputKind, TransportPolicy
-from orchestrator.agent_worker_profiles import profile_named
+from orchestrator.agent_worker_profiles import WorkerProfile, profile_named
 from orchestrator.agents.write_set import SANDBOX_TOOL_VARS
 
 __all__ = ['reviews', 'rig', 'scene', 'worker_host']
 
 pytestmark = [pytest.mark.asyncio, pytest.mark.medium]
 
+_REVIEWER = profile_named('reviewer')
+
 
 class _Preparing:
     """An executor that only prepares the departure."""
 
-    def __init__(self, reviews: ReviewScene, site: dict[str, Any]) -> None:
+    def __init__(self, reviews: ReviewScene, site: dict[str, Any], profile: WorkerProfile) -> None:
         self._site = reviews.site(**site)
+        self._profile = profile
         self.answer: Departure | NotPlaced | None = None
         self.launch: LaunchInputs | None = None
 
     async def execute(self, spec: AgentAttemptSpec, context: AttemptContext) -> AgentResult:
         self.launch = spec.launch
         self.answer = await prepare_departure(
-            spec, context, self._site, profile=profile_named('reviewer'), policy=TransportPolicy())
+            spec, context, self._site, profile=self._profile, policy=TransportPolicy())
         return AgentResult(success=True, output='')
 
 
 async def _prepared(
-    reviews: ReviewScene, *, site: dict[str, Any] | None = None, **launch: Any,
+    reviews: ReviewScene, *, site: dict[str, Any] | None = None, profile: WorkerProfile = _REVIEWER, **launch: Any,
 ) -> tuple[Departure | NotPlaced, LaunchInputs]:
-    executor = _Preparing(reviews, site or {})
-    await reviews.launch(executor, **launch)
+    executor = _Preparing(reviews, site or {}, profile)
+    await reviews.launch(executor, role_policy=profile.role, **launch)
     assert executor.answer is not None
     assert executor.launch is not None
     return executor.answer, executor.launch
@@ -166,6 +171,42 @@ class TestWhatNoWorkerCanDo:
             refusal = await _stays(reviews)
         else:
             refusal = await _stays(reviews, 'nobody knows the base', site={'base': base})
+        assert refusal.reason is NotPlacedReason.UNSUPPORTED
+
+
+_CENTRAL = {
+    'fused-memory': {'type': 'http', 'url': 'http://127.0.0.1:8002/mcp'},
+    'escalation': {'type': 'http', 'url': 'http://127.0.0.1:8102/mcp', 'headers': {'X-Identity': 'the-header-value'}},
+}
+
+
+class TestASessionWithCentralTools:
+    async def test_departs_when_its_own_configuration_says_where_they_are(self, reviews: ReviewScene) -> None:
+        await _departs(reviews, profile=RELAYING_REVIEWER, mcp_config={'mcpServers': _CENTRAL})
+
+    @pytest.mark.parametrize('missing', sorted(_CENTRAL))
+    @pytest.mark.parametrize('instead', [None, {'command': 'a-server', 'args': []}], ids=['none', 'stdio'])
+    async def test_stays_when_one_of_them_cannot_be_reached_from_here(
+        self, reviews: ReviewScene, missing: str, instead: dict[str, Any] | None,
+    ) -> None:
+        servers = {name: entry for name, entry in _CENTRAL.items() if name != missing}
+        if instead is not None:
+            servers[missing] = instead
+        refusal = await _stays(reviews, missing, profile=RELAYING_REVIEWER, mcp_config={'mcpServers': servers})
+        assert refusal.reason is NotPlacedReason.UNSUPPORTED
+        assert 'the-header-value' not in refusal.detail
+
+    async def test_stays_when_it_has_no_configuration(self, reviews: ReviewScene) -> None:
+        refusal = await _stays(reviews, 'fused-memory', profile=RELAYING_REVIEWER, mcp_config=None)
+        assert refusal.reason is NotPlacedReason.UNSUPPORTED
+
+    async def test_stays_when_it_sees_a_tool_without_a_policy(self, reviews: ReviewScene) -> None:
+        unpoliced = 'mcp__fused-memory__get_tasks'
+        role = dataclasses.replace(
+            RELAYING_REVIEWER.role, allowed_tools=[*RELAYING_REVIEWER.role.allowed_tools, unpoliced])
+        refusal = await _stays(
+            reviews, unpoliced, profile=dataclasses.replace(RELAYING_REVIEWER, role=role),
+            mcp_config={'mcpServers': _CENTRAL})
         assert refusal.reason is NotPlacedReason.UNSUPPORTED
 
 
