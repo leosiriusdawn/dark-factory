@@ -40,6 +40,8 @@ _ASKS_FOR_NOTHING: Final = 'This record asks for nothing and can be closed unrea
 _SUGGESTED: Final[Mapping[NoticeKind, str]] = MappingProxyType({
     NoticeKind.RETURNED_OFTEN: 'Look at the tasks filed for its missed inputs and wrong builds: do their fixes hold?',
     NoticeKind.STORM: '`orchestrator verify-cache units status` prints its pins and their tasks. Look for one cause behind them.',
+    NoticeKind.NOT_PAYING: 'Set its switch to off in the project\'s orchestrator config, unless more of its recordings can '
+                           'be made to hold.',
     NoticeKind.CANARY_FAILING: 'Find out on that host which half of the canary fails: a tracer that cannot start, or '
                                'one that misses what it should see.',
     NoticeKind.CACHE_UNUSABLE: 'Read the faults in the test_unit field of those verify events, and fix what they name.',
