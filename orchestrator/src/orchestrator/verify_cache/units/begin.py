@@ -246,19 +246,26 @@ def begin_pass(
     )
     never_recorded = frozenset(row.program for row in policy.never_record_build)
     judgements = _judge(programs, session, decide.session_recordings(session), never_recorded, now)
-    if programs.unit_class in session.classes:
-        on = session.classes[programs.unit_class] is ClassState.ON
-        leave_out.hand_on(session_dir, leave_out.BegunPass(
-            conf.name, places.units_temp_base, tuple(_handed_on(judged, on) for judged in judgements if judged.held)))
     verdicts = tuple(judged.verdict for judged in judgements)
-    return Begun(_answer(programs.unit_class, session, verdicts), verdicts)
+    answer = _answer(programs.unit_class, session, verdicts)
+    if programs.unit_class in session.classes:
+        leave_out.hand_on(
+            session_dir, leave_out.BegunPass(conf.name, places.units_temp_base, _handed_on(judgements, answer)))
+    return Begun(answer, verdicts)
 
 
-def _handed_on(judged: _Judgement, on: bool) -> leave_out.BegunProgram:
-    """What open is told of a program whose builds held: left out with what its units replay, or built."""
-    if not on or isinstance(judged.verdict, Built):
-        return leave_out.BegunProgram(judged.held)
-    return leave_out.BegunProgram(judged.held, tuple(unit.held for unit in judged.verdict.units if unit.held is not None))
+def _handed_on(judgements: Sequence[_Judgement], answer: BuildAnswer) -> tuple[leave_out.BegunProgram, ...]:
+    """What open is told of each program whose builds held: what its units replay, if *answer* leaves it out."""
+    left_out = {entry.program for entry in answer.left_out}
+    return tuple(
+        leave_out.BegunProgram(judged.held, _replays(judged.verdict) if judged.verdict.program in left_out else None)
+        for judged in judgements if judged.held
+    )
+
+
+def _replays(verdict: Verdict) -> tuple[CitedRun, ...]:
+    """The recording each unit of a program that could be left out holds."""
+    return () if isinstance(verdict, Built) else tuple(unit.held for unit in verdict.units if unit.held is not None)
 
 
 def _judge(

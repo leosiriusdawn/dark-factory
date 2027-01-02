@@ -5,10 +5,10 @@ The journal is JSON lines, one record per line, its kind under the key ``record`
 single O_APPEND write of one whole line, so concurrent writers never interleave and a reader that
 meets a partial last line (a writer killed mid-write) stops before it. Python appends FirstUse
 records, a Begun record for what ``begin`` hands on of a pass, an Opened record for each pass
-``open`` decides, a LaterRunGranted for each later run of a
-failed unit it grants, and Fault records for faults it meets
-itself; the C client df_verify_units_client.c writes Preparing, Entered, Ended, Replayed, LaterRunEnded
-and Fault records in this same format, with the same append discipline. The host tests in
+``open`` decides, a LaterRunGranted for each later run of a failed unit it grants, and Fault records
+for faults it meets itself; the C client df_verify_units_client.c writes Preparing, Entered, Ended,
+Replayed, LaterRunEnded and Fault records in this same format, with the same append discipline. The
+host tests in
 tests/scripts/test_df_verify_units_run.py and test_df_verify_units_later_runs.py pin that agreement.
 Both writers put the record key first, by which later_run_records passes over a line of another kind
 without parsing it. read_lines keeps a complete
