@@ -42,11 +42,15 @@ from typing import Any, Generic, TypeVar
 
 import _checkout as _checkout
 import merge_lane_throughput as mlt
+import yaml
 from _merge_verify_runs import Verdict, VerifyRun, first_queued, read_verify_runs
 from _report_stats import WINDOW_GRAMMAR, parse_instant, parse_window
 from merge_lane_throughput import _series
+from orchestrator.config import PROJECT_CONFIG_FILENAME, OrchestratorConfig, YamlSettingsSource
 from orchestrator.event_store import EventType
+from orchestrator.merge_evidence_config import MergeEvidenceConfig
 from orchestrator.merge_lane import wire
+from orchestrator.merge_lane.batch_rule import Caps, RulePlan
 from orchestrator.merge_lane.batch_state import ChangeRow, RowChange, read_change_row
 from orchestrator.merge_lane.culprit_scan import CheckStatus, MemberVerdict, ScanOutcome
 from orchestrator.merge_lane.known_red import ArmSource
@@ -155,10 +159,12 @@ class EvidenceRows:
     """Every row the readout reads, decoded; ``skipped`` counts the undecodable rows per event type.
 
     ``first_queued`` and ``runs_since_lookback`` reach WAIT_LOOKBACK before the
-    window; every other field holds the window's rows alone.
+    window; every other field holds the window's rows alone. ``caps`` are the
+    ones the project's config holds now, which no row records.
     """
 
     window: tuple[datetime, datetime]
+    caps: Caps
     observations: tuple[Stamped[MergeObservationRecord], ...] = ()
     changes: tuple[Stamped[ChangeRow], ...] = ()
     scans: tuple[Stamped[MergeScanRecord], ...] = ()
@@ -233,7 +239,7 @@ def _decoded(
     return tuple(rows), len(events) - len(rows)
 
 
-def load_rows(conn: sqlite3.Connection, window: tuple[datetime, datetime]) -> EvidenceRows:
+def load_rows(conn: sqlite3.Connection, window: tuple[datetime, datetime], caps: Caps) -> EvidenceRows:
     lo, hi = window
 
     def load(event_type: EventType, since: datetime = lo) -> list[Event]:
@@ -254,7 +260,7 @@ def load_rows(conn: sqlite3.Connection, window: tuple[datetime, datetime]) -> Ev
     lookback = lo - WAIT_LOOKBACK
     queued = load(EventType.merge_queued, lookback)
     return EvidenceRows(
-        window=window,
+        window=window, caps=caps,
         observations=observations, changes=changes, scans=scans, cancels=cancels, lineage=lineage,
         heartbeats=heartbeats, verifies=verifies,
         finalized=tuple(load(EventType.merge_finalized)),
@@ -296,6 +302,10 @@ def counted_section(rule: str, figures: Callable[[EvidenceRows], list[str]]) -> 
 def counted_apart(label: str, count: int) -> list[str]:
     """The line of *count* rows a figure leaves out, and nothing when it leaves out none."""
     return [f'{INDENT}{label}: {count}'] if count else []
+
+
+def percent(part: float, whole: float) -> str:
+    return f'{part / whole:.1%}' if whole else '-'
 
 
 def figures(series: Mapping[str, Any], unit: str) -> str:
@@ -776,6 +786,53 @@ def queued_to_landed(rows: EvidenceRows) -> list[str]:
     return [*minutes_by_day(found), *counted_apart('no merge_queued row', len(waits) - len(found))]
 
 
+@dataclass(frozen=True)
+class SizedDispatch:
+    """A verify the batch rule sized: how many requests it could take, and its plan, None where no observation holds one."""
+
+    available: int
+    plan: RulePlan | None
+
+
+RULE_AVAILABLE = (
+    'per completed verify the batch rule sized: available is the dispatching request plus the chainable ones queued '
+    "behind it, and taken is the members of the rule's plan; a cap is reached when the plan holds that many new "
+    "members, or that many members in all, against the caps the project's config holds now, which may not be those "
+    'of the dispatch; a cancelled verify records neither figure and is not counted'
+)
+
+
+def sized_dispatches(rows: EvidenceRows) -> list[SizedDispatch]:
+    plans = {row.record.merge_commit: row.record.rule_plan for row in rows.observations}
+    found = []
+    for data in (event['data'] for event in rows.verifies):
+        reason = data.get('chain_depth_reason')
+        available = reason.get('queue_depth') if isinstance(reason, Mapping) else None
+        if isinstance(available, int):
+            found.append(SizedDispatch(available, plans.get(data.get('merge_sha'))))
+    return found
+
+
+def reaches_a_cap(plan: RulePlan, caps: Caps) -> bool:
+    return plan.new >= caps.max_fresh or len(plan.members) >= caps.max_total
+
+
+def available_and_taken(rows: EvidenceRows) -> list[str]:
+    dispatches = sized_dispatches(rows)
+    if not dispatches:
+        return no_rows('chain_depth_reason merge_verify')
+    planned = [(dispatch.available, dispatch.plan) for dispatch in dispatches if dispatch.plan is not None]
+    deep = sum(1 for dispatch in dispatches if dispatch.available >= 2)
+    capped = sum(1 for _available, plan in planned if reaches_a_cap(plan, rows.caps))
+    return [
+        f'{INDENT}two or more available: {deep} of {len(dispatches)} ({percent(deep, len(dispatches))})',
+        f'{INDENT}reached a cap ({rows.caps.max_fresh} new, {rows.caps.max_total} in all): '
+        f'{capped} of {len(planned)} ({percent(capped, len(planned))})',
+        *tally(Counter(f'available {available}, taken {len(plan.members)}' for available, plan in planned), depth=1),
+        *counted_apart('plan not recorded', len(dispatches) - len(planned)),
+    ]
+
+
 # ---------------------------------------------------------------------------
 # The known-red book's sections (rotating-schedule PRD 6.12 row 3).
 # ---------------------------------------------------------------------------
@@ -1043,6 +1100,7 @@ SECTIONS = (
     Section('queue depth by day', queue_depth_by_day),
     Section('queued to first verify, by day of landing', counted_section(RULE_TO_FIRST_VERIFY, queued_to_first_verify)),
     Section('queued to landed, by day of landing', counted_section(RULE_TO_LANDED, queued_to_landed)),
+    Section('requests available and taken at dispatch', counted_section(RULE_AVAILABLE, available_and_taken)),
     Section('verifies that passed over a known red', passed_over_known_red),
     Section('known-red releases, by source and by release count', known_red_releases),
     Section('leaks by class', leaks_by_class),
@@ -1084,8 +1142,11 @@ def build_parser() -> argparse.ArgumentParser:
         '--window', default='7d', metavar='SPEC',
         help=f'{WINDOW_GRAMMAR}, half-open (default 7d)',
     )
-    parser.add_argument('--project-root', help="the project whose runs.db is read (default: this checkout's main)")
-    parser.add_argument('--db', help='an events db to read instead of the project\'s runs.db')
+    parser.add_argument(
+        '--project-root',
+        help="the project whose runs.db and batch caps are read (default: this checkout's main)",
+    )
+    parser.add_argument('--db', help="an events db to read instead of the project's runs.db; the caps stay the project's")
     return parser
 
 
@@ -1099,10 +1160,10 @@ def _fault(message: object) -> int:
     return EXIT_FAULT
 
 
-def _db_path(args: argparse.Namespace) -> Path:
-    if args.db:
-        return Path(args.db).resolve()
-    return runs_db(mlt.resolve_project_roots([args.project_root] if args.project_root else None)[0])
+def project_caps(config_path: Path) -> Caps:
+    """The batch caps *config_path*'s project runs with: the shipped ones under those the file sets."""
+    layers = YamlSettingsSource(OrchestratorConfig, config_path)()
+    return Caps.of(MergeEvidenceConfig.model_validate(layers.get('merge_evidence') or {}))
 
 
 def main(argv: Sequence[str], now: datetime | None = None) -> int:
@@ -1111,10 +1172,16 @@ def main(argv: Sequence[str], now: datetime | None = None) -> int:
         window = parse_window(args.window, now or datetime.now(UTC))
     except argparse.ArgumentTypeError as exc:
         return _fault(exc)
-    db = _db_path(args)
+    root = mlt.resolve_project_roots([args.project_root] if args.project_root else None)[0]
+    config_path = root / PROJECT_CONFIG_FILENAME
+    try:
+        caps = project_caps(config_path)
+    except (OSError, yaml.YAMLError, ValueError) as exc:
+        return _fault(f'project config read failed: {config_path}: {exc}')
+    db = Path(args.db).resolve() if args.db else runs_db(root)
     try:
         with closing(_connect_ro(db)) as conn:
-            rows = load_rows(conn, window)
+            rows = load_rows(conn, window, caps)
     except (sqlite3.Error, MalformedEventRow) as exc:
         return _fault(f'events db read failed: {db}: {exc}')
     print(render(rows, source=f'runs.db {db}'))
