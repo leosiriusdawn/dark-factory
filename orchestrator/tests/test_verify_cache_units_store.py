@@ -4,20 +4,28 @@ from __future__ import annotations
 
 import dataclasses
 import sqlite3
-from datetime import date, datetime, timedelta
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
 import pytest
 from _verify_cache_test_units import NOW, OBSERVATIONS, PROGRAM, build, run, rust_unit
-from _verify_cache_units_sessions import divergence
+from _verify_cache_units_sessions import (
+    class_record,
+    divergence,
+    report,
+    reported,
+    unit_report,
+    verify_record,
+)
 
 from orchestrator.verify_cache import keys, registry
 from orchestrator.verify_cache.recording import RECORDING_MAX_AGE
 from orchestrator.verify_cache.units import documents as docs
-from orchestrator.verify_cache.units import parts, pins
+from orchestrator.verify_cache.units import parts, pins, state
 from orchestrator.verify_cache.units import store as units
-from orchestrator.verify_evidence import UnitTier
+from orchestrator.verify_cache.units.verify_record import LegSession, OffReason
+from orchestrator.verify_evidence import Leg, UnitTier
 
 RUST = docs.TestUnitClass.RUST
 INFRA = docs.TestUnitClass.INFRA
@@ -73,16 +81,6 @@ _PIN = pins.Pin(
 def _pin(**changes: object) -> pins.Pin:
     """The pin of one missed input, with *changes* applied in one construction."""
     return dataclasses.replace(_PIN, **changes)
-
-
-def _class_record(**changes: object) -> units.ClassRecord:
-    record = units.ClassRecord(
-        unit_class=RUST, state=docs.ClassState.LOG, state_since=NOW - timedelta(days=3),
-        period_start=NOW - timedelta(days=1), merge_verifies=4, checks=120,
-        missed_inputs=(NOW - timedelta(days=2),), returns_to_log=(),
-        filings=(units.FilingDay(date(2026, 12, 24), 3),), inhibition=None,
-    )
-    return dataclasses.replace(record, **changes)
 
 
 class TestRecordings:
@@ -384,72 +382,346 @@ class TestPins:
             _pin(**changes)
 
 
-class TestLoopRecords:
-    @pytest.mark.asyncio
-    async def test_a_class_record_written_is_read_by_a_fresh_store(self, db_path):
-        inhibited = _class_record(inhibition=units.Inhibition(units.InhibitionReason.STORM, NOW))
-        await _store(db_path).write_class_record(inhibited)
+class TestTheCleanPeriod:
+    """What a divergence does to its class's record, in the transaction that evicts and pins (A8.6)."""
 
-        assert await _store(db_path).class_records() == {RUST: inhibited}
-
-    @pytest.mark.asyncio
-    async def test_a_class_record_written_again_replaces_it(self, store):
-        await store.write_class_record(_class_record())
-        await store.write_class_record(_class_record(state=docs.ClassState.ON, checks=0))
-
-        assert await store.class_records() == {RUST: _class_record(state=docs.ClassState.ON, checks=0)}
+    _COUNTED = dataclasses.replace(
+        class_record(RUST, docs.ClassState.ON), period_start=NOW - timedelta(days=3), merge_verifies=12, checks=900,
+        unit_checks={'panels/main.spec.ts': 2}, missed_inputs=(NOW - timedelta(days=8), NOW - timedelta(days=6)),
+    )
 
     @pytest.mark.asyncio
-    async def test_tasks_filed_in_one_day_add_up_and_leave_the_rest_of_the_class_record(self, store):
-        await store.write_class_record(_class_record())
-        today = NOW.date()
+    async def test_a_missed_input_and_a_wrong_build_start_it_again_and_are_remembered_for_a_week(self, store):
+        await store.write_class_record(self._COUNTED)
 
-        await store.count_filed(RUST, today, 1)
-        await store.count_filed(RUST, today, 4)
+        await store.record_divergences([
+            divergence(MISSED_INPUT, rust_unit('beam::cantilever')), divergence(WRONG_BUILD, PROGRAM),
+        ])
 
-        assert await store.class_records() == {RUST: _class_record(
-            filings=(units.FilingDay(date(2026, 12, 24), 3), units.FilingDay(today, 5)))}
-
-    @pytest.mark.asyncio
-    async def test_a_class_the_loop_has_no_record_of_starts_one_in_log(self, store):
-        await store.count_filed(INFRA, NOW.date(), 2)
-
-        assert await store.class_records() == {INFRA: units.ClassRecord(
-            unit_class=INFRA, state=docs.ClassState.LOG, state_since=NOW, period_start=NOW, merge_verifies=0, checks=0,
-            missed_inputs=(), returns_to_log=(), filings=(units.FilingDay(NOW.date(), 2),), inhibition=None,
+        assert await store.class_records() == {RUST: dataclasses.replace(
+            self._COUNTED, period_start=NOW, merge_verifies=0, checks=0, unit_checks={},
+            missed_inputs=(NOW - timedelta(days=6), NOW, NOW),
         )}
 
     @pytest.mark.asyncio
-    async def test_a_day_is_kept_for_a_week_and_then_dropped(self, store):
-        today = NOW.date()
-        a_week_ago, before = today - timedelta(days=7), today - timedelta(days=8)
-        await store.write_class_record(_class_record(filings=(units.FilingDay(before, 10), units.FilingDay(a_week_ago, 9))))
+    async def test_a_class_with_no_record_starts_one_in_log(self, store):
+        await store.record_divergences([divergence(MISSED_INPUT, 'scripts/check.sh', INFRA)])
 
-        await store.count_filed(RUST, today, 1)
-
-        filings = (await store.class_records())[RUST].filings
-        assert filings == (units.FilingDay(a_week_ago, 9), units.FilingDay(today, 1))
+        assert await store.class_records() == {
+            INFRA: dataclasses.replace(state.ClassRecord.started(INFRA, NOW), missed_inputs=(NOW,))}
 
     @pytest.mark.asyncio
-    async def test_a_host_record_written_is_read_by_a_fresh_store(self, db_path):
-        record = units.HostRecord('runner-1', canary_passed_at=NOW, canary_failing_since=None, unusable_streak=2)
-        await _store(db_path).write_host_record(record)
+    @pytest.mark.parametrize('kind', [kind for kind in docs.DivergenceKind if kind not in (MISSED_INPUT, WRONG_BUILD)])
+    async def test_no_other_divergence_touches_it(self, store, kind):
+        other = [divergence(kind, rust_unit('beam::cantilever'))]
+        await store.record_divergences(other)
+        assert await store.class_records() == {}
+        await store.write_class_record(self._COUNTED)
 
-        assert await _store(db_path).host_records() == (record,)
+        await store.record_divergences(other)
 
-    @pytest.mark.parametrize(('changes', 'named'), [
-        ({'checks': -1}, 'checks'),
-        ({'merge_verifies': -1}, 'merge_verifies'),
-        ({'period_start': datetime(2026, 12, 25)}, 'period_start'),
-        ({'filings': (units.FilingDay(date(2026, 12, 24), -1),)}, 'filings'),
-    ])
-    def test_a_class_record_breaking_its_rules_is_refused(self, changes, named):
-        with pytest.raises(ValueError, match=named):
-            _class_record(**changes)
+        assert await store.class_records() == {RUST: self._COUNTED}
 
-    def test_a_negative_streak_is_refused(self):
-        with pytest.raises(ValueError, match='unusable_streak'):
-            units.HostRecord('runner-1', canary_passed_at=None, canary_failing_since=None, unusable_streak=-1)
+    @pytest.mark.asyncio
+    async def test_a_record_that_cannot_be_written_leaves_the_recording_and_no_pin(self, store, db_path):
+        [recorded] = await _record(store, run())
+        _execute(db_path, 'DROP TABLE test_unit_classes')
+        _execute(db_path, 'CREATE TABLE test_unit_classes (something_else TEXT)')
+
+        with pytest.raises(registry.RegistryError):
+            await store.record_divergences([divergence(MISSED_INPUT, recorded.run.test_unit)])
+
+        assert await store.recordings([recorded.run.test_unit]) == {recorded.run.test_unit: (recorded,)}
+        assert await store.pins() == ()
+
+
+_FAILED = report(canary=docs.CanaryState.FAILED)
+_PASSED = report(canary=docs.CanaryState.PASSED)
+_HOUR, _DAY = timedelta(hours=1), timedelta(days=1)
+
+
+async def _host(store: units.TestUnitStore, host: str = 'runner-1') -> state.HostRecord:
+    return {record.host: record for record in await store.host_records()}[host]
+
+
+async def _noticed(store: units.TestUnitStore) -> list[state.NoticeKind]:
+    return [pending.notice.kind for pending in await store.pending_notices()]
+
+
+class TestHosts:
+    """What a verify's sessions say of the host they ran on, in one transaction (R1, A8.6 The canary)."""
+
+    @pytest.mark.asyncio
+    async def test_a_failed_canary_evicts_what_its_host_recorded_since_it_last_passed(self, db_path):
+        for at, event in ((NOW - 2 * _DAY, 1), (NOW - _HOUR, 2)):
+            for host in ('runner-1', 'runner-2'):
+                unit = rust_unit(f'beam::{host}_{event}')
+                await _store(db_path, at).record_runs([run(unit)], host=host, evidence_event_id=event, run_id='r')
+                await _store(db_path, at).record_builds(
+                    [build(f'{host}-{event}::lib@debug')], host=host, evidence_event_id=event, run_id='r')
+        await _store(db_path, NOW - _DAY).note_hosts(verify_record(reported(_PASSED, started_at=NOW - _DAY)))
+
+        await _store(db_path).note_hosts(verify_record(reported(_FAILED)))
+
+        left = await _store(db_path).snapshot()
+        assert {cited.run.test_unit for cited in left.runs} == {
+            rust_unit(f'beam::{name}') for name in ('runner-1_1', 'runner-2_1', 'runner-2_2')}
+        assert {cited.build.program for cited in left.builds} == {
+            f'{name}::lib@debug' for name in ('runner-1-1', 'runner-2-1', 'runner-2-2')}
+        host = await _host(_store(db_path))
+        assert (host.canary_passed_at, host.canary_failing_since, host.canary_failed_at) == (NOW - _DAY, NOW, NOW)
+
+    @pytest.mark.asyncio
+    async def test_a_failed_canary_of_a_host_that_never_passed_evicts_all_it_recorded(self, db_path):
+        await _record(_store(db_path, NOW - 9 * _DAY), run())
+        await _record_build(_store(db_path, NOW - 9 * _DAY), build())
+
+        await _store(db_path).note_hosts(verify_record(reported(_FAILED)))
+
+        assert await _store(db_path).snapshot() == docs.SessionRecordings((), ())
+        assert _contents(db_path) == 0
+
+    @pytest.mark.asyncio
+    async def test_a_pass_clears_the_failure_only_when_its_session_started_after_it(self, db_path):
+        await _store(db_path, NOW - _HOUR).note_hosts(verify_record(reported(_FAILED)))
+        await _store(db_path).note_hosts(verify_record(reported(_FAILED)))
+        failing = await _host(_store(db_path))
+        assert (failing.canary_failing_since, failing.canary_failed_at) == (NOW - _HOUR, NOW)
+
+        later = _store(db_path, NOW + 2 * _HOUR)
+        await later.note_hosts(verify_record(reported(_PASSED, started_at=NOW)))
+        assert (await _host(later)).canary_failing_since == NOW - _HOUR
+        assert (await _host(later)).canary_passed_at is None
+
+        await later.note_hosts(verify_record(reported(_PASSED, started_at=NOW + _HOUR)))
+        passing = await _host(later)
+        assert (passing.canary_passed_at, passing.canary_failing_since, passing.canary_failed_at) == (NOW + _HOUR, None, NOW)
+        assert passing.canary_recovered_at == NOW + 2 * _HOUR
+
+    @pytest.mark.asyncio
+    async def test_of_two_sessions_of_one_verify_the_failed_canary_counts(self, store):
+        await store.note_hosts(verify_record(
+            reported(_FAILED, started_at=NOW - _HOUR), reported(_PASSED, started_at=NOW - timedelta(minutes=1))))
+
+        assert (await _host(store)).canary_failing_since == NOW
+
+    @pytest.mark.asyncio
+    async def test_a_canary_failing_for_a_day_is_told_once_until_it_passes_and_fails_again(self, db_path):
+        async def fail(at: datetime) -> list[state.NoticeKind]:
+            await _store(db_path, at).note_hosts(verify_record(reported(_FAILED, started_at=at)))
+            return [kind for kind in await _noticed(_store(db_path)) if kind is state.NoticeKind.CANARY_FAILING]
+
+        assert await fail(NOW) == await fail(NOW + 23 * _HOUR) == []
+        assert len(await fail(NOW + _DAY)) == 1
+        assert len(await fail(NOW + _DAY + _HOUR)) == 1
+        [told] = [pending.notice for pending in await _store(db_path).pending_notices()
+                  if pending.notice.kind is state.NoticeKind.CANARY_FAILING]
+        assert told.subject == 'runner-1' and NOW.isoformat() in told.headline + told.text
+
+        passed_at = NOW + 2 * _DAY
+        await _store(db_path, passed_at).note_hosts(verify_record(reported(_PASSED, started_at=passed_at)))
+        assert len(await fail(passed_at + _HOUR)) == 1
+        assert len(await fail(passed_at + _HOUR + _DAY)) == 2
+
+    @pytest.mark.asyncio
+    async def test_three_verifies_in_a_row_that_could_not_use_the_cache_are_told_once(self, db_path):
+        async def verify(*sessions: LegSession) -> tuple[int, int]:
+            store = _store(db_path)
+            await store.note_hosts(verify_record(*sessions))
+            return (await _host(store)).unusable_streak, len(await _noticed(store))
+
+        unusable = LegSession.off('alpha', Leg.TEST, OffReason.NO_CLIENT)
+        assert [await verify(unusable) for _ in range(2)] == [(1, 0), (2, 0)]
+        assert await verify(reported(report())) == (0, 0)
+        assert [await verify(unusable) for _ in range(4)] == [(1, 0), (2, 0), (3, 1), (4, 1)]
+        assert await _noticed(_store(db_path)) == [state.NoticeKind.CACHE_UNUSABLE]
+
+    @pytest.mark.asyncio
+    async def test_a_verify_that_asked_nothing_of_the_cache_creates_no_file(self, store, db_path):
+        await store.note_hosts(verify_record(LegSession.off('alpha', Leg.TEST, OffReason.NO_CLASS_ALLOWED)))
+
+        assert not db_path.exists()
+
+    @pytest.mark.asyncio
+    async def test_a_verify_that_asked_nothing_of_the_cache_leaves_the_host_as_it_was(self, store):
+        record = state.HostRecord('runner-1', unusable_streak=2)
+        await store.write_host_record(record)
+
+        await store.note_hosts(verify_record(LegSession.off('alpha', Leg.TEST, OffReason.FORCED_OFF)))
+
+        assert await store.host_records() == (record,)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('session', [
+        reported(report()), LegSession.off('alpha', Leg.TEST, OffReason.NO_CLIENT),
+    ], ids=['used', 'unusable'])
+    async def test_it_keeps_when_a_verify_and_a_merge_verify_last_asked_the_cache(self, db_path, session):
+        await _store(db_path, NOW - _HOUR).note_hosts(verify_record(session, role='merge'))
+        await _store(db_path).note_hosts(verify_record(session, role='task'))
+
+        host = await _host(_store(db_path))
+        assert (host.verified_at, host.merge_verified_at) == (NOW, NOW - _HOUR)
+
+
+_HELD = docs.TestUnitDecision.WOULD_REPLAY
+_REPLAY = docs.TestUnitDecision.REPLAY
+_CITED = docs.Citation(1, 1)
+
+
+def _checked(test_unit: str, unit_class: docs.TestUnitClass = RUST) -> docs.TestUnitReport:
+    """A unit whose recording held and that ran all the same."""
+    return unit_report(test_unit, unit_class=unit_class, decision=_HELD, cites=_CITED)
+
+
+def _replayed(test_unit: str, unit_class: docs.TestUnitClass = RUST) -> docs.TestUnitReport:
+    return unit_report(test_unit, unit_class=unit_class, decision=_REPLAY, cites=_CITED)
+
+
+class TestCounting:
+    """What a verify adds to its classes' clean periods, and what was last seen of each on its host."""
+
+    @pytest.mark.asyncio
+    async def test_a_merge_verify_counts_once_for_each_class_it_allowed_and_a_task_verify_never(self, store):
+        both = frozenset({RUST, INFRA})
+        merge = verify_record(reported(report()), reported(report()), classes=both)
+
+        await store.count_verify(merge, evidence_event_id=7)
+        await store.count_verify(dataclasses.replace(merge, role='task'), evidence_event_id=8)
+
+        assert {unit_class: record.merge_verifies for unit_class, record in (await store.class_records()).items()} == {
+            RUST: 1, INFRA: 1}
+
+    @pytest.mark.asyncio
+    async def test_the_checked_units_of_every_report_count_for_their_class_and_for_gui_each_unit(self, store):
+        gui = docs.TestUnitClass.GUI
+        first = report(units=(
+            _checked(rust_unit('beam::a')), _checked(rust_unit('beam::b')), _replayed(rust_unit('beam::c')),
+            unit_report(rust_unit('beam::d')), _checked('a.spec.ts', gui), _checked('b.spec.ts', gui),
+        ))
+        second = report(units=(_checked('a.spec.ts', gui),))
+
+        for event in (7, 8):
+            await store.count_verify(
+                verify_record(reported(first), reported(second), role='task', classes=frozenset({RUST, gui})),
+                evidence_event_id=event,
+            )
+
+        records = await store.class_records()
+        assert (records[RUST].checks, records[gui].checks) == (4, 6)
+        assert (records[RUST].unit_checks, records[gui].unit_checks) == ({}, {'a.spec.ts': 4, 'b.spec.ts': 2})
+
+    @pytest.mark.asyncio
+    async def test_a_verify_with_no_report_counts_nothing_and_opens_no_store(self, store, db_path):
+        await store.count_verify(
+            verify_record(LegSession.off('alpha', Leg.TEST, OffReason.NO_CLIENT)), evidence_event_id=7)
+
+        assert not db_path.exists()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(('role', 'units_', 'left_out', 'seen'), [
+        ('merge', (_checked(rust_unit('beam::a')),), (), {state.SightingKind.HELD}),
+        ('merge', (_replayed(rust_unit('beam::a')),), (), {state.SightingKind.HELD, state.SightingKind.REPLAYED}),
+        ('task', (_checked(rust_unit('beam::a')),), (), set()),
+        ('task', (_replayed(rust_unit('beam::a')),), (), {state.SightingKind.REPLAYED}),
+        ('task', (), (docs.ProgramTests(PROGRAM, ('beam::a',)),), {state.SightingKind.LEFT_OUT}),
+        ('merge', (unit_report(rust_unit('beam::a')),), (), set()),
+    ], ids=['merge-held', 'merge-replayed', 'task-held', 'task-replayed', 'task-left-out', 'merge-ran'])
+    async def test_what_a_verify_shows_is_remembered_for_its_class_and_host(self, store, role, units_, left_out, seen):
+        await store.count_verify(
+            verify_record(reported(report(units=units_, left_out=left_out)), role=role, host='ws-1'), evidence_event_id=7)
+
+        assert set(await store.sightings()) == {state.Sighting(RUST, 'ws-1', kind, 7, NOW) for kind in seen}
+
+    @pytest.mark.asyncio
+    async def test_the_last_sighting_stands_until_a_later_one(self, db_path):
+        held = verify_record(reported(report(units=(_checked('check.sh', INFRA),))), classes=frozenset({INFRA}))
+        nothing = verify_record(reported(report()), classes=frozenset({INFRA}))
+
+        for at, event, verify in ((NOW, 7, held), (NOW + _HOUR, 8, held), (NOW + 2 * _HOUR, 9, nothing)):
+            await _store(db_path, at).count_verify(verify, evidence_event_id=event)
+
+        assert await _store(db_path).sightings() == (
+            state.Sighting(INFRA, 'runner-1', state.SightingKind.HELD, 8, NOW + _HOUR),)
+
+
+class TestDeciding:
+    """state.moved applied to the rows, in one transaction with the notice of the change."""
+
+    @staticmethod
+    async def _ready(store: units.TestUnitStore, *classes: docs.TestUnitClass) -> None:
+        """Each of *classes* meets every condition at NOW."""
+        for unit_class in classes:
+            await store.write_class_record(dataclasses.replace(
+                class_record(unit_class, docs.ClassState.LOG), period_start=NOW - _DAY, merge_verifies=10, checks=1000))
+        await store.write_host_record(state.HostRecord('runner-1', canary_passed_at=NOW, verified_at=NOW))
+
+    @pytest.mark.asyncio
+    async def test_a_class_meeting_every_condition_turns_on_with_one_notice_and_no_other_moves(self, store):
+        await self._ready(store, RUST, INFRA)
+
+        await store.decide_states({RUST})
+        await store.decide_states({RUST})
+
+        records = await store.class_records()
+        assert (records[RUST].state, records[RUST].state_since) == (docs.ClassState.ON, NOW)
+        assert records[INFRA].state is docs.ClassState.LOG
+        assert [(pending.notice.kind, pending.notice.subject) for pending in await store.pending_notices()] == [
+            (state.NoticeKind.STATE_CHANGED, 'rust')]
+
+    @pytest.mark.asyncio
+    async def test_it_is_judged_by_its_own_pins_and_every_hosts_row(self, store):
+        await self._ready(store, RUST)
+        await store.write_pin(_pin(
+            unit_class=INFRA, subject='check.sh', divergence=docs.DivergenceKind.UNCLASSIFIED))
+        await store.write_host_record(state.HostRecord('runner-2', verified_at=NOW))
+
+        await store.decide_states({RUST})
+        assert (await store.class_records())[RUST].state is docs.ClassState.LOG
+
+        await store.write_host_record(state.HostRecord('runner-2', canary_passed_at=NOW, verified_at=NOW))
+        await store.decide_states({RUST})
+        assert (await store.class_records())[RUST].state is docs.ClassState.ON
+
+    @pytest.mark.asyncio
+    async def test_gui_is_judged_by_its_units_with_a_live_recording(self, store):
+        gui = docs.TestUnitClass.GUI
+        await self._ready(store, gui)
+        expired = NOW - RECORDING_MAX_AGE - _DAY
+        await _record(store, run('a.spec.ts', unit_class=gui), run('old.spec.ts', unit_class=gui, ran_at=expired))
+        await store.decide_states({gui})
+        assert (await store.class_records())[gui].state is docs.ClassState.LOG
+
+        await store.write_class_record(dataclasses.replace(
+            (await store.class_records())[gui], unit_checks={'a.spec.ts': 10}))
+        await store.decide_states({gui})
+
+        assert (await store.class_records())[gui].state is docs.ClassState.ON
+
+    @pytest.mark.asyncio
+    async def test_a_notice_that_cannot_be_written_leaves_the_state_as_it_was(self, store, db_path):
+        await self._ready(store, RUST)
+        _execute(db_path, 'DROP TABLE test_unit_notices')
+        _execute(db_path, 'CREATE TABLE test_unit_notices (something_else TEXT)')
+
+        with pytest.raises(registry.RegistryError):
+            await store.decide_states({RUST})
+
+        assert (await store.class_records())[RUST].state is docs.ClassState.LOG
+
+
+class TestNotices:
+    @pytest.mark.asyncio
+    async def test_pending_ones_are_read_in_order_until_each_is_filed(self, db_path):
+        for host in ('runner-1', 'runner-2'):
+            for _ in range(3):
+                await _store(db_path).note_hosts(
+                    verify_record(LegSession.off('alpha', Leg.TEST, OffReason.NO_CLIENT), host=host))
+        first, second = await _store(db_path).pending_notices()
+        assert [pending.notice.subject for pending in (first, second)] == ['runner-1', 'runner-2']
+
+        await _store(db_path).notice_filed(first.notice_id)
+
+        assert await _store(db_path).pending_notices() == (second,)
 
 
 class TestRegistryFile:
@@ -509,7 +781,7 @@ class TestSummary:
 
     @pytest.mark.asyncio
     async def test_a_class_with_a_record_and_no_rows_is_written_with_its_state(self, store):
-        await store.write_class_record(_class_record(state=docs.ClassState.ON))
+        await store.write_class_record(class_record(RUST, docs.ClassState.ON))
 
         rust = (await store.summary()).classes[RUST]
 
@@ -517,7 +789,7 @@ class TestSummary:
 
     @pytest.mark.asyncio
     async def test_a_summary_lists_the_hosts(self, store):
-        record = units.HostRecord('runner-1', canary_passed_at=None, canary_failing_since=NOW, unusable_streak=0)
+        record = state.HostRecord('runner-1', canary_failing_since=NOW)
         await store.write_host_record(record)
 
         assert (await store.summary()).hosts == (record,)

@@ -27,6 +27,7 @@ from shared.testing_sockets import refused_port
 from orchestrator.cli import main
 from orchestrator.config import GitConfig
 from orchestrator.predicate_output import PREDICATE_NOTE_MAX_PAYLOAD_CHARS
+from orchestrator.verify_cache.check_answer import CHECK_EXITS, CheckAnswer
 from orchestrator.verify_cache.defect_filing import (
     Filed,
     FilingRun,
@@ -57,8 +58,6 @@ from orchestrator.verify_cache.stage1_report import (
     report_record_path,
 )
 from orchestrator.verify_cache.stage1_report_checks import (
-    CHECK_EXITS,
-    CheckAnswer,
     ReportCondition,
     capstone_check,
     report_check,

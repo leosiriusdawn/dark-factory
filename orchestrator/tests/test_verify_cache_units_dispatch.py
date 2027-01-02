@@ -237,7 +237,6 @@ class TestEachLegCommandOfAnAllowedVerify:
 
         assert session.role == 'merge'
         assert session.stop_at == NOW + timedelta(seconds=_TIMEOUT + docs.STOP_MARGIN_SECONDS)
-        assert session.canary_due is False
 
     @pytest.mark.asyncio
     async def test_a_session_that_cannot_be_written_is_off_and_leaves_no_directory(self, tmp_path, monkeypatch):
@@ -422,13 +421,28 @@ class TestAcrossVerifies:
 
     @pytest.mark.asyncio
     async def test_the_client_is_built_once_per_access(self, tmp_path):
-        builds = ClientBuilds()
+        client = tmp_path / 'client'
+        client.touch()
+        builds = ClientBuilds(client)
         access = units_access(tmp_path, build_client=builds)
 
         await _handed(access)
         await _handed(access)
 
         assert builds.calls == 1
+
+    @pytest.mark.asyncio
+    async def test_a_client_that_is_gone_is_built_again_at_the_next_verify(self, tmp_path):
+        client = tmp_path / 'client'
+        client.touch()
+        builds = ClientBuilds(client, dispatch.NoClient('no cc'))
+        access = units_access(tmp_path, build_client=builds)
+
+        await _handed(access)
+        client.unlink()
+        gone, _ = await _handed(access)
+
+        assert gone.off == dispatch.Off(OffReason.NO_CLIENT, 'no cc')
 
     @pytest.mark.asyncio
     async def test_a_failed_build_is_tried_again_at_the_next_verify(self, tmp_path):
@@ -581,6 +595,72 @@ class TestHowALegCommandsSessionEnded:
         assert 'the policy is refused' in warning and 'prepare failed' in warning
 
     @pytest.mark.asyncio
+    async def test_a_canary_no_call_of_it_ended_is_its_one_fault_and_logged(self, tmp_path, caplog):
+        canary_due = report(canary=docs.CanaryState.DUE)
+
+        with caplog.at_level(logging.WARNING, logger=dispatch.__name__):
+            outcome, _ = await _outcome(units_access(tmp_path), lambda d: leave(d, first_use(), report=canary_due))
+
+        assert (outcome.use, outcome.report) == (SessionUse.REPORTED, canary_due)
+        [fault] = outcome.faults
+        assert 'canary' in fault
+        [warning] = caplog.messages
+        assert fault in warning
+
+    @pytest.mark.asyncio
+    async def test_a_canary_no_call_of_it_ended_is_named_however_many_faults_it_journalled(self, tmp_path):
+        many = [journal.Fault(None, f'fault {number}') for number in range(dispatch.MAX_FAULTS)]
+        canary_due = report(canary=docs.CanaryState.DUE)
+
+        outcome, _ = await _outcome(units_access(tmp_path), lambda d: leave(d, first_use(), *many, report=canary_due))
+
+        assert len(outcome.faults) == dispatch.MAX_FAULTS
+        assert any('canary' in fault for fault in outcome.faults)
+
+    @pytest.mark.defect('review:15453:a4109290f6f1')
+    @pytest.mark.asyncio
+    async def test_units_no_call_decided_are_named_however_many_faults_it_journalled(self, tmp_path):
+        many = [journal.Fault(None, f'fault {number}') for number in range(dispatch.MAX_FAULTS)]
+        first, second = rust_unit('beam::a'), rust_unit('beam::b')
+        undecided = report(units=(unit_report(_UNIT), *(
+            unit_report(unit, reason=docs.DecisionReason.UNDECIDED) for unit in (first, second))))
+
+        outcome, _ = await _outcome(units_access(tmp_path), lambda d: leave(d, first_use(), *many, report=undecided))
+
+        assert len(outcome.faults) == dispatch.MAX_FAULTS
+        assert [fault for fault in outcome.faults if f'2 of its units, {first} ' in fault]
+
+    @pytest.mark.asyncio
+    async def test_units_run_because_the_flake_debt_cannot_be_read_are_a_fault(self, tmp_path):
+        unreadable = report(units=(unit_report(_UNIT, reason=docs.DecisionReason.FLAKE_DEBT_UNREADABLE),))
+
+        outcome, _ = await _outcome(units_access(tmp_path), lambda d: leave(d, first_use(), report=unreadable))
+
+        assert [fault for fault in outcome.faults if 'flake debt' in fault and '1 of its units' in fault]
+
+    @pytest.mark.defect('review:15453:bf283015ceee')
+    @pytest.mark.asyncio
+    async def test_units_that_fell_back_are_named_however_many_faults_it_journalled(self, tmp_path):
+        many = [journal.Fault(None, f'fault {number}') for number in range(dispatch.MAX_FAULTS)]
+        fell_back = (rust_unit('beam::a'), rust_unit('beam::b'))
+        faults = [journal.Fault(unit, 'prepare failed') for unit in fell_back]
+
+        outcome, _ = await _outcome(
+            units_access(tmp_path), lambda d: leave(d, first_use(), *many, *faults, report=report()))
+
+        assert (outcome.use, outcome.fell_back) == (SessionUse.REPORTED, fell_back)
+        assert len(outcome.faults) == dispatch.MAX_FAULTS
+        assert [fault for fault in outcome.faults if f'2 of its units, {fell_back[0]} ' in fault]
+
+    @pytest.mark.parametrize('canary', [docs.CanaryState.NOT_DUE, docs.CanaryState.PASSED])
+    @pytest.mark.asyncio
+    async def test_a_canary_not_due_or_passed_is_no_fault(self, tmp_path, canary):
+        outcome, _ = await _outcome(
+            units_access(tmp_path), lambda d: leave(d, first_use(), report=report(canary=canary)))
+
+        assert (outcome.use, outcome.faults) == (SessionUse.REPORTED, ())
+
+    @pytest.mark.asyncio
     async def test_a_journal_line_that_cannot_be_read_is_a_fault(self, tmp_path):
         def torn(directory: Path) -> None:
             leave(directory, first_use(), report=_CLEAN)
@@ -649,6 +729,19 @@ class TestHowALegCommandsSessionEnded:
 
         assert outcome.unended is True
         assert outcome.failed_units is False
+
+    @pytest.mark.parametrize(('first', 'use'), [
+        pytest.param((), SessionUse.UNUSED, id='before-its-first-use'),
+        pytest.param((first_use(),), SessionUse.REPORTED, id='in-its-canary'),
+    ])
+    @pytest.mark.asyncio
+    async def test_a_run_given_up_while_it_waited_for_the_first_call_left_its_unit_unended(self, tmp_path, first, use):
+        outcome, _ = await _outcome(
+            units_access(tmp_path), lambda d: leave(d, journal.Preparing('scripts/a.sh'), *first, report=report()))
+
+        assert outcome.use is use
+        assert (outcome.failed_units, outcome.unended) == (False, True)
+        assert TestUnitsRecord.of(None, [outcome]).no_verdict_for(False) is NoVerdict.UNENDED
 
     @pytest.mark.parametrize('timed_out', [False, True])
     @pytest.mark.asyncio
@@ -782,6 +875,43 @@ async def _off_outcome(access: dispatch.TestUnitsAccess, config: VerifyCacheConf
         sessions.session('alpha', Leg.LINT, leg_env={}, first_of_leg=True, timeout=_TIMEOUT) as handed,
     ):
         return await handed.ended(timed_out=False), None
+
+
+class TestTheRecordOfAVerifysSessions:
+    @pytest.mark.asyncio
+    async def test_carries_its_role_its_host_and_when_each_session_was_handed_over(self, tmp_path):
+        clock = [NOW]
+        access = units_access(tmp_path, clock=lambda: clock[0], host='ws-1')
+
+        async with access.prepare_verify(
+            RUST_AUTO, role='merge', worktree=_WORKTREE, dispatch_reason=None, retry=False, environ={},
+        ) as sessions:
+            clock[0] = NOW + timedelta(minutes=5)
+            async with sessions.session('alpha', Leg.TEST, leg_env={}, first_of_leg=True, timeout=_TIMEOUT) as handed:
+                clock[0] = NOW + timedelta(minutes=9)
+                ended = await handed.ended(timed_out=False)
+            record = sessions.record([ended])
+
+        assert (record.role, record.host) == ('merge', 'ws-1')
+        assert [session.started_at for session in record.sessions] == [NOW + timedelta(minutes=5)]
+
+    @pytest.mark.asyncio
+    async def test_of_a_verify_handed_none_still_names_its_role_and_host(self, tmp_path):
+        access = units_access(tmp_path, build_client=ClientBuilds(dispatch.NoClient('no cc')), host='ws-1')
+
+        async with access.prepare_verify(
+            RUST_AUTO, role='task', worktree=_WORKTREE, dispatch_reason=None, retry=False, environ={},
+        ) as sessions, sessions.session('alpha', Leg.TEST, leg_env={}, first_of_leg=True, timeout=_TIMEOUT) as handed:
+            record = sessions.record([await handed.ended(timed_out=False)])
+            again = sessions.second_run().record([])
+
+        assert (record.role, record.host) == (again.role, again.host) == ('task', 'ws-1')
+        assert [session.started_at for session in record.sessions] == [None]
+
+    def test_of_a_verify_given_no_access_names_neither(self):
+        record = dispatch.VerifySessions.off_for(OffReason.NO_ACCESS, deployed=None).record([])
+
+        assert (record.role, record.host) == (None, None)
 
 
 class TestSettlingAVerifysRecord:

@@ -10,8 +10,9 @@ RECORDINGS_PER_UNIT most recent recordings: admitting one deletes the rest in th
 A recording can be marked of no use to begin, and the mark is deleted with it. snapshot hands a
 session every live recording as one df.verify-recordings/1 document.
 
-A divergence evicts and pins its subject in one transaction, so nothing is ever evicted and left to
-replay from its next recording before anyone looked at it (A8.6). What a pin is, what a divergence does to
+A divergence evicts and pins its subject, and writes what it does to its class's record, in one
+transaction, so nothing is ever evicted and left to replay from its next recording before anyone
+looked at it, or without counting against the class (A8.6). What a pin is, what a divergence does to
 one and when one lifts are pins.py's.
 """
 
@@ -24,9 +25,8 @@ import logging
 import sqlite3
 from collections import Counter
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
-from dataclasses import dataclass, replace
-from datetime import date, datetime, timedelta
-from enum import StrEnum
+from dataclasses import dataclass, field, replace
+from datetime import date, datetime
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Final, NamedTuple, TypeVar
@@ -34,6 +34,7 @@ from typing import Any, Final, NamedTuple, TypeVar
 from orchestrator.verify_cache.instants import datetime_or_none, iso_or_none, require_aware, utc_now
 from orchestrator.verify_cache.recording import RECORDING_MAX_AGE
 from orchestrator.verify_cache.registry import in_transaction, read_only, registry_db_path
+from orchestrator.verify_cache.units import state, state_rows
 from orchestrator.verify_cache.units.documents import (
     Citation,
     CitedBuild,
@@ -63,6 +64,17 @@ from orchestrator.verify_cache.units.pins import (
     pinned_by,
     subject_kind_of,
 )
+from orchestrator.verify_cache.units.state import (
+    FILINGS_KEPT,
+    ClassFacts,
+    ClassRecord,
+    ConditionStatus,
+    FilingDay,
+    HostRecord,
+    Sighting,
+)
+from orchestrator.verify_cache.units.state_rows import PendingNotice
+from orchestrator.verify_cache.units.verify_record import CacheUse, TestUnitsRecord
 
 logger = logging.getLogger(__name__)
 
@@ -73,10 +85,7 @@ _CHUNK = 500
 #: How many recordings one unit keeps, the most recent by run (A8.12 item 2): enough for a few
 #: hosts with different libraries to keep theirs side by side.
 RECORDINGS_PER_UNIT = 4
-#: For how long a class record keeps the number of tasks a day filed: the storm rule looks back a week.
-FILINGS_KEPT = timedelta(days=7)
-
-_SCHEMA = """
+_RECORDINGS_SCHEMA = """
 CREATE TABLE IF NOT EXISTS test_unit_contents (
     digest TEXT PRIMARY KEY,
     body TEXT NOT NULL
@@ -133,28 +142,8 @@ CREATE TABLE IF NOT EXISTS test_unit_pins (
     recorded_at TEXT,
     PRIMARY KEY (subject_kind, subject)
 );
-CREATE TABLE IF NOT EXISTS test_unit_classes (
-    unit_class TEXT PRIMARY KEY,
-    state TEXT NOT NULL,
-    state_since TEXT NOT NULL,
-    period_start TEXT NOT NULL,
-    merge_verifies INTEGER NOT NULL,
-    checks INTEGER NOT NULL,
-    missed_inputs TEXT NOT NULL,
-    returns_to_log TEXT NOT NULL,
-    filings TEXT NOT NULL,
-    inhibition TEXT,
-    inhibited_since TEXT,
-    updated_at TEXT NOT NULL
-);
-CREATE TABLE IF NOT EXISTS test_unit_hosts (
-    host TEXT PRIMARY KEY,
-    canary_passed_at TEXT,
-    canary_failing_since TEXT,
-    unusable_streak INTEGER NOT NULL,
-    updated_at TEXT NOT NULL
-);
 """
+_SCHEMA = _RECORDINGS_SCHEMA + state_rows.SCHEMA
 
 
 @dataclass(frozen=True)
@@ -214,79 +203,6 @@ def _require_admitted(
     _require_provenance(where, host, evidence_event_id, run_id, recorded_at)
 
 
-class InhibitionReason(StrEnum):
-    """Why a class may not turn on: it does not pay for itself (A8.5), or a storm (A8.6)."""
-
-    ECONOMICS = 'economics'
-    STORM = 'storm'
-
-
-@dataclass(frozen=True)
-class Inhibition:
-    reason: InhibitionReason
-    since: datetime
-
-
-@dataclass(frozen=True)
-class FilingDay:
-    """How many tasks the loop filed for a class on *day*, for the daily cap (A8.6 Storms)."""
-
-    day: date
-    filed: int
-
-
-@dataclass(frozen=True)
-class ClassRecord:
-    """The loop's record of one class (A8.6): its state and since when, the clean period's start and
-    what it has counted since (merge verifies, held recordings checked by a real run), the times of
-    missed inputs and wrong builds and of returns to log, the tasks filed per day, and an inhibition."""
-
-    unit_class: TestUnitClass
-    state: ClassState
-    state_since: datetime
-    period_start: datetime
-    merge_verifies: int
-    checks: int
-    missed_inputs: tuple[datetime, ...]
-    returns_to_log: tuple[datetime, ...]
-    filings: tuple[FilingDay, ...]
-    inhibition: Inhibition | None
-
-    def __post_init__(self) -> None:
-        for name in ('state_since', 'period_start'):
-            require_aware(f'class_record.{name}', getattr(self, name))
-        for name in ('missed_inputs', 'returns_to_log'):
-            for instant in getattr(self, name):
-                require_aware(f'class_record.{name}', instant)
-        if self.inhibition is not None:
-            require_aware('class_record.inhibition.since', self.inhibition.since)
-        for name in ('merge_verifies', 'checks'):
-            if getattr(self, name) < 0:
-                raise ValueError(f'class_record.{name} must be >= 0, got {getattr(self, name)}')
-        days = [filing.day for filing in self.filings]
-        if any(filing.filed < 0 for filing in self.filings) or len(set(days)) != len(days):
-            raise ValueError(f'class_record.filings must name each day once with a count >= 0, got {self.filings}')
-
-
-@dataclass(frozen=True)
-class HostRecord:
-    """The loop's record of one host: when its canary last passed, since when it fails, and how
-    many verifies in a row could not use the cache (R1)."""
-
-    host: str
-    canary_passed_at: datetime | None
-    canary_failing_since: datetime | None
-    unusable_streak: int
-
-    def __post_init__(self) -> None:
-        if not self.host:
-            raise ValueError('host_record.host is empty')
-        for name in ('canary_passed_at', 'canary_failing_since'):
-            require_aware(f'host_record.{name}', getattr(self, name))
-        if self.unusable_streak < 0:
-            raise ValueError(f'host_record.unusable_streak must be >= 0, got {self.unusable_streak}')
-
-
 class PrunedTestUnits(NamedTuple):
     recordings: int
     builds: int
@@ -294,22 +210,36 @@ class PrunedTestUnits(NamedTuple):
 
 @dataclass(frozen=True)
 class ClassSummary:
-    """One class as an operator reads it: its record, its live recordings (and the units they are
-    of), its live build recordings and its pins. *written* is whether any producer has written for
-    the class, expired rows included: unwritten is "nothing recorded yet", not zero (INV-13)."""
+    """One class as an operator reads it: its record, its live recordings and build recordings, what
+    it is judged by beside its record, and what was last seen of it on each host. *written* is
+    whether any producer has written for the class, expired rows included: unwritten is "nothing
+    recorded yet", not zero (INV-13)."""
 
     unit_class: TestUnitClass
     record: ClassRecord | None
     recordings: int
-    units: int
     builds: int
-    pins: tuple[Pin, ...]
+    facts: ClassFacts
+    sightings: tuple[Sighting, ...]
     written: bool
 
     @property
     def state(self) -> ClassState:
         """The class's state; a class the loop has no record of is in log, where every class starts (A8.6)."""
         return ClassState.LOG if self.record is None else self.record.state
+
+    @property
+    def pins(self) -> tuple[Pin, ...]:
+        return self.facts.pins
+
+    @property
+    def units(self) -> int:
+        """How many units its live recordings are of."""
+        return len(self.facts.recorded_units)
+
+    def conditions(self, now: datetime) -> tuple[ConditionStatus, ...]:
+        """Every condition of its turning on, as the loop would judge it *now*."""
+        return state.conditions(self.record or ClassRecord.started(self.unit_class, now), self.facts, now)
 
 
 @dataclass(frozen=True)
@@ -393,8 +323,9 @@ class TestUnitStore:
 
     async def record_divergences(self, divergences: Iterable[Divergence]) -> None:
         """Evict and pin the subject of each of *divergences* in one transaction: every recording of the
-        unit, or for a wrong build every build recording of the program under every selection. No
-        divergences opens no store."""
+        unit, or for a wrong build every build recording of the program under every selection. Each of
+        state.RESTARTS_THE_PERIOD also starts its class's clean period again. No divergences opens no
+        store."""
         diverged = tuple(divergences)
         if not diverged:
             return
@@ -460,7 +391,7 @@ class TestUnitStore:
     async def write_class_record(self, record: ClassRecord) -> None:
         """Write *record*, replacing the class's earlier one."""
         now = self._clock()
-        await self._call(lambda conn: _write_class_record(conn, record, now))
+        await self._call(lambda conn: state_rows.write_class_record(conn, record, now))
 
     async def count_filed(self, unit_class: TestUnitClass, day: date, filed: int) -> None:
         """Add *filed* tasks to those *unit_class* filed on *day*, and drop the days FILINGS_KEPT before it.
@@ -469,15 +400,60 @@ class TestUnitStore:
         await self._call(lambda conn: _count_filed(conn, unit_class, day, filed, now))
 
     async def class_records(self) -> Mapping[TestUnitClass, ClassRecord]:
-        return await self._call(_class_records)
+        return await self._call(state_rows.class_records)
 
     async def write_host_record(self, record: HostRecord) -> None:
         """Write *record*, replacing the host's earlier one."""
         now = self._clock()
-        await self._call(lambda conn: _write_host_record(conn, record, now))
+        await self._call(lambda conn: state_rows.write_host_record(conn, record, now))
 
     async def host_records(self) -> tuple[HostRecord, ...]:
-        return await self._call(_host_records)
+        return await self._call(state_rows.host_records)
+
+    async def host_record(self, host: str) -> HostRecord | None:
+        """The record of *host*, None when no verify of it has asked anything of the cache."""
+        return {record.host: record for record in await self.host_records()}.get(host)
+
+    async def note_hosts(self, verify: TestUnitsRecord) -> None:
+        """Write what *verify* says of the host it ran on: what its sessions' canaries found, and whether
+        it could use the cache. A failed canary evicts every recording the host made since
+        state.suspect_since, since they serve other hosts too. A verify that asked nothing of the cache opens no store."""
+        host = verify.host
+        if host is None or verify.cache_use is CacheUse.NOT_ASKED:
+            return
+        now = self._clock()
+        evicted = await self._call(lambda conn: _note_hosts(conn, verify, host, now))
+        if evicted is not None:
+            logger.warning('verify_cache.units.canary_failed host=%s evicted recordings=%d builds=%d',
+                           host, evicted.recordings, evicted.builds)
+
+    async def count_verify(self, verify: TestUnitsRecord, *, evidence_event_id: int) -> None:
+        """Add what *verify*, event *evidence_event_id*, brought to the clean period of each class it
+        allowed, and keep what it showed of them on its host. With no report it opens no store."""
+        host = verify.host
+        if host is None or not verify.reports:
+            return
+        now = self._clock()
+        await self._call(lambda conn: _count_verify(conn, verify, host, evidence_event_id, now))
+
+    async def sightings(self) -> tuple[Sighting, ...]:
+        """What was last seen of each class on each host."""
+        return await self._call(state_rows.sightings)
+
+    async def decide_states(self, classes: Collection[TestUnitClass]) -> None:
+        """Put each of *classes* in the state the loop's rows give it now, with the notices of its change."""
+        now = self._clock()
+        notices = await self._call(lambda conn: _decide_states(conn, sorted(classes), now))
+        for notice in notices:
+            logger.info('verify_cache.units.%s %s', notice.kind, notice.headline)
+
+    async def pending_notices(self) -> tuple[PendingNotice, ...]:
+        """What there is to tell somebody, in the order it happened."""
+        return await self._call(state_rows.pending_notices)
+
+    async def notice_filed(self, notice_id: int) -> None:
+        """Forget the notice *notice_id*, which has been filed."""
+        await self._call(lambda conn: state_rows.remove_notice(conn, notice_id))
 
     async def backed(self, citations: Iterable[Citation]) -> frozenset[Citation]:
         """Those of *citations* that name a live recording by both its id and its verify event (R2),
@@ -836,6 +812,19 @@ def _evict(conn: sqlite3.Connection, subject_kind: PinSubject, divergences: tupl
     )
 
 
+def _evict_from_host(conn: sqlite3.Connection, host: str, since: datetime | None) -> PrunedTestUnits:
+    """Deletes what *host* recorded and had admitted from *since* on (None: ever); the counts."""
+    counts = {
+        kind: conn.execute(
+            f'DELETE FROM {where.table} WHERE host = ? AND (? IS NULL OR julianday(recorded_at) >= julianday(?))',
+            (host, iso_or_none(since), iso_or_none(since)),
+        ).rowcount
+        for kind, where in _RECORDED_IN.items()
+    }
+    _drop_unreferenced(conn)
+    return PrunedTestUnits(counts[PinSubject.TEST_UNIT], counts[PinSubject.PROGRAM])
+
+
 def _prune(conn: sqlite3.Connection, cutoff: datetime) -> PrunedTestUnits:
     recordings = conn.execute(
         'DELETE FROM test_unit_recordings WHERE julianday(ran_at) < julianday(?)', (cutoff.isoformat(),),
@@ -858,7 +847,77 @@ def _record_divergences(conn: sqlite3.Connection, divergences: tuple[Divergence,
         subject = subject_kind_of(divergence.kind), divergence.subject
         pins[subject] = pinned_by(divergence, pins.get(subject), now)
         _write_pin(conn, pins[subject])
+    _start_periods_again(conn, divergences, now)
     return evicted
+
+
+def _start_periods_again(conn: sqlite3.Connection, divergences: tuple[Divergence, ...], now: datetime) -> None:
+    spoiled = Counter(divergence.unit_class for divergence in divergences if divergence.kind in state.RESTARTS_THE_PERIOD)
+    for unit_class, count in spoiled.items():
+        record = _class_record(conn, unit_class, now)
+        state_rows.write_class_record(conn, state.missed(record, count, now), now)
+
+
+def _class_record(conn: sqlite3.Connection, unit_class: TestUnitClass, now: datetime) -> ClassRecord:
+    """The record of *unit_class*, or the one it starts with *now*."""
+    return state_rows.class_records(conn).get(unit_class) or ClassRecord.started(unit_class, now)
+
+
+def _note_hosts(conn: sqlite3.Connection, verify: TestUnitsRecord, name: str, now: datetime) -> PrunedTestUnits | None:
+    """Writes *verify* into the record of its host *name*; what a failed canary evicted, None when none failed."""
+    host = state_rows.host_record(conn, name)
+    evicted = _evict_from_host(conn, name, state.suspect_since(host, verify)) if verify.canary_failed else None
+    noted = state.canaries_noted(host, verify, now)
+    asked = state.asked_the_cache(
+        noted.record, could_use_it=verify.cache_use is CacheUse.USED, merge=verify.role == 'merge', now=now)
+    state_rows.write_host_record(conn, asked.record, now)
+    state_rows.add_notices(conn, [*noted.notices, *asked.notices])
+    return evicted
+
+
+def _count_verify(
+    conn: sqlite3.Connection, verify: TestUnitsRecord, host: str, evidence_event_id: int, now: datetime,
+) -> None:
+    for unit_class in sorted(verify.classes):
+        state_rows.write_class_record(conn, state.counted(_class_record(conn, unit_class, now), verify), now)
+    state_rows.write_sightings(conn, state.seen(verify, host, evidence_event_id, now))
+
+
+def _decide_states(
+    conn: sqlite3.Connection, classes: Sequence[TestUnitClass], now: datetime,
+) -> tuple[state.Notice, ...]:
+    pins, hosts = _pins(conn), state_rows.host_records(conn)
+    recorded = _recorded_units(conn, now - RECORDING_MAX_AGE)
+    notices: list[state.Notice] = []
+    for unit_class in classes:
+        facts = _class_facts(unit_class, pins, hosts, recorded)
+        record = _class_record(conn, unit_class, now)
+        moved = state.moved(record, facts, now)
+        if moved.record != record:
+            state_rows.write_class_record(conn, moved.record, now)
+        notices.extend(moved.notices)
+    state_rows.add_notices(conn, notices)
+    return tuple(notices)
+
+
+def _class_facts(
+    unit_class: TestUnitClass, pins: tuple[Pin, ...], hosts: tuple[HostRecord, ...],
+    recorded: Mapping[TestUnitClass, frozenset[str]],
+) -> ClassFacts:
+    """What *unit_class* is judged by: its own of *pins*, every one of *hosts*, and its *recorded* units."""
+    return ClassFacts(
+        tuple(pin for pin in pins if pin.unit_class is unit_class), hosts, recorded.get(unit_class, frozenset()))
+
+
+def _recorded_units(conn: sqlite3.Connection, cutoff: datetime) -> Mapping[TestUnitClass, frozenset[str]]:
+    """The units of each class that have a live recording."""
+    units: dict[TestUnitClass, set[str]] = {}
+    for unit_class, test_unit in conn.execute(
+        'SELECT DISTINCT unit_class, test_unit FROM test_unit_recordings WHERE julianday(ran_at) >= julianday(?)',
+        (cutoff.isoformat(),),
+    ):
+        units.setdefault(TestUnitClass(unit_class), set()).add(test_unit)
+    return {unit_class: frozenset(names) for unit_class, names in units.items()}
 
 
 def _note_recorded(conn: sqlite3.Connection, subject_kind: PinSubject, subjects: Collection[str], now: datetime) -> None:
@@ -955,87 +1014,14 @@ def _pin(row: tuple[Any, ...]) -> Pin:
     )
 
 
-def _write_class_record(conn: sqlite3.Connection, record: ClassRecord, now: datetime) -> None:
-    inhibition = record.inhibition
-    conn.execute(
-        'INSERT OR REPLACE INTO test_unit_classes (unit_class, state, state_since, period_start, merge_verifies, '
-        'checks, missed_inputs, returns_to_log, filings, inhibition, inhibited_since, updated_at) '
-        'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
-        (
-            record.unit_class.value, record.state.value, record.state_since.isoformat(),
-            record.period_start.isoformat(), record.merge_verifies, record.checks,
-            json.dumps([instant.isoformat() for instant in record.missed_inputs]),
-            json.dumps([instant.isoformat() for instant in record.returns_to_log]),
-            json.dumps([[filing.day.isoformat(), filing.filed] for filing in record.filings]),
-            None if inhibition is None else inhibition.reason.value,
-            None if inhibition is None else inhibition.since.isoformat(),
-            now.isoformat(),
-        ),
-    )
-
-
 def _count_filed(
     conn: sqlite3.Connection, unit_class: TestUnitClass, day: date, filed: int, now: datetime,
 ) -> None:
-    record = _class_records(conn).get(unit_class) or ClassRecord(
-        unit_class, ClassState.LOG, state_since=now, period_start=now, merge_verifies=0, checks=0,
-        missed_inputs=(), returns_to_log=(), filings=(), inhibition=None,
-    )
+    record = _class_record(conn, unit_class, now)
     counts = {filing.day: filing.filed for filing in record.filings if filing.day >= day - FILINGS_KEPT}
     counts[day] = counts.get(day, 0) + filed
     filings = tuple(FilingDay(on, counts[on]) for on in sorted(counts))
-    _write_class_record(conn, replace(record, filings=filings), now)
-
-
-def _class_records(conn: sqlite3.Connection) -> Mapping[TestUnitClass, ClassRecord]:
-    rows = conn.execute(
-        'SELECT unit_class, state, state_since, period_start, merge_verifies, checks, missed_inputs, '
-        'returns_to_log, filings, inhibition, inhibited_since FROM test_unit_classes ORDER BY unit_class',
-    )
-    records = (_class_record(row) for row in rows)
-    return MappingProxyType({record.unit_class: record for record in records})
-
-
-def _class_record(row: tuple[Any, ...]) -> ClassRecord:
-    (
-        unit_class, state, state_since, period_start, merge_verifies, checks, missed_inputs, returns_to_log,
-        filings, inhibition, inhibited_since,
-    ) = row
-    return ClassRecord(
-        unit_class=TestUnitClass(unit_class),
-        state=ClassState(state),
-        state_since=datetime.fromisoformat(state_since),
-        period_start=datetime.fromisoformat(period_start),
-        merge_verifies=merge_verifies,
-        checks=checks,
-        missed_inputs=tuple(datetime.fromisoformat(instant) for instant in json.loads(missed_inputs)),
-        returns_to_log=tuple(datetime.fromisoformat(instant) for instant in json.loads(returns_to_log)),
-        filings=tuple(FilingDay(date.fromisoformat(day), int(filed)) for day, filed in json.loads(filings)),
-        inhibition=None if inhibition is None else Inhibition(
-            InhibitionReason(inhibition), datetime.fromisoformat(inhibited_since),
-        ),
-    )
-
-
-def _write_host_record(conn: sqlite3.Connection, record: HostRecord, now: datetime) -> None:
-    conn.execute(
-        'INSERT OR REPLACE INTO test_unit_hosts (host, canary_passed_at, canary_failing_since, unusable_streak, '
-        'updated_at) VALUES (?, ?, ?, ?, ?)',
-        (
-            record.host, iso_or_none(record.canary_passed_at), iso_or_none(record.canary_failing_since),
-            record.unusable_streak, now.isoformat(),
-        ),
-    )
-
-
-def _host_records(conn: sqlite3.Connection) -> tuple[HostRecord, ...]:
-    rows = conn.execute(
-        'SELECT host, canary_passed_at, canary_failing_since, unusable_streak FROM test_unit_hosts ORDER BY host',
-    )
-    return tuple(
-        HostRecord(host, datetime_or_none(passed), datetime_or_none(failing), streak)
-        for host, passed, failing, streak in rows
-    )
+    state_rows.write_class_record(conn, replace(record, filings=filings), now)
 
 
 # --- the summary ---------------------------------------------------------------------------------
@@ -1044,50 +1030,63 @@ def _host_records(conn: sqlite3.Connection) -> tuple[HostRecord, ...]:
 def _summarize(path: Path, conn: sqlite3.Connection | None, cutoff: datetime) -> TestUnitSummary:
     """The summary of the tables *conn* has; a missing file (None) or a missing table has no rows."""
     if conn is None:
-        return TestUnitSummary(path, False, _class_summaries({}, {}, {}, ()), ())
+        return TestUnitSummary(path, False, _class_summaries(_Rows()), ())
     tables = {name for (name,) in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
 
     def read(table: str, rows: Callable[[sqlite3.Connection], _T], empty: _T) -> _T:
         return rows(conn) if table in tables else empty
 
-    since = cutoff.isoformat()
-    recordings = read('test_unit_recordings', lambda conn: {
-        TestUnitClass(unit_class): (live, units, total)
-        for unit_class, live, units, total in conn.execute(
-            'SELECT unit_class, SUM(julianday(ran_at) >= julianday(?)), '
-            'COUNT(DISTINCT CASE WHEN julianday(ran_at) >= julianday(?) THEN test_unit END), COUNT(*) '
-            'FROM test_unit_recordings GROUP BY unit_class',
-            (since, since),
-        )
-    }, {})
-    builds = read('test_unit_builds', lambda conn: {
-        TestUnitClass(unit_class): (live, total)
-        for unit_class, live, total in conn.execute(
-            'SELECT unit_class, SUM(julianday(built_at) >= julianday(?)), COUNT(*) FROM test_unit_builds '
-            'GROUP BY unit_class',
-            (since,),
-        )
-    }, {})
-    classes = _class_summaries(
-        read('test_unit_classes', _class_records, {}), recordings, builds, read('test_unit_pins', _pins, ()),
+    def counts(table: str, made_at: str) -> Mapping[TestUnitClass, _Counts]:
+        return read(table, lambda conn: {
+            TestUnitClass(unit_class): _Counts(live, total)
+            for unit_class, live, total in conn.execute(
+                f'SELECT unit_class, SUM(julianday({made_at}) >= julianday(?)), COUNT(*) FROM {table} GROUP BY unit_class',
+                (cutoff.isoformat(),),
+            )
+        }, {})
+
+    rows = _Rows(
+        records=read('test_unit_classes', state_rows.class_records, {}),
+        recordings=counts('test_unit_recordings', 'ran_at'),
+        builds=counts('test_unit_builds', 'built_at'),
+        pins=read('test_unit_pins', _pins, ()),
+        hosts=read('test_unit_hosts', state_rows.host_records, ()),
+        recorded=read('test_unit_recordings', lambda conn: _recorded_units(conn, cutoff), {}),
+        sightings=read('test_unit_sightings', state_rows.sightings, ()),
     )
-    return TestUnitSummary(path, True, classes, read('test_unit_hosts', _host_records, ()))
+    return TestUnitSummary(path, True, _class_summaries(rows), rows.hosts)
 
 
-def _class_summaries(
-    records: Mapping[TestUnitClass, ClassRecord],
-    recordings: Mapping[TestUnitClass, tuple[int, int, int]],
-    builds: Mapping[TestUnitClass, tuple[int, int]],
-    pins: tuple[Pin, ...],
-) -> Mapping[TestUnitClass, ClassSummary]:
+class _Counts(NamedTuple):
+    """How many rows of a class a table has, and how many of them are live."""
+
+    live: int = 0
+    total: int = 0
+
+
+@dataclass(frozen=True)
+class _Rows:
+    """What one read of the tables a summary is made of gave; the defaults are a missing table's."""
+
+    records: Mapping[TestUnitClass, ClassRecord] = field(default_factory=dict)
+    recordings: Mapping[TestUnitClass, _Counts] = field(default_factory=dict)
+    builds: Mapping[TestUnitClass, _Counts] = field(default_factory=dict)
+    pins: tuple[Pin, ...] = ()
+    hosts: tuple[HostRecord, ...] = ()
+    recorded: Mapping[TestUnitClass, frozenset[str]] = field(default_factory=dict)
+    sightings: tuple[Sighting, ...] = ()
+
+
+def _class_summaries(rows: _Rows) -> Mapping[TestUnitClass, ClassSummary]:
     summaries = {}
     for unit_class in TestUnitClass:
-        live, units, total = recordings.get(unit_class, (0, 0, 0))
-        live_builds, total_builds = builds.get(unit_class, (0, 0))
-        class_pins = tuple(pin for pin in pins if pin.unit_class is unit_class)
-        record = records.get(unit_class)
+        recordings = rows.recordings.get(unit_class, _Counts())
+        builds = rows.builds.get(unit_class, _Counts())
+        facts = _class_facts(unit_class, rows.pins, rows.hosts, rows.recorded)
+        record = rows.records.get(unit_class)
         summaries[unit_class] = ClassSummary(
-            unit_class=unit_class, record=record, recordings=live, units=units, builds=live_builds, pins=class_pins,
-            written=record is not None or bool(total or total_builds or class_pins),
+            unit_class=unit_class, record=record, recordings=recordings.live, builds=builds.live, facts=facts,
+            sightings=tuple(seen for seen in rows.sightings if seen.unit_class is unit_class),
+            written=record is not None or bool(recordings.total or builds.total or facts.pins),
         )
     return MappingProxyType(summaries)

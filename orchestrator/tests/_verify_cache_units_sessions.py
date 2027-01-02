@@ -3,6 +3,7 @@ dispatcher's units access, shared by the dispatcher's admission, preparation, ou
 tests so no test module imports another."""
 from __future__ import annotations
 
+import dataclasses
 from collections.abc import Callable, Mapping, Sequence
 from datetime import datetime
 from pathlib import Path
@@ -11,12 +12,16 @@ from _verify_cache_test_units import NOW
 
 from orchestrator.deployed_sha import DeployedSha
 from orchestrator.flake_ledger import DebtRow
+from orchestrator.verify_cache.modes import VerifyRole
 from orchestrator.verify_cache.registry import Registry
 from orchestrator.verify_cache.units import collector, dispatch, journal
 from orchestrator.verify_cache.units import documents as docs
 from orchestrator.verify_cache.units.evidence import EvidenceFiles
 from orchestrator.verify_cache.units.filing import DivergenceFiling
-from orchestrator.verify_cache.units.store import ClassRecord, TestUnitStore
+from orchestrator.verify_cache.units.state import ClassRecord
+from orchestrator.verify_cache.units.store import TestUnitStore
+from orchestrator.verify_cache.units.verify_record import LegSession, SessionUse, TestUnitsRecord
+from orchestrator.verify_evidence import Leg
 
 RUST = docs.TestUnitClass.RUST
 INFRA = docs.TestUnitClass.INFRA
@@ -67,14 +72,30 @@ def report(
     recordings: tuple[docs.RecordedRun, ...] = (), builds: tuple[docs.RecordedBuild, ...] = (),
     divergences: tuple[docs.Divergence, ...] = (), built: tuple[docs.ProgramTests, ...] = (),
     left_out: tuple[docs.ProgramTests, ...] = (), not_recorded: Mapping[docs.NotRecordedReason, int] | None = None,
-    complete: bool = True,
+    canary: docs.CanaryState = docs.CanaryState.NOT_DUE, complete: bool = True,
 ) -> docs.SessionReport:
     """A closed session's report; complete unless said otherwise."""
     return docs.SessionReport(
         host=host, ending=docs.SessionEnding.CLOSED, built=built, left_out=left_out, units=units,
         recordings=recordings, builds=builds, not_recorded=dict(not_recorded or {}), divergences=divergences,
-        drawn=(), canary=docs.CanaryResult.NOT_DUE, complete=complete,
+        drawn=(), canary=canary, complete=complete,
     )
+
+
+def reported(
+    report_: docs.SessionReport, *, started_at: datetime = NOW, classes_on: frozenset[docs.TestUnitClass] = frozenset(),
+) -> LegSession:
+    """One test command's session, handed over at *started_at*, that left *report_*."""
+    use = SessionUse.VOID if report_.void else SessionUse.REPORTED
+    return LegSession('alpha', Leg.TEST, use, None, report_, False, False, False, classes_on, started_at=started_at)
+
+
+def verify_record(
+    *sessions: LegSession, role: VerifyRole = 'merge', host: str = 'runner-1',
+    classes: frozenset[docs.TestUnitClass] = frozenset({RUST}),
+) -> TestUnitsRecord:
+    """The record of a *role* verify on *host* that allowed *classes*."""
+    return TestUnitsRecord.of(DEPLOYED, sessions, classes=classes, role=role, host=host)
 
 
 # --- the dispatcher's units access ---------------------------------------------------------------
@@ -99,10 +120,7 @@ class ClientBuilds:
 
 def class_record(unit_class: docs.TestUnitClass, state: docs.ClassState) -> ClassRecord:
     """The loop's record of *unit_class* in *state* since NOW, with nothing counted."""
-    return ClassRecord(
-        unit_class=unit_class, state=state, state_since=NOW, period_start=NOW, merge_verifies=0, checks=0,
-        missed_inputs=(), returns_to_log=(), filings=(), inhibition=None,
-    )
+    return dataclasses.replace(ClassRecord.started(unit_class, NOW), state=state)
 
 
 def units_access(
@@ -112,10 +130,12 @@ def units_access(
     persistent_lane: Callable[[Path], bool] = lambda _worktree: False,
     deployed: DeployedSha | None = DEPLOYED, clock: Callable[[], datetime] = lambda: NOW,
     collector_seams: collector.Seams = collector.REAL_SEAMS, task_server_url: str | None = None,
+    host: str = 'runner-1',
 ) -> dispatch.TestUnitsAccess:
     """A dispatcher's units access over a store and an A7 registry in one file under *tmp_path*, its
-    sessions under tmp_path/verify_units, and a client that is built at once by default. With a
-    *task_server_url* it files its divergences there, as project tmp_path's or as dark-factory's."""
+    sessions under tmp_path/verify_units, and a client that is built at once by default. It is
+    the dispatcher of *host*. With a *task_server_url* it files its divergences there, as project tmp_path's
+    or as dark-factory's."""
     db = tmp_path / 'verify_cache.db'
     store = store or TestUnitStore(db, clock=clock)
     filing = None if task_server_url is None else DivergenceFiling(
@@ -126,7 +146,7 @@ def units_access(
         store=store, registry=registry or Registry(db, clock=clock), filing=filing,
         deployed=deployed, sessions_root=tmp_path / 'verify_units', build_client=build_client or ClientBuilds(),
         read_flake_debt=read_flake_debt, persistent_lane=persistent_lane, clock=clock,
-        collector_seams=collector_seams,
+        collector_seams=collector_seams, host=lambda: host,
     )
 
 

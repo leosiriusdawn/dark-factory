@@ -2,21 +2,21 @@
 A8.4 How a session ended, R1, R2).
 
 Each test or lint command's session ends one of five ways (SessionUse): off, when it was handed no
-variables, for an OffReason; unused, when its journal holds nothing but faults; reported, with a
-complete report; void, a complete report with a shared-path divergence; or unreported, used but with
-no complete report that could be read, for an UnreportedReason. Whatever the ending, the session
-says what went wrong with the cache in it (its faults), since every such fault only costs the cache
-and so shows nowhere else. A verify has one record of them, joining every leg's and module's
-sessions, so it is counted once.
+variables, for an OffReason; unused, when its journal holds nothing but faults and runs that waited
+for its first use; reported, with a complete report; void, a complete report with a shared-path
+divergence; or unreported, used but with no complete report that could be read, for an
+UnreportedReason. Whatever the ending, the session says what went wrong with the cache in it (its
+faults), since every such fault only costs the cache and so shows nowhere else. A verify has one
+record of them, joining every leg's and module's sessions, so it is counted once.
 
 R1 gives a verify no verdict from its sessions together: a passing verify with a void session, or
 with an unreported one whose class was on; or a failing verify where no unit ended in failure and
-some session the dispatcher did not stop left a unit unended. A pass is asked only of the sessions
-it rests on: one whose command's result another attempt replaced is superseded, and stays on the
-record for everything else. R2 adds a fourth: a replay whose citation the store does not back (the
-dispatcher checks it, units/dispatch.py). A verify with no verdict is run once more with no
-sessions, and that run's record says so. R1 is settled on the verdict the commands gave: a later
-step that turns that red into a pass asks refuses_later_pass first.
+some session the dispatcher did not stop left a unit unended, or given up before it was entered. A
+pass is asked only of the sessions it rests on: one whose command's result another attempt replaced is
+superseded, and stays on the record for everything else. R2 adds a fourth: a replay whose citation the
+store does not back (the dispatcher checks it, units/dispatch.py). A verify with no verdict is run once
+more with no sessions, and that run's record says so. R1 is settled on the verdict the commands gave: a
+later step that turns that red into a pass asks refuses_later_pass first.
 """
 from __future__ import annotations
 
@@ -25,13 +25,18 @@ import math
 from collections import Counter
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
+from datetime import datetime
 from enum import StrEnum
 from types import MappingProxyType
 from typing import Any, Final
 
 from orchestrator.deployed_sha import DeployedSha
+from orchestrator.verify_cache.modes import VerifyRole
 from orchestrator.verify_cache.units.documents import (
+    CanaryState,
     Citation,
+    DecisionReason,
+    NotRecordedReason,
     SessionReport,
     TestUnitClass,
     TestUnitDecision,
@@ -76,6 +81,22 @@ _REASON_OF: Final[Mapping[SessionUse, type[OffReason | UnreportedReason]]] = Map
 })
 
 
+#: The off reasons that leave a verify without a cache it asked for; the rest are by rule.
+_COULD_NOT_BE_USED: Final = frozenset({OffReason.NO_CLIENT, OffReason.NOT_PREPARED, OffReason.KILL_SWITCH_UNREADABLE})
+
+#: The reasons for which a unit ran because something the cache needs to decide it failed.
+_NOT_LOOKED_UP: Final = frozenset({DecisionReason.UNDECIDED, DecisionReason.FLAKE_DEBT_UNREADABLE})
+
+
+class CacheUse(StrEnum):
+    """Whether a verify used the cache, for the streak of verifies that could not (R1)."""
+
+    USED = 'used'
+    UNUSABLE = 'unusable'
+    NOT_ASKED = 'not_asked'
+    """It asked nothing of the cache: off by rule, or no command of it used its session."""
+
+
 class NoVerdict(StrEnum):
     """Why a verify's sessions leave it no verdict (R1, R2)."""
 
@@ -89,9 +110,11 @@ class NoVerdict(StrEnum):
 class LegSession:
     """How one *leg* command of *module* used its session: its ending and, when off or
     unreported, why; its complete report (reported or void only); whether a unit ended in failure,
-    whether a unit was left unended, whether the dispatcher stopped the command; the session's
-    classes on; what went wrong with the cache in it, for a reader; and whether it is superseded,
-    the verify's verdict resting on another attempt's result instead of its command's."""
+    whether a unit was left unended or given up before it was entered, whether the dispatcher stopped
+    the command; the session's classes on; what went wrong with the cache in it, for a reader; whether it
+    is superseded, the verify's verdict resting on another attempt's result instead of its command's;
+    when it was handed over (None: it never was); and the units that fell back, started without the cache
+    by a `run` that met a fault first, which no report names (journal.units_fell_back)."""
 
     module: str | None
     leg: Leg
@@ -104,6 +127,8 @@ class LegSession:
     classes_on: frozenset[TestUnitClass]
     faults: tuple[str, ...] = ()
     superseded: bool = False
+    started_at: datetime | None = None
+    fell_back: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         if type(self.reason) is not _REASON_OF.get(self.use, type(None)):
@@ -129,6 +154,35 @@ class LegSession:
             return self.use is SessionUse.UNREPORTED and bool(self.classes_on)
         return bool(report.left_out) or any(unit.decision is TestUnitDecision.REPLAY for unit in report.units)
 
+    @property
+    def cache_use(self) -> CacheUse:
+        """Whether this session used the cache. Its report notwithstanding, it could not when its canary
+        failed, when no call of it ended its canary (then no conf was written, so nothing was decided,
+        traced or recorded), when a unit of it fell back (no conf could be written for it, or its `run`
+        met another fault before the test started), when it ran a unit no call had decided (its `open` or
+        the unit's `decide` failed or was given up on) or one because the flake debt could not be read
+        (then nothing of it can replay, R5), or when it ran one without a tracer."""
+        if self.report is not None:
+            never_ended = self.report.canary is CanaryState.DUE
+            untraced = self.report.not_recorded.get(NotRecordedReason.UNTRACED, 0)
+            not_looked_up = any(unit.reason in _NOT_LOOKED_UP for unit in self.report.units)
+            could_not = self.canary_failed or never_ended or self.fell_back or not_looked_up or untraced
+            return CacheUse.UNUSABLE if could_not else CacheUse.USED
+        unusable = (
+            self.use is SessionUse.UNREPORTED
+            or self.use is SessionUse.UNUSED and bool(self.faults)
+            or self.reason in _COULD_NOT_BE_USED
+        )
+        return CacheUse.UNUSABLE if unusable else CacheUse.NOT_ASKED
+
+    @property
+    def canary_failed(self) -> bool:
+        return self.report is not None and self.report.canary is CanaryState.FAILED
+
+    @property
+    def canary_passed(self) -> bool:
+        return self.report is not None and self.report.canary is CanaryState.PASSED
+
     def event_fields(self) -> dict[str, Any]:
         return {
             'module': self.module, 'leg': self.leg.value, 'ending': self.use.value,
@@ -141,7 +195,8 @@ class LegSession:
 class TestUnitsRecord:
     """Every session of one verify, the deployed code that decided them, and the verify's
     no-verdict, whether it was run a second time for it, and the citations no recording backed;
-    and the classes the verify allowed, the only ones whose runs and builds it admits."""
+    the classes the verify allowed, the only ones whose runs and builds it admits; and its role and
+    the host it ran on (None for a verify given no access)."""
 
     __test__ = False
 
@@ -152,17 +207,21 @@ class TestUnitsRecord:
     second_run: bool = False
     unbacked: tuple[Citation, ...] = ()
     classes: frozenset[TestUnitClass] = frozenset()
+    role: VerifyRole | None = None
+    host: str | None = None
 
     @classmethod
     def of(
         cls, deployed: DeployedSha | None, sessions: Iterable[LegSession], *,
-        classes: frozenset[TestUnitClass] = frozenset(),
+        classes: frozenset[TestUnitClass] = frozenset(), role: VerifyRole | None = None, host: str | None = None,
     ) -> TestUnitsRecord:
         return cls(
             deployed_sha=None if deployed is None else deployed.sha,
             deployed_flagged=None if deployed is None else deployed.flagged,
             sessions=tuple(sessions),
             classes=classes,
+            role=role,
+            host=host,
         )
 
     @classmethod
@@ -179,6 +238,8 @@ class TestUnitsRecord:
             second_run=any(record.second_run for record in records),
             unbacked=tuple(citation for record in records for citation in record.unbacked),
             classes=frozenset().union(*(record.classes for record in records)),
+            role=first.role,
+            host=first.host,
         )
 
     @property
@@ -187,12 +248,44 @@ class TestUnitsRecord:
         return tuple(session.report for session in self.sessions if session.report is not None)
 
     @property
+    def cache_use(self) -> CacheUse:
+        """Whether the verify used the cache: it could not when it ran a second time, or when any session
+        of it could not."""
+        uses = {session.cache_use for session in self.sessions}
+        if self.second_run or CacheUse.UNUSABLE in uses:
+            return CacheUse.UNUSABLE
+        return CacheUse.USED if CacheUse.USED in uses else CacheUse.NOT_ASKED
+
+    @property
+    def canary_failed(self) -> bool:
+        """Whether the canary of any session failed."""
+        return any(session.canary_failed for session in self.sessions)
+
+    @property
+    def canary_passes(self) -> tuple[datetime, ...]:
+        """When each session was handed over whose canary passed."""
+        return tuple(
+            session.started_at for session in self.sessions
+            if session.started_at is not None and session.canary_passed
+        )
+
+    @property
     def replay_citations(self) -> tuple[Citation, ...]:
         """The citation of every unit decided REPLAY: what R2 backs before the verdict counts."""
         return tuple(
             unit.cites for report in self.reports for unit in report.units
             if unit.decision is TestUnitDecision.REPLAY and unit.cites is not None
         )
+
+    @property
+    def rests_on_replays(self) -> bool:
+        """Whether a complete report says that a unit replayed or a program was left out."""
+        return any(session.report is not None and session.replayed for session in self.sessions)
+
+    def without(self, other: TestUnitsRecord) -> TestUnitsRecord:
+        """This record of only those sessions *other* does not have."""
+        return dataclasses.replace(
+            self, sessions=tuple(session for session in self.sessions if session not in other.sessions))
 
     def no_verdict_for(self, passed: bool) -> NoVerdict | None:
         """R1 for a verify that *passed*, over the sessions its pass rests on, or did not, over every session."""

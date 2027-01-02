@@ -6,8 +6,8 @@ single O_APPEND write of one whole line, so concurrent writers never interleave 
 meets a partial last line (a writer killed mid-write) stops before it. Python appends FirstUse
 records, an Opened record for each pass ``open`` decides, a LaterRunGranted for each later run of a
 failed unit it grants, and Fault records for faults it meets
-itself; the C client df_verify_units_client.c writes Entered, Ended, Replayed, LaterRunEnded and Fault
-records in this same format, with the same append discipline. The host tests in
+itself; the C client df_verify_units_client.c writes Preparing, Entered, Ended, Replayed, LaterRunEnded
+and Fault records in this same format, with the same append discipline. The host tests in
 tests/scripts/test_df_verify_units_run.py and test_df_verify_units_later_runs.py pin that agreement.
 Both writers put the record key first, by which later_run_records passes over a line of another kind
 without parsing it. read_lines keeps a complete
@@ -37,6 +37,8 @@ SESSION_FILE: Final = 'session.json'
 JOURNAL: Final = 'journal.jsonl'
 UNITS_DIR: Final = 'units'
 CLIENT_DIR: Final = 'client'
+#: Where a session's canaries run, each in a directory of its own that holds everything it makes.
+CANARY_DIR: Final = 'canary'
 COLLECTOR_LOCK: Final = 'collector.lock'
 COLLECTOR_STOP: Final = 'collector.stop'
 COLLECTOR_STATE: Final = 'collector.json'
@@ -89,6 +91,7 @@ class UntracedReason(StrEnum):
     CLASS_OFF = 'class_off'
     LATER_ATTEMPT = 'later_attempt'
     RETRY = 'retry'
+    CANARY_FAILED = 'canary_failed'
     NEVER_TRACE = 'never_trace'
     NO_TRACER = 'no_tracer'
 
@@ -119,6 +122,24 @@ class FirstUse:
         at = datetime.fromisoformat(typed_field(fields, 'at', str, cls.kind))
         return cls(_text(fields, 'host', cls.kind), _integer(fields, 'pid', cls.kind), _integer(fields, 'sid', cls.kind),
                    _text(fields, 'cwd', cls.kind), at)
+
+
+@dataclass(frozen=True)
+class Preparing:
+    """A `run` of *test_unit* that found no conf and waits for prepare, and so for the session's canary
+    when one is due (client_setup.py): what is left of a `run` its runner stops meanwhile."""
+
+    kind: ClassVar[str] = 'preparing'
+    keys: ClassVar[frozenset[str]] = frozenset({'test_unit'})
+
+    test_unit: str
+
+    def to_wire(self) -> dict[str, Any]:
+        return {_RECORD_KEY: self.kind, 'test_unit': self.test_unit}
+
+    @classmethod
+    def from_wire(cls, fields: Mapping[str, object]) -> Preparing:
+        return cls(_text(fields, 'test_unit', cls.kind))
 
 
 @dataclass(frozen=True)
@@ -388,10 +409,10 @@ class LaterRunEnded:
 
 
 LaterRun: TypeAlias = LaterRunGranted | LaterRunEnded
-Record: TypeAlias = FirstUse | Entered | Ended | Fault | Opened | Replayed | LaterRun
+Record: TypeAlias = FirstUse | Preparing | Entered | Ended | Fault | Opened | Replayed | LaterRun
 _KINDS: Final[Mapping[str, type[Record]]] = {
     record.kind: record
-    for record in (FirstUse, Entered, Ended, Fault, Opened, Replayed, LaterRunGranted, LaterRunEnded)
+    for record in (FirstUse, Preparing, Entered, Ended, Fault, Opened, Replayed, LaterRunGranted, LaterRunEnded)
 }
 
 
@@ -498,6 +519,22 @@ def units_without_end(records: Sequence[Record]) -> tuple[Entered, ...]:
     """Each unit entered and never ended: the mark a killed client leaves (R1)."""
     ended = {record.unit_dir for record in records if isinstance(record, Ended)}
     return tuple(record for record in records if isinstance(record, Entered) and record.unit_dir not in ended)
+
+
+def units_given_up(records: Sequence[Record]) -> tuple[str, ...]:
+    """Each unit whose every `run` was stopped while it waited for prepare (R1): named by a Preparing
+    record, and by none of what comes of the wait, which is an Entered, a Replayed or a Fault."""
+    came = {record.test_unit for record in records if isinstance(record, (Entered, Replayed, Fault))}
+    waited = (record.test_unit for record in records if isinstance(record, Preparing))
+    return tuple(dict.fromkeys(unit for unit in waited if unit not in came))
+
+
+def units_fell_back(records: Sequence[Record]) -> tuple[str, ...]:
+    """Each unit whose every `run` met a fault before the client entered or replayed it and so started the
+    test itself, untraced (R1): named by a fault and by no Entered or Replayed record."""
+    begun = {record.test_unit for record in records if isinstance(record, (Entered, Replayed))}
+    faulted = (record.test_unit for record in records if isinstance(record, Fault) and record.test_unit is not None)
+    return tuple(dict.fromkeys(unit for unit in faulted if unit not in begun))
 
 
 def _record(line: bytes, offset: int, path: Path) -> Record | JournalError:

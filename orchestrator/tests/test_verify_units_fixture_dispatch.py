@@ -12,15 +12,21 @@ A test whose input the tracer cannot see is run again when it fails, called a mi
 verify's row, evicted and pinned, and `verify-cache units status` shows the pin (A8 E1, the
 user-observable signal). One task is filed for it, into dark-factory, and the pin holds it (A8 E2, the
 user-observable signal).
+
+The first verify also runs the host's canary. A merge verify that meets the last conditions turns the
+class on, and Leo gets one record of it (A8 E3, the user-observable signal).
 """
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import shutil
 import subprocess
 from collections.abc import Mapping
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import MappingProxyType
+from typing import Literal
 
 import pytest
 import yaml
@@ -34,6 +40,8 @@ from _verify_cache_units_fixture_project import (
 )
 from _verify_cache_units_sessions import DEPLOYED, class_record
 from click.testing import CliRunner
+from escalation.categories import EscalationCategory
+from escalation.queue import EscalationQueue
 from shared.project_layout import KNOWN_PROJECT_ROOTS_ENV
 
 from orchestrator.cli import main
@@ -44,6 +52,7 @@ from orchestrator.verify_cache.modes import CacheMode, TestUnitSwitch
 from orchestrator.verify_cache.recorder import VerifyEvidenceRef, record_greens
 from orchestrator.verify_cache.replay import CacheAccess
 from orchestrator.verify_cache.units import documents as docs
+from orchestrator.verify_cache.units import state
 from orchestrator.verify_cache.units.dispatch import TestUnitsAccess
 from orchestrator.verify_evidence import (
     Leg,
@@ -60,13 +69,16 @@ _RUST_AUTO = VerifyCacheConfig(task_mode=CacheMode.LOG, units_rust=TestUnitSwitc
 
 class _Dispatcher:
     """A dispatcher of its own under *base*, verifying a committed copy of the fixture project at
-    task role, as a task worktree is verified, and recording each verdict on a workflow_verify row.
-    *added* are files committed beside the fixture's own, by path; its divergences are filed with the
-    task server at *task_server_url*, if it has one."""
+    *role*, by default as a task worktree is verified, and recording each verdict on a workflow_verify
+    row. *added* are files committed beside the fixture's own, by path; its divergences are filed with
+    the task server at *task_server_url*, if it has one, and its notices with its own *escalations*."""
 
     def __init__(
         self, base: Path, added: Mapping[str, str] = MappingProxyType({}), task_server_url: str | None = None,
+        role: Literal['merge', 'task'] = 'task',
     ) -> None:
+        self._role: Literal['merge', 'task'] = role
+        self.escalations = EscalationQueue(base / 'escalations')
         self.checkout = base / 'fixture'
         shutil.copytree(FIXTURE, self.checkout, ignore=shutil.ignore_patterns('target'))
         ignored = (FIXTURE / '.gitignore').read_text() + '.task/\n'
@@ -84,7 +96,7 @@ class _Dispatcher:
         self.project_root.mkdir()
         self.access = CacheAccess.on_dispatcher(
             self.project_root, deployed=DEPLOYED, persistent_lane=lambda _worktree: False,
-            task_server_url=task_server_url)
+            task_server_url=task_server_url, escalation_queue=lambda: self.escalations)
         self.events = EventStore(base / 'runs.db', run_id=_RUN_ID)
 
     @property
@@ -101,7 +113,7 @@ class _Dispatcher:
             verify_cold_command_timeout_secs=VERIFY_TIMEOUT_SECONDS,
         )
         return await run_scoped_verification(
-            self.checkout, config, [], role='task', force_workspace=True, verify_cache=self.access, max_retries=0,
+            self.checkout, config, [], role=self._role, is_merge_verify=self._role == 'merge', force_workspace=True, verify_cache=self.access, max_retries=0,
             task_id='15449', attempt_id=self._attempts,
         )
 
@@ -207,15 +219,15 @@ fn has_five_bytes() {
 })
 
 
-async def _units_status(dispatcher: _Dispatcher) -> list[str]:
-    """What `verify-cache units status` prints for the dispatcher's project. The runner puts back both
-    variables, the second of which loading a config sets: were either to stay, the units of the next
-    verify would start in another environment than their recordings."""
+async def _units(dispatcher: _Dispatcher, *words: str) -> list[str]:
+    """What `verify-cache units` *words* prints for the dispatcher's project, exiting 0. The runner puts
+    back both variables, the second of which loading a config sets: were either to stay, the units of the
+    next verify would start in another environment than their recordings."""
     config = dispatcher.project_root / 'dark-factory-orchestrator.yaml'
-    config.write_text(yaml.dump({'project_root': str(dispatcher.project_root)}))
+    config.write_text(yaml.dump({
+        'project_root': str(dispatcher.project_root), 'verify_cache': {'units_rust': TestUnitSwitch.AUTO.value}}))
     runner = CliRunner(env={'ORCH_PROJECT_ROOT': str(dispatcher.project_root), 'ORCH_CONFIG_PATH': None})
-    shown = await asyncio.to_thread(
-        runner.invoke, main, ['verify-cache', 'units', 'status', '--config', str(config)])
+    shown = await asyncio.to_thread(runner.invoke, main, ['verify-cache', 'units', *words, '--config', str(config)])
     assert shown.exit_code == 0, shown.output
     return [line.strip() for line in shown.output.splitlines()]
 
@@ -248,7 +260,7 @@ async def _a_missed_input_is_filed_once(dispatcher: _Dispatcher, tasks: FakeTask
     [task] = tasks.created_tasks()
     assert task['metadata']['filed_from_project'] == 'dispatcher', task
     assert _SIZED_UNIT in task['description'] and 'failed, failed' in task['description'], task
-    shown = await _units_status(dispatcher)
+    shown = await _units(dispatcher, 'status')
     pinned = f'pin test_unit {_SIZED_UNIT}: missed_input, task dark_factory#{task["id"]}'
     assert any(line.startswith(pinned) for line in shown), shown
 
@@ -257,3 +269,41 @@ async def _a_missed_input_is_filed_once(dispatcher: _Dispatcher, tasks: FakeTask
     assert fields['ran_because'] == {docs.DecisionReason.PINNED.value: 1}, fields
     assert fields['divergences'] == {}, fields
     assert len(tasks.created_tasks()) == 1
+
+
+@pytest.mark.host
+@pytest.mark.asyncio
+async def test_a_merge_verify_that_meets_the_last_conditions_turns_rust_on_and_leo_gets_one_record(tmp_path: Path) -> None:
+    dispatcher = _Dispatcher(tmp_path, role='merge')
+    store = dispatcher.units.store
+
+    first = await dispatcher.verify()
+    assert first.passed, first.summary
+    _, fields = await dispatcher.recorded(first)
+    assert fields['recordings'] == len(_RUST_UNITS), fields
+    [host] = await store.host_records()
+    assert host.canary_passed_at is not None and host.canary_failing_since is None, (host, fields)
+    almost = (await store.class_records())[docs.TestUnitClass.RUST]
+    await store.write_class_record(dataclasses.replace(
+        almost, period_start=datetime.now(UTC) - timedelta(hours=25), merge_verifies=9, checks=999))
+
+    second = await dispatcher.verify()
+    assert second.passed, second.summary
+    second_id, fields = await dispatcher.recorded(second)
+    assert fields['would_replay'] == len(_RUST_UNITS), fields
+    shown = await _units(dispatcher, 'status')
+    [rust] = [line for line in shown if line.startswith('rust: ')]
+    assert rust.startswith('rust: on since '), shown
+    for condition in state.Condition:
+        assert any(line.startswith(f'{condition}: met, ') for line in shown), (condition, shown)
+    [told] = dispatcher.escalations.get_pending()
+    assert (told.level, told.category) == (2, EscalationCategory.TEST_UNIT_CACHE_STATE), told
+    assert 'rust is on' in told.summary and '10 merge verifies' in told.detail, told
+    assert any(str(second_id) in line for line in await _units(dispatcher, 'check', 'live'))
+
+    third = await dispatcher.verify()
+    assert third.passed, third.summary
+    _, fields = await dispatcher.recorded(third)
+    assert (fields['replayed'], fields['no_verdict']) == (len(_RUST_UNITS), None), fields
+    assert (await store.class_records())[docs.TestUnitClass.RUST].state is docs.ClassState.ON
+    assert [record.id for record in dispatcher.escalations.get_pending()] == [told.id]

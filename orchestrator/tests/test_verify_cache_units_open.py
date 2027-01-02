@@ -125,6 +125,7 @@ class _Scene:
         seams = open_pass.Seams(
             shim=self.root.parent / 'shim.so', probe=lambda _shim: _NO_TRACER, spawn_collector=lambda _dir: None,
             host='ws', clock=lambda: NOW, top_level=client_setup.git_top_level,
+            canary=lambda directory: pytest.fail(f'a canary ran in {directory}'),
             make_asker=lambda object_format: Asker(object_format=object_format, reads=reads),
         )
         return open_pass.open_pass(self.session_dir, self.programs, self.policy, seams)
@@ -225,8 +226,13 @@ class TestOpen:
 
         assert scene.decided('tests::one').reason is DecisionReason.NOT_HELD
 
-    def test_a_retry_session_makes_no_build_recording_and_runs_every_unit(self, scene: _Scene) -> None:
-        scene.start((scene.holding(),), retry=True)
+    @pytest.mark.parametrize(('given', 'reason'), [
+        ({'retry': True}, DecisionReason.RETRY), ({'canary': docs.CanaryState.FAILED}, DecisionReason.CANARY_FAILED),
+    ])
+    def test_a_session_that_runs_everything_makes_no_build_recording_and_runs_every_unit(
+        self, scene: _Scene, given: dict[str, Any], reason: DecisionReason,
+    ) -> None:
+        scene.start((scene.holding(),), **given)
 
         scene.open()
 
@@ -234,7 +240,7 @@ class TestOpen:
         opened = next(record for record in records if isinstance(record, journal.Opened))
         saved = docs.load_pass((scene.session_dir / journal.PASSES_DIR / opened.pass_name).read_bytes())
         assert saved.programs[0].build is None
-        assert {scene.decided(test).reason for test in _TESTS} == {DecisionReason.RETRY}
+        assert {scene.decided(test).reason for test in _TESTS} == {reason}
 
 
 class TestAPassOfAClassTheSessionDoesNotList:

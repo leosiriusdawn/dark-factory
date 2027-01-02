@@ -21,6 +21,7 @@ from _verify_cache_fixtures import (
     task_verify,
     use_real_legs,
 )
+from escalation.queue import EscalationQueue
 
 from orchestrator.config import ModuleConfig, OrchestratorConfig
 from orchestrator.deployed_sha import DeployedSha
@@ -131,3 +132,15 @@ def test_the_harness_units_access_files_its_divergences_with_the_configured_task
 
     assert units is not None
     assert (None if units.filing is None else units.filing.task_server_url) == files_to
+
+
+@pytest.mark.usefixtures('code_default_config')
+def test_the_harness_units_access_tells_the_harness_escalation_queue_once_that_is_built(repo, tmp_path):
+    harness = _harness_over(cache_config(repo, LOG_MODES), deployed_at(CODE_D1))
+    units = harness._verify_cache.units
+    assert units is not None and units.notices is not None
+    assert units.notices.queue() is None
+
+    harness._escalation_queue = EscalationQueue(tmp_path / 'escalations')
+
+    assert units.notices.queue() is harness._escalation_queue

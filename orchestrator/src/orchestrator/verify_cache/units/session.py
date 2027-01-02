@@ -47,7 +47,6 @@ from orchestrator.verify_cache.units.collector import CollectedUnit
 from orchestrator.verify_cache.units.decide import Decided
 from orchestrator.verify_cache.units.documents import (
     RUN_AND_COMPARED,
-    CanaryResult,
     CitedRun,
     CommandPart,
     DecisionReason,
@@ -164,7 +163,7 @@ def build_report(session_dir: Path, seams: Seams = REAL_SEAMS) -> SessionReport:
         host=_host(records, seams), ending=_ending(session_dir), built=passes.built, left_out=(), units=tuple(units),
         recordings=tuple(tally.recordings), builds=passes.builds,
         not_recorded=MappingProxyType(dict(tally.not_recorded)), divergences=tuple(tally.divergences), drawn=(),
-        canary=CanaryResult.NOT_DUE, complete=tally.complete,
+        canary=session.canary, complete=tally.complete,
     )
 
 

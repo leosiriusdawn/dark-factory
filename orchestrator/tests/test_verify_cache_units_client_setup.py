@@ -8,7 +8,8 @@ from __future__ import annotations
 
 import fcntl
 import os
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
@@ -21,6 +22,7 @@ from df_child_trace_writes import UNIT_TRACE_CALLS
 
 from orchestrator.verify_cache.units import client_setup, journal
 from orchestrator.verify_cache.units import documents as docs
+from orchestrator.verify_cache.units.client_setup import CanaryRun
 
 NOW = datetime(2026, 12, 25, 19, 0, tzinfo=UTC)
 POLICY = '''schema = "df.verify-policy/1"
@@ -46,7 +48,7 @@ def _session(*, retry: bool) -> docs.Session:
     return docs.Session(
         role='task', retry=retry, warm_base=False, classes={docs.TestUnitClass.INFRA: docs.ClassState.LOG},
         pinned_units=frozenset(), pinned_programs=frozenset(), flake_debt=docs.FlakeDebt(True, frozenset()),
-        spot_check=docs.SpotCheck(0.0, 'seed'), canary_due=False, stop_at=NOW + timedelta(hours=24),
+        spot_check=docs.SpotCheck(0.0, 'seed'), canary=docs.CanaryState.NOT_DUE, stop_at=NOW + timedelta(hours=24),
         recordings='recordings',
     )
 
@@ -79,12 +81,15 @@ def _tracer(tmp_path: Path) -> Tracer:
     return Tracer(tmp_path / 'strace', tmp_path / 'shim.so')
 
 
-def _prepare(session_dir: Path, policy: Path, *, probe: Any = None, spawns: _Spawns | None = None) -> Path:
+def _prepare(
+    session_dir: Path, policy: Path, *, probe: Any = None, spawns: _Spawns | None = None,
+    canary: Callable[[Path], CanaryRun] = lambda directory: pytest.fail(f'a canary ran in {directory}'),
+) -> Path:
     return client_setup.prepare(
         session_dir, policy, shim=session_dir.parent / 'shim.so',
         probe=probe or (lambda shim: Tracer(shim.parent / 'strace', shim)),
         spawn_collector=spawns if spawns is not None else _Spawns(),
-        host='h1', clock=lambda: NOW, top_level=lambda directory: directory.parent,
+        host='h1', clock=lambda: NOW, top_level=lambda directory: directory.parent, canary=canary,
     )
 
 
@@ -138,6 +143,23 @@ class TestTheConf:
         assert read_meanwhile == before
         assert client_setup.read_client_conf(written).fixed == (('LANG', 'C'),)
         assert sorted(path.name for path in written.parent.iterdir()) == [written.name]
+
+
+#: Where a canary is once no call has to run it.
+_NOT_DUE = [state for state in docs.CanaryState if state is not docs.CanaryState.DUE]
+
+
+class TestTheCanaryInTheConf:
+    @pytest.mark.parametrize('canary', _NOT_DUE)
+    def test_the_conf_says_whether_the_canary_failed(
+        self, session_dir: Path, checkout: Path, canary: docs.CanaryState,
+    ) -> None:
+        (session_dir / journal.SESSION_FILE).write_text(docs.dump_session(replace(_session(retry=False), canary=canary)))
+
+        conf = client_setup.read_client_conf(_prepare(session_dir, checkout / 'ci' / 'policy.toml'))
+
+        assert conf.canary_failed is (canary is docs.CanaryState.FAILED)
+        assert conf.retry is False
 
 
 class TestTheOffClasses:
@@ -256,3 +278,106 @@ class TestRefusedPolicy:
         records, _ = journal.read_journal(session_dir)
         assert [type(record) for record in records] == [journal.Fault]
         assert isinstance(records[0], journal.Fault) and refusal in records[0].reason
+
+
+class _Canary:
+    """A canary that ends as *came*, or is cut off when that is None, counting where it ran and keeping
+    what the session had left by then."""
+
+    def __init__(self, came: CanaryRun | None = None) -> None:
+        self.came = came
+        self.ran_in: list[Path] = []
+        self.before: list[tuple[journal.Record, ...]] = []
+        self.confs: list[list[str]] = []
+
+    def __call__(self, directory: Path) -> CanaryRun:
+        self.ran_in.append(directory)
+        self.before.append(journal.read_journal(directory.parent)[0])
+        self.confs.append(sorted(path.name for path in (directory.parent / journal.CLIENT_DIR).iterdir()))
+        if self.came is None:
+            raise KeyboardInterrupt
+        return self.came
+
+
+_PASSED, _FAILED = CanaryRun(docs.CanaryState.PASSED), CanaryRun(docs.CanaryState.FAILED, 'no tracer starts here')
+
+
+class TestTheCanaryOfADueSession:
+    """The session's first call runs it, under prepare's lock, and session.json then says what came of it."""
+
+    @pytest.fixture
+    def due(self, session_dir: Path) -> Path:
+        handed = replace(_session(retry=False), canary=docs.CanaryState.DUE)
+        (session_dir / journal.SESSION_FILE).write_text(docs.dump_session(handed))
+        return session_dir
+
+    @staticmethod
+    def _said(session_dir: Path) -> docs.Session:
+        return docs.load_session((session_dir / journal.SESSION_FILE).read_bytes())
+
+    @pytest.mark.parametrize('came', [_PASSED, _FAILED], ids=['passed', 'failed'])
+    def test_it_runs_once_after_the_first_use_and_before_the_conf_and_the_collector(
+        self, due: Path, checkout: Path, came: CanaryRun,
+    ) -> None:
+        other = checkout / 'ci' / 'other.toml'
+        other.write_text('schema = "df.verify-policy/1"\n')
+        canary, spawns = _Canary(came), _Spawns()
+        before = self._said(due)
+
+        written = _prepare(due, checkout / 'ci' / 'policy.toml', canary=canary, spawns=spawns)
+        _prepare(due, other, canary=canary)
+
+        assert canary.ran_in == [due / journal.CANARY_DIR]
+        assert [type(record) for record in canary.before[0]] == [journal.FirstUse]
+        assert canary.confs == [[]]
+        assert self._said(due) == replace(before, canary=came.state)
+        assert client_setup.read_client_conf(written).canary_failed is (came.state is docs.CanaryState.FAILED)
+        assert spawns.sessions == [due]
+
+    def test_a_failed_one_journals_why(self, due: Path, checkout: Path) -> None:
+        _prepare(due, checkout / 'ci' / 'policy.toml', canary=_Canary(_FAILED))
+
+        [fault] = [record for record in journal.read_journal(due)[0] if isinstance(record, journal.Fault)]
+        assert fault.test_unit is None and 'canary' in fault.reason and 'no tracer starts here' in fault.reason
+
+    def test_a_passed_one_journals_no_fault(self, due: Path, checkout: Path) -> None:
+        _prepare(due, checkout / 'ci' / 'policy.toml', canary=_Canary(_PASSED))
+
+        assert [type(record) for record in journal.read_journal(due)[0]] == [journal.FirstUse]
+
+    def test_two_calls_at_once_run_it_once(self, due: Path, checkout: Path) -> None:
+        canary = _Canary(_PASSED)
+        with ThreadPoolExecutor(2) as pool:
+            calls = [pool.submit(_prepare, due, checkout / 'ci' / 'policy.toml', canary=canary) for _ in range(2)]
+            for call in calls:
+                call.result()
+
+        assert len(canary.ran_in) == 1
+
+    @pytest.mark.parametrize('canary', _NOT_DUE)
+    def test_a_session_it_is_not_due_in_never_runs_it(
+        self, session_dir: Path, checkout: Path, canary: docs.CanaryState,
+    ) -> None:
+        (session_dir / journal.SESSION_FILE).write_text(docs.dump_session(replace(_session(retry=False), canary=canary)))
+
+        _prepare(session_dir, checkout / 'ci' / 'policy.toml')
+
+        assert self._said(session_dir).canary is canary
+
+    def test_a_refused_policy_leaves_it_due(self, due: Path, checkout: Path) -> None:
+        policy = checkout / 'ci' / 'policy.toml'
+        policy.write_text('schema = "df.verify-policy/0"\n')
+
+        with pytest.raises(client_setup.PolicyRefused):
+            _prepare(due, policy)
+
+        assert self._said(due).canary is docs.CanaryState.DUE
+
+    def test_one_that_was_cut_off_is_still_due_and_the_next_call_runs_it(self, due: Path, checkout: Path) -> None:
+        with pytest.raises(KeyboardInterrupt):
+            _prepare(due, checkout / 'ci' / 'policy.toml', canary=_Canary())
+        assert self._said(due).canary is docs.CanaryState.DUE
+
+        _prepare(due, checkout / 'ci' / 'policy.toml', canary=_Canary(_PASSED))
+
+        assert self._said(due).canary is docs.CanaryState.PASSED

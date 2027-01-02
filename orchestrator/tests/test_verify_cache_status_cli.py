@@ -11,15 +11,17 @@ import sqlite3
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
+import pytest
 import yaml
 from _verify_cache_test_units import NOW, build, run, rust_unit
+from _verify_cache_units_sessions import class_record, report, reported, unit_report, verify_record
 from click.testing import CliRunner
 
 from orchestrator.cli import main
 from orchestrator.verify_cache import keys, registry
 from orchestrator.verify_cache.status import render_units_status, units_status_json
 from orchestrator.verify_cache.units import documents as docs
-from orchestrator.verify_cache.units import pins
+from orchestrator.verify_cache.units import pins, state
 from orchestrator.verify_cache.units import store as units
 from orchestrator.verify_evidence import UnitTier
 
@@ -229,10 +231,10 @@ class TestUnitsStatus:
 
     def test_a_class_with_a_record_and_no_rows_shows_zero_counts_not_nothing_recorded(self, tmp_path):
         since = datetime.now(UTC).replace(microsecond=0) - timedelta(days=2)
-        record = units.ClassRecord(
+        record = state.ClassRecord(
             unit_class=docs.TestUnitClass.INFRA, state=docs.ClassState.ON, state_since=since, period_start=since,
-            merge_verifies=11, checks=140, missed_inputs=(), returns_to_log=(), filings=(),
-            inhibition=units.Inhibition(units.InhibitionReason.ECONOMICS, since),
+            merge_verifies=11, checks=140, unit_checks={}, missed_inputs=(), returns_to_log=(), filings=(),
+            inhibitions=tuple(state.Inhibition(reason, since) for reason in state.InhibitionReason),
         )
         asyncio.run(units.TestUnitStore.of(tmp_path).write_class_record(record))
 
@@ -242,7 +244,8 @@ class TestUnitsStatus:
         assert line.startswith(f'infra: on since {since.isoformat()};'), line
         assert 'recordings 0 of 0 units' in line, line
         assert f'clean period since {since.isoformat()}: 11 merge verifies, 140 checks' in line, line
-        assert f'inhibited (economics) since {since.isoformat()}' in line, line
+        for reason in state.InhibitionReason:
+            assert f'inhibited ({reason}) since {since.isoformat()}' in line, line
         assert 'nothing recorded yet' not in line, line
 
     def test_each_pin_prints_with_its_task(self, tmp_path):
@@ -262,15 +265,16 @@ class TestUnitsStatus:
     def test_each_host_prints_its_canary_and_streak(self, tmp_path):
         failing = datetime.now(UTC).replace(microsecond=0)
         store = units.TestUnitStore.of(tmp_path)
-        asyncio.run(store.write_host_record(units.HostRecord('runner-1', failing, None, 0)))
-        asyncio.run(store.write_host_record(units.HostRecord('runner-2', None, failing, 2)))
+        asyncio.run(store.write_host_record(state.HostRecord('runner-1', canary_passed_at=failing, verified_at=failing)))
+        asyncio.run(store.write_host_record(state.HostRecord('runner-2', canary_failing_since=failing, unusable_streak=2)))
 
         result = _units_status(_config(tmp_path))
 
         lines = result.output.splitlines()
-        assert f'host runner-1: canary passed {failing.isoformat()}; 0 verifies in a row without the cache' in lines
-        assert f'host runner-2: canary FAILING since {failing.isoformat()}; 2 verifies in a row without the cache' \
-            in lines
+        assert f'host runner-1: canary passed {failing.isoformat()}; 0 verifies in a row without the cache; ' \
+            f'last verified {failing.isoformat()}' in lines
+        assert f'host runner-2: canary FAILING since {failing.isoformat()}; 2 verifies in a row without the cache; ' \
+            'never verified' in lines
 
     def test_an_unreadable_registry_claims_no_counts(self, tmp_path):
         db_path = registry.registry_db_path(tmp_path)
@@ -309,3 +313,47 @@ class TestUnitsStatusReport:
         assert [(pin['subject'], pin['age_seconds']) for pin in pins] == [
             (_PINNED, timedelta(days=2, minutes=1).total_seconds()), (_UNFILED, timedelta(hours=3).total_seconds()),
         ]
+
+
+class TestTheConditionsOfTurningOn:
+    """The very list the switch is decided by (state.conditions), printed and as JSON."""
+
+    def _summary(self, tmp_path: Path, state_: docs.ClassState) -> units.TestUnitSummary:
+        """rust with a period of two days and 3 merge verifies, seen held by event 7 on a host that passes its canary."""
+        store = units.TestUnitStore(tmp_path / 'verify_cache.db', clock=lambda: NOW)
+        held = unit_report(_PINNED, decision=docs.TestUnitDecision.WOULD_REPLAY, cites=docs.Citation(1, 1))
+        asyncio.run(store.write_class_record(dataclasses.replace(
+            class_record(docs.TestUnitClass.RUST, state_), period_start=NOW - timedelta(days=2), merge_verifies=2)))
+        asyncio.run(store.write_host_record(state.HostRecord('runner-1', canary_passed_at=NOW, verified_at=NOW)))
+        asyncio.run(store.count_verify(verify_record(reported(report(units=(held,)))), evidence_event_id=7))
+        return asyncio.run(store.summary())
+
+    @pytest.mark.parametrize('state_', list(docs.ClassState))
+    def test_each_prints_under_its_class_met_or_not_with_its_figure(self, tmp_path, state_):
+        lines = render_units_status(self._summary(tmp_path, state_), NOW)
+
+        at = lines.index(_class_line('\n'.join(lines), 'rust'))
+        conditions = lines[at + 1:at + 1 + len(state.Condition)]
+        assert [line.split(':')[0] for line in conditions] == [f'  {condition}' for condition in state.Condition]
+        said = dict(line.strip().split(': ', 1) for line in conditions)
+        assert said['clean_period'].startswith('met, ') and (NOW - timedelta(days=2)).isoformat() in said['clean_period']
+        assert said['merge_verifies'].startswith('not met, 3 merge verifies')
+        assert said['checks'].startswith('not met, 1 held recordings')
+        assert said['canary'].startswith('met, ') and 'runner-1' in said['canary']
+        assert lines[at + 1 + len(state.Condition)] == 'infra: log — nothing recorded yet'
+
+    def test_json_gives_each_as_an_object_with_the_classes_sightings_and_the_hosts_instants(self, tmp_path):
+        summary = self._summary(tmp_path, docs.ClassState.LOG)
+
+        status = units_status_json(summary, NOW)
+
+        rust = status['classes']['rust']
+        assert [entry['condition'] for entry in rust['conditions']] == [condition.value for condition in state.Condition]
+        [checks] = [entry for entry in rust['conditions'] if entry['condition'] == 'checks']
+        assert checks['met'] is False and '1000 wanted' in checks['detail']
+        assert rust['sightings'] == [
+            {'host': 'runner-1', 'kind': 'held', 'evidence_event_id': 7, 'at': NOW.isoformat()}]
+        assert (rust['record']['unit_checks'], rust['record']['inhibitions']) == ({}, [])
+        assert status['classes']['infra']['conditions'] == []
+        [host] = status['hosts']
+        assert (host['verified_at'], host['merge_verified_at'], host['canary_failed_at']) == (NOW.isoformat(), None, None)

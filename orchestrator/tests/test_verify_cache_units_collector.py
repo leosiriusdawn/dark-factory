@@ -42,11 +42,11 @@ NOW = datetime(2026, 12, 25, 19, 0, tzinfo=UTC)
 _SERVING_WAIT_SECS = 60.0
 
 
-def _session(*, retry: bool = False) -> docs.Session:
+def _session(*, retry: bool = False, canary: docs.CanaryState = docs.CanaryState.NOT_DUE) -> docs.Session:
     return docs.Session(
         role='task', retry=retry, warm_base=False, classes={docs.TestUnitClass.INFRA: docs.ClassState.LOG},
         pinned_units=frozenset(), pinned_programs=frozenset(), flake_debt=docs.FlakeDebt(True, frozenset()),
-        spot_check=docs.SpotCheck(0.0, 'seed'), canary_due=False, stop_at=NOW + timedelta(hours=24),
+        spot_check=docs.SpotCheck(0.0, 'seed'), canary=canary, stop_at=NOW + timedelta(hours=24),
         recordings='recordings',
     )
 
@@ -80,13 +80,15 @@ def _read_data(scene: _Scene) -> bytes:
     return ended_trace(f'openat(AT_FDCWD<{scene.root}>, "data.txt", O_RDONLY) = 3<{scene.root}/data.txt>')
 
 
-def _collect(scene: _Scene, spec: UnitSpec, *, retry: bool = False) -> collector.CollectedUnit:
+def _collect(
+    scene: _Scene, spec: UnitSpec, *, retry: bool = False, canary: docs.CanaryState = docs.CanaryState.NOT_DUE,
+) -> collector.CollectedUnit:
     entered, ended = write_unit(
         scene.session_dir, spec, started_ns=scene.started_ns, cwd=scene.root, unit_temp=scene.unit_temp,
     )
     assert ended is not None
     return collector.collect_unit(
-        scene.session_dir, entered, ended, _session(retry=retry),
+        scene.session_dir, entered, ended, _session(retry=retry, canary=canary),
         observations.Moment(scene.checkout, observations.Asker(object_format='sha1')),
     )
 
@@ -138,6 +140,11 @@ class TestNotRecorded:
         collected = _collect(scene, spec, retry=retry)
 
         assert collected.reasons == reasons
+
+    def test_a_unit_that_passed_once_the_canary_failed(self, scene: _Scene) -> None:
+        collected = _collect(scene, UnitSpec(trace=_read_data(scene)), canary=docs.CanaryState.FAILED)
+
+        assert collected.reasons == {R.CANARY_FAILED}
 
     def test_an_untraced_unit_is_still_collected_with_its_cpu_and_no_tracer_cpu(self, scene: _Scene) -> None:
         spec = UnitSpec(untraced_reason=journal.UntracedReason.NEVER_TRACE, trace=None, lock=False, tracer_cpu=None)

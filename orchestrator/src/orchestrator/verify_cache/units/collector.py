@@ -104,6 +104,7 @@ _UNTRACED: Final = MappingProxyType({
     journal.UntracedReason.CLASS_OFF: NotRecordedReason.CLASS_OFF,
     journal.UntracedReason.LATER_ATTEMPT: NotRecordedReason.LATER_ATTEMPT,
     journal.UntracedReason.RETRY: NotRecordedReason.RETRY,
+    journal.UntracedReason.CANARY_FAILED: NotRecordedReason.CANARY_FAILED,
     journal.UntracedReason.NEVER_TRACE: NotRecordedReason.NEVER_TRACE,
     journal.UntracedReason.NO_TRACER: NotRecordedReason.UNTRACED,
 })
@@ -383,8 +384,8 @@ def _traced(read: _Untraced | _FinalTrace, entered: journal.Entered, moment: Mom
 
 
 def _run_reasons(entered: journal.Entered, ended: journal.Ended, session: Session) -> frozenset[NotRecordedReason]:
-    """R3's reasons that need no trace: how the run ended, its attempt, the session's retry, and a
-    class the session does not list, whatever the client journalled."""
+    """R3's reasons that need no trace: how the run ended, its attempt, why the session runs everything,
+    and a class the session does not list, whatever the client journalled."""
     reasons: set[NotRecordedReason] = set()
     if entered.unit_class not in session.classes:
         reasons.add(NotRecordedReason.CLASS_OFF)
@@ -394,8 +395,8 @@ def _run_reasons(entered: journal.Entered, ended: journal.Ended, session: Sessio
         reasons.add(NotRecordedReason.FAILED)
     if entered.attempt > 1:
         reasons.add(NotRecordedReason.LATER_ATTEMPT)
-    if session.retry:
-        reasons.add(NotRecordedReason.RETRY)
+    if session.runs_everything is not None:
+        reasons.add(NotRecordedReason(session.runs_everything.value))
     return frozenset(reasons)
 
 
@@ -503,6 +504,12 @@ def session_alive(sid: int, *, proc: Path = PROC) -> bool:
     if _session_of(proc / str(sid)) == sid:
         return True
     return any(_session_of(Path(entry.path)) == sid for entry in os.scandir(proc) if entry.name.isdigit())
+
+
+def running_in_session(sid: int, *, proc: Path = PROC) -> tuple[int, ...]:
+    """The pid of every process listed in *proc* that is in session *sid* and running."""
+    pids = (int(entry.name) for entry in os.scandir(proc) if entry.name.isdigit())
+    return tuple(pid for pid in pids if _session_of(proc / str(pid)) == sid and process_running(pid, proc=proc))
 
 
 def process_running(pid: int, *, proc: Path = PROC) -> bool:

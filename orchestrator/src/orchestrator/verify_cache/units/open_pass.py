@@ -29,6 +29,7 @@ from shared.safe_io import atomic_write_text
 
 from orchestrator.verify_cache.units import client_setup, collector, decide, journal
 from orchestrator.verify_cache.units.build_recording import record_build
+from orchestrator.verify_cache.units.client_setup import CanaryRun
 from orchestrator.verify_cache.units.content_identity import ElfError
 from orchestrator.verify_cache.units.documents import (
     BuildAnswer,
@@ -60,8 +61,8 @@ IO_THREADS: Final = 16
 @dataclass(frozen=True)
 class Seams:
     """What open asks of the world, as prepare does: the shim and the tracer probe, the collector's
-    spawn, the host's name, the wall clock and a directory's git top level; and the asker of an
-    object format."""
+    spawn, the host's name, the wall clock, a directory's git top level and the canary; and the asker
+    of an object format."""
 
     shim: Path
     probe: Callable[[Path], Tracer | NotTracing]
@@ -69,6 +70,7 @@ class Seams:
     host: str
     clock: Callable[[], datetime]
     top_level: Callable[[Path], Path]
+    canary: Callable[[Path], CanaryRun]
     make_asker: Callable[[str], Asker] = new_asker
 
 
@@ -78,7 +80,7 @@ def open_pass(session_dir: Path, programs_path: Path, policy_path: Path, seams: 
     programs = load_programs(programs_path.read_bytes(), ProgramsCall.OPEN)
     conf = client_setup.prepare(
         session_dir, policy_path, shim=seams.shim, probe=seams.probe, spawn_collector=seams.spawn_collector,
-        host=seams.host, clock=seams.clock, top_level=seams.top_level,
+        host=seams.host, clock=seams.clock, top_level=seams.top_level, canary=seams.canary,
     )
     session = load_session((session_dir / journal.SESSION_FILE).read_bytes())
     policy = load_policy(Path(os.path.join(os.getcwd(), policy_path)).read_text())

@@ -28,7 +28,7 @@ again.
 
 df_verify_units_client.c is the held descriptor's one reader in C. open decides every unit of
 DECIDED_AT_OPEN; the client asks decide_at_run, through ``df_verify_units.py decide``, for a unit of
-any other class before its first attempt in a session that is not a retry. undecided names what a
+any other class before its first attempt in a session that does not run everything. undecided names what a
 unit no call decided ran as.
 
 Each decide_at_run is a Python of its own, so it reads its unit's slice of the recordings alone:
@@ -167,8 +167,7 @@ def decide(
     why_not: Callable[[CitedRun], NotHeld | None],
 ) -> Decided:
     """*test_unit*'s decision. It runs, in this order, when the session does not list its class, in a
-    retry session, when it or its program
-    is pinned, when the flake debt is unreadable, when it is in debt, with no recording, and when no
+    session that runs everything (Session.runs_everything), when it or its program is pinned, when the flake debt is unreadable, when it is in debt, with no recording, and when no
     recording tried holds; otherwise it replays when its class is on, and would replay in log. One
     that runs for a reason of RUN_AND_COMPARED holds the recording that would have been held.
     *why_not* says why a recording does not hold, None when it does."""
@@ -212,8 +211,8 @@ def faulted(unit_class: TestUnitClass, test_unit: str, session: Session) -> Deci
 
 def undecided(unit_class: TestUnitClass, test_unit: str, session: Session) -> Decided:
     """The decision of a unit no call decided: it runs for the first reason that runs it whatever its
-    recordings, or else as undecided. The client asks no decision in a retry session, so every such
-    unit there ran for RETRY."""
+    recordings, or else as undecided. The client asks no decision in a session that runs everything, so
+    every such unit there ran for that."""
     reason = _ran_because(unit_class, test_unit, session) or DecisionReason.UNDECIDED
     return Decided(test_unit, unit_class, TestUnitDecision.RUN, reason, None)
 
@@ -222,8 +221,8 @@ def _ran_because(unit_class: TestUnitClass, test_unit: str, session: Session) ->
     """Why the session runs *test_unit* whatever its recordings, if it does."""
     if unit_class not in session.classes:
         return DecisionReason.CLASS_OFF
-    if session.retry:
-        return DecisionReason.RETRY
+    if session.runs_everything is not None:
+        return session.runs_everything
     pinned_program = unit_class is TestUnitClass.RUST and rust_unit_program(test_unit) in session.pinned_programs
     if test_unit in session.pinned_units or pinned_program:
         return DecisionReason.PINNED
@@ -330,11 +329,19 @@ def write_recordings(path: Path, recordings: SessionRecordings) -> None:
         (slices / key).write_text(dump_recordings(SessionRecordings(tuple(runs), ())))
 
 
-def decide_at_run(session_dir: Path, unit_class: TestUnitClass, test_unit: str, checkout: Checkout) -> Decided:
+def ask_in(checkout: Checkout) -> Ask:
+    """How an observation is asked again in *checkout* as it is now."""
+    return Moment(checkout, Asker(object_format=checkout.object_format)).ask_stored
+
+
+def decide_at_run(
+    session_dir: Path, unit_class: TestUnitClass, test_unit: str, checkout: Checkout, *,
+    ask_in: Callable[[Checkout], Ask] = ask_in,
+) -> Decided:
     """Decides *test_unit*, of a class decided when it runs, from its slice of the session's
     recordings, and writes its decision. Such a unit's recordings have no code. Recordings with no
     slices, or a slice that cannot be read, run it as a fault, unless an earlier reason runs it
-    anyway. A unit of DECIDED_AT_OPEN is refused."""
+    anyway. A unit of DECIDED_AT_OPEN is refused. *ask_in* asks an observation again in *checkout*."""
     if unit_class is DECIDED_AT_OPEN:
         raise ValueError(f'unit {test_unit!r}: the {unit_class} class is decided at open, not at run')
     session = load_session((session_dir / journal.SESSION_FILE).read_bytes())
@@ -343,7 +350,7 @@ def decide_at_run(session_dir: Path, unit_class: TestUnitClass, test_unit: str, 
     except (OSError, DocumentError):
         decided = faulted(unit_class, test_unit, session)
     else:
-        changes = Changes(Moment(checkout, Asker(object_format=checkout.object_format)).ask_stored)
+        changes = Changes(ask_in(checkout))
         decided = decide(
             unit_class, test_unit, session, candidates, lambda cited: why_not_held(cited.run, (), changes.first),
         )

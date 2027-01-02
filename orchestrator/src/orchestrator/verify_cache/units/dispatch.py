@@ -22,12 +22,14 @@ how the session ended (verify_record.LegSession) with the faults it journalled, 
 session removes its directory. A session that cannot be ended or read back is unreported, with what
 could be read of it, and never fails its command. The access's settle then gives the verify's record
 its no-verdict: R1 from the sessions alone, else R2, every replay's citation backed by the store in
-one read. Once the verify's event is emitted, the access's admit admits its complete reports citing
-it, keeps the evidence of their divergences, and asks for these to be filed (filing.py) in the
-background.
+one read, and none of a session that is not trusted because its host's canary failed (state.py).
+Once the verify's event is emitted, the access's admit admits what it brought (admit.py), one verify
+at a time, files what the loop has to tell (notices.py), and asks for its divergences to be filed
+(filing.py) in the background.
 
 The client is built by the deployed checkout's own df_verify_units.py --build, as a subprocess,
-once per access; a failed build is tried again at the next verify.
+once per access; a failed build is tried again at the next verify, and a client that is gone is built
+again.
 """
 from __future__ import annotations
 
@@ -37,6 +39,7 @@ import functools
 import logging
 import os
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -46,8 +49,9 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import MappingProxyType
-from typing import Final
+from typing import TYPE_CHECKING, Final
 
+from shared.project_id import project_id_for_root
 from shared.project_layout import orchestrator_data_dir
 from shared.safe_io import atomic_write_text
 
@@ -58,14 +62,17 @@ from orchestrator.merge_verify_facts import RunnerReason
 from orchestrator.verify_cache.instants import utc_now
 from orchestrator.verify_cache.modes import TestUnitClass, VerifyRole, forced_off
 from orchestrator.verify_cache.registry import Registry
-from orchestrator.verify_cache.units import collector, decide, journal
-from orchestrator.verify_cache.units.admit import admit_reports
+from orchestrator.verify_cache.units import collector, decide, journal, state
+from orchestrator.verify_cache.units.admit import admit_verify
 from orchestrator.verify_cache.units.documents import (
     CLIENT_VARIABLE,
     ON_VARIABLE,
     SESSION_VARIABLE,
     STOP_MARGIN_SECONDS,
+    CanaryState,
     ClassState,
+    DecisionReason,
+    Divergence,
     FlakeDebt,
     Session,
     SessionRecordings,
@@ -76,9 +83,12 @@ from orchestrator.verify_cache.units.documents import (
 )
 from orchestrator.verify_cache.units.filing import DivergenceFiling
 from orchestrator.verify_cache.units.flake_debt import units_in_debt
+from orchestrator.verify_cache.units.notices import NoticeFiling
 from orchestrator.verify_cache.units.pins import PinSubject
+from orchestrator.verify_cache.units.state import HostRecord
 from orchestrator.verify_cache.units.store import TestUnitStore
 from orchestrator.verify_cache.units.verify_record import (
+    CacheUse,
     LegSession,
     NoVerdict,
     OffReason,
@@ -87,6 +97,9 @@ from orchestrator.verify_cache.units.verify_record import (
     UnreportedReason,
 )
 from orchestrator.verify_evidence import Leg
+
+if TYPE_CHECKING:
+    from escalation.queue import EscalationQueue
 
 logger = logging.getLogger(__name__)
 
@@ -100,6 +113,7 @@ _NEVER: Final = datetime.max.replace(tzinfo=UTC)
 #: What a verify event keeps of one session's faults, a row being no place for a journal.
 MAX_FAULTS: Final = 8
 MAX_FAULT_LENGTH: Final = 400
+_CANARY_NEVER_ENDED: Final = 'the canary was due and no call of the session ended it'
 #: Under the project's orchestrator data dir: the built client, and one directory per verify.
 SESSIONS_ROOT_NAME: Final = 'verify_units'
 _BIN_DIR: Final = 'bin'
@@ -145,14 +159,15 @@ class Off:
 
 @dataclass(frozen=True)
 class HandedSession:
-    """What one leg command of *module* is handed: the variables naming its *session* directory and
-    the classes on in it, or none, and then why not."""
+    """What one leg command of *module* is handed: the variables naming its *session* directory, the
+    classes on in it and when it was handed over, or none, and then why not."""
 
     module: str | None
     leg: Leg
     exports: Mapping[str, str]
     session: Path | Off
     classes_on: frozenset[TestUnitClass] = frozenset()
+    started_at: datetime | None = None
     collector_seams: collector.Seams = field(default=collector.REAL_SEAMS, repr=False)
 
     def export_into(self, env: Mapping[str, str]) -> dict[str, str]:
@@ -188,23 +203,43 @@ class HandedSession:
                 faults.extend(found.faults)
             else:
                 use, report = SessionUse.VOID if found.void else SessionUse.REPORTED, found
+                faults[:0] = _left_undone(found, journalled.fell_back)
         return LegSession(
             self.module, self.leg, use, reason, report, journalled.failed_units, journalled.unended, timed_out,
-            self.classes_on, _bounded(faults),
+            self.classes_on, _bounded(faults), started_at=self.started_at, fell_back=journalled.fell_back,
         )
+
+
+def _left_undone(report: SessionReport, fell_back: Sequence[str]) -> tuple[str, ...]:
+    """What no call of the session of *report*, whose units *fell_back*, did, though it needed doing for the
+    cache to be used."""
+    undecided = report.units_with_reason(DecisionReason.UNDECIDED)
+    debt_unreadable = report.units_with_reason(DecisionReason.FLAKE_DEBT_UNREADABLE)
+    return (
+        *([_CANARY_NEVER_ENDED] if report.canary is CanaryState.DUE else []),
+        *([f'run started {len(fell_back)} of its units, {fell_back[0]} the first, without the cache: it met a fault '
+           f'before the test started'] if fell_back else []),
+        *([f'no call decided {len(undecided)} of its units, {undecided[0]} the first: open or decide was not called for '
+           f'them, failed or was given up on'] if undecided else []),
+        *([f'the flake debt could not be read, so {len(debt_unreadable)} of its units ran, {debt_unreadable[0]} the first']
+          if debt_unreadable else []),
+    )
 
 
 @dataclass(frozen=True)
 class _Journalled:
     """What a session's journal says: whether the session was used, whether a unit ended in failure,
-    whether one was left unended, and the faults, a line that cannot be read among them; or, when
-    the journal is not *readable*, only why. A session is unused only when its journal holds faults
-    and nothing else, since a line that cannot be read may have been its first use."""
+    whether one was left unended or given up on before it was entered (journal.units_given_up), the
+    faults, a line that cannot be read among them, and the units that fell back (journal.units_fell_back);
+    or, when the journal is not *readable*, only why. A session is unused only when its journal holds
+    nothing but faults and runs that waited for its first use, since a line that cannot be read may have
+    been that."""
 
     used: bool
     failed_units: bool
     unended: bool
     faults: tuple[str, ...]
+    fell_back: tuple[str, ...] = ()
     readable: bool = True
 
 
@@ -226,13 +261,14 @@ def _journalled(session_dir: Path) -> _Journalled:
     if cut_short:
         faults.append(f'the journal ends partway through a line, at byte {read_to}')
     return _Journalled(
-        used=cut_short or any(not isinstance(line.record, journal.Fault) for line in lines),
+        used=cut_short or any(not isinstance(line.record, (journal.Fault, journal.Preparing)) for line in lines),
         failed_units=any(
             isinstance(record, journal.Ended) and (record.signal is not None or record.exit_code != 0)
             for record in records
         ),
-        unended=bool(journal.units_without_end(records)),
+        unended=bool(journal.units_without_end(records) or journal.units_given_up(records)),
         faults=tuple(faults),
+        fell_back=journal.units_fell_back(records),
     )
 
 
@@ -328,10 +364,13 @@ class _Prepared:
 
 @dataclass(frozen=True)
 class VerifySessions:
-    """One verify's sessions: prepared, or off for a reason; and the deployed code that decides them."""
+    """One verify's sessions: prepared, or off for a reason; the deployed code that decides them, and
+    the verify's role and host (None for a verify given no access)."""
 
     deployed: deployed_sha.DeployedSha | None
     _state: Off | _Prepared
+    role: VerifyRole | None = None
+    host: str | None = None
 
     @classmethod
     def off_for(
@@ -345,13 +384,13 @@ class VerifySessions:
 
     def second_run(self) -> VerifySessions:
         """The sessions of a verify's run again after a no-verdict: none."""
-        return self.off_for(OffReason.SECOND_RUN, deployed=self.deployed)
+        return dataclasses.replace(self, _state=Off(OffReason.SECOND_RUN))
 
     def record(self, sessions: Iterable[LegSession]) -> TestUnitsRecord:
         """The record of *sessions*, run by this verify, and the classes it allowed."""
         state = self._state
         allowed = frozenset() if isinstance(state, Off) else frozenset(state.template.classes)
-        return TestUnitsRecord.of(self.deployed, sessions, classes=allowed)
+        return TestUnitsRecord.of(self.deployed, sessions, classes=allowed, role=self.role, host=self.host)
 
     @asynccontextmanager
     async def session(
@@ -369,6 +408,7 @@ class VerifySessions:
             off = state if isinstance(state, Off) else Off(OffReason.FORCED_OFF, 'the leg env sets DF_VERIFY_CACHE=off')
             yield HandedSession(module, leg, _NO_EXPORTS, off)
             return
+        started_at = state.clock()
         try:
             session_dir = await asyncio.to_thread(
                 state.write_session, leg, first_of_leg=first_of_leg, timeout=timeout,
@@ -382,7 +422,8 @@ class VerifySessions:
             yield HandedSession(module, leg, _NO_EXPORTS, unwritten)
             return
         try:
-            yield HandedSession(module, leg, state.exports(session_dir), session_dir, state.classes_on, state.collector_seams)
+            yield HandedSession(
+                module, leg, state.exports(session_dir), session_dir, state.classes_on, started_at, state.collector_seams)
         finally:
             await asyncio.to_thread(_dispose, session_dir, state.collector_seams)
 
@@ -398,9 +439,9 @@ class _ClientMemo:
 @dataclass(frozen=True, eq=False)
 class TestUnitsAccess:
     """How a dispatcher's local verifies reach the test-unit cache: its store and the A7 registry
-    holding the kill switch, the deployed code, where sessions are made, how divergences are filed (None:
-    they are not), and the seams that build the client, read the flake ledger, tell a persistent merge
-    lane and tell the time."""
+    holding the kill switch, the deployed code, where sessions are made, how divergences are filed and
+    how somebody is told of the loop (None: they are not), and the seams that build the client, read
+    the flake ledger, tell a persistent merge lane, tell the time and name the host its verifies run on."""
 
     __test__ = False
 
@@ -414,15 +455,20 @@ class TestUnitsAccess:
     clock: Callable[[], datetime] = utc_now
     collector_seams: collector.Seams = collector.REAL_SEAMS
     filing: DivergenceFiling | None = None
+    notices: NoticeFiling | None = None
+    host: Callable[[], str] = socket.gethostname
     _client: _ClientMemo = field(default_factory=_ClientMemo, init=False, repr=False)
+    _admitting: asyncio.Lock = field(default_factory=asyncio.Lock, init=False, repr=False)
 
     @classmethod
     def on_dispatcher(
         cls, project_root: Path, *, registry: Registry, deployed: deployed_sha.DeployedSha | None,
         persistent_lane: Callable[[Path], bool], task_server_url: str | None = None,
+        escalation_queue: Callable[[], EscalationQueue | None] | None = None,
     ) -> TestUnitsAccess:
-        """The access of the dispatcher of *project_root*, whose client its own deployed checkout builds
-        and whose divergences are filed with the task server at *task_server_url*, if there is one."""
+        """The access of the dispatcher of *project_root*, whose client its own deployed checkout builds.
+        Its divergences are filed with the task server at *task_server_url*, if there is one, and its
+        notices with the queue *escalation_queue* gives once there is one."""
         sessions_root = orchestrator_data_dir(project_root) / SESSIONS_ROOT_NAME
         store = TestUnitStore.of(project_root)
         return cls(
@@ -432,6 +478,7 @@ class TestUnitsAccess:
             persistent_lane=persistent_lane,
             filing=None if task_server_url is None else DivergenceFiling.on_dispatcher(
                 project_root, store=store, task_server_url=task_server_url),
+            notices=None if escalation_queue is None else NoticeFiling(escalation_queue, project_id_for_root(project_root)),
         )
 
     @asynccontextmanager
@@ -444,7 +491,7 @@ class TestUnitsAccess:
             config, role=role, worktree=worktree, dispatch_reason=dispatch_reason, retry=retry, environ=environ,
         )
         try:
-            yield VerifySessions(self.deployed, state)
+            yield VerifySessions(self.deployed, state, role, self.host())
         finally:
             if isinstance(state, _Prepared):
                 await asyncio.to_thread(shutil.rmtree, state.directory, ignore_errors=True)
@@ -477,7 +524,7 @@ class TestUnitsAccess:
     async def _built_client(self) -> Path | NoClient:
         memo = self._client
         async with memo.lock:
-            if memo.path is None:
+            if memo.path is None or not memo.path.is_file():
                 built = await asyncio.to_thread(self.build_client)
                 if isinstance(built, NoClient):
                     return built
@@ -491,6 +538,7 @@ class TestUnitsAccess:
         recordings = await self.store.snapshot()
         pins = await self.store.pins()
         records = await self.store.class_records()
+        host = await self.store.host_record(self.host())
         flake_debt = await asyncio.to_thread(self._debt_of, recordings)
         warm_base = dispatch_reason == RunnerReason.DRIFT_CHECK or await asyncio.to_thread(self.persistent_lane, worktree)
         directory = await asyncio.to_thread(_write_recordings, self.sessions_root, recordings)
@@ -503,7 +551,9 @@ class TestUnitsAccess:
             pinned_units=frozenset(pin.subject for pin in pins if pin.subject_kind is PinSubject.TEST_UNIT),
             pinned_programs=frozenset(pin.subject for pin in pins if pin.subject_kind is PinSubject.PROGRAM),
             flake_debt=flake_debt,
-            spot_check=SpotCheck(config.units_spot_check_share, ''), canary_due=False, stop_at=self.clock(),
+            spot_check=SpotCheck(config.units_spot_check_share, ''),
+            canary=CanaryState.DUE if state.canary_due(host, self.clock()) else CanaryState.NOT_DUE,
+            stop_at=self.clock(),
             recordings=str(directory / _RECORDINGS),
         )
         return _Prepared(directory, client, template, self.clock, self.collector_seams)
@@ -515,39 +565,56 @@ class TestUnitsAccess:
 
     async def settle(self, record: TestUnitsRecord, *, passed: bool) -> TestUnitsRecord:
         """*record* with its no-verdict: R1's for a verify that *passed* or not, else R2's when a
-        replay's citation names no live recording. A store that cannot be read backs nothing."""
+        replay's citation names no live recording, or a session that replayed is not trusted. A store
+        that cannot be read backs nothing."""
         no_verdict = record.no_verdict_for(passed)
-        cited = tuple(dict.fromkeys(record.replay_citations))
-        if no_verdict is not None or not cited:
+        if no_verdict is not None or not record.rests_on_replays:
             return record.settled(no_verdict)
+        cited = tuple(dict.fromkeys(record.replay_citations))
         try:
-            backed = await self.store.backed(cited)
+            doubted = record.without(state.believed(record, await self._host_of(record)))
+            backed = await self.store.backed(cited) - frozenset(doubted.replay_citations)
         except Exception as exc:
             logger.warning('verify_cache.units.backing_unreadable citations=%d: %s', len(cited), _said(exc))
-            backed = frozenset()
+            return record.settled(NoVerdict.UNBACKED, cited)
         unbacked = tuple(citation for citation in cited if citation not in backed)
-        return record.settled(NoVerdict.UNBACKED if unbacked else None, unbacked)
+        return record.settled(NoVerdict.UNBACKED if unbacked or doubted.rests_on_replays else None, unbacked)
+
+    async def _host_of(self, record: TestUnitsRecord) -> HostRecord | None:
+        """The row of *record*'s host as what its own canaries found will leave it once admitted."""
+        if record.host is None:
+            return None
+        host = await self.store.host_record(record.host)
+        return state.canaries_noted(host or HostRecord(record.host), record, self.clock()).record
 
     async def admit(self, record: TestUnitsRecord, *, evidence_event_id: int, run_id: str) -> None:
-        """Admit *record*'s complete reports, of the classes its verify allowed, citing verify event
-        *evidence_event_id* of run *run_id*, whatever the verdict (R3), and have what diverged filed,
-        without waiting for it. A failure is logged and never raised, so it changes no verdict and no
-        emitted row."""
-        reports = record.reports
-        if not reports:
+        """Admit what *record*'s verify brought, citing verify event *evidence_event_id* of run *run_id*,
+        whatever the verdict (R3), tell what there is to tell, and have what diverged filed, without
+        waiting for it. A verify that asked nothing of the cache opens no store. A failure is logged and
+        never raised, so it changes no verdict and no emitted row."""
+        if record.cache_use is CacheUse.NOT_ASKED:
             return
-        if self.filing is not None:
-            await self.filing.keep_evidence(divergence for report in reports for divergence in report.divergences)
         try:
-            await admit_reports(
-                self.store, reports, evidence_event_id=evidence_event_id, run_id=run_id, classes=record.classes,
-            )
+            async with self._admitting:
+                await admit_verify(
+                    self.store, record, evidence_event_id=evidence_event_id, run_id=run_id,
+                    keep_evidence=self._keep_evidence,
+                )
         except Exception as exc:
             logger.warning(
-                'verify_cache.units.not_admitted event=%d reports=%d: %s', evidence_event_id, len(reports), _said(exc),
+                'verify_cache.units.not_admitted event=%d reports=%d: %s', evidence_event_id, len(record.reports), _said(exc),
             )
-        if self.filing is not None:
+        if self.notices is not None:
+            try:
+                await self.notices.file_pending(self.store)
+            except Exception as exc:
+                logger.warning('verify_cache.units.nothing_told event=%d: %s', evidence_event_id, _said(exc))
+        if self.filing is not None and record.reports:
             self.filing.ask(run_id)
+
+    async def _keep_evidence(self, divergences: Iterable[Divergence]) -> None:
+        if self.filing is not None:
+            await self.filing.keep_evidence(divergences)
 
 
 def _write_recordings(sessions_root: Path, recordings: SessionRecordings) -> Path:

@@ -201,6 +201,51 @@ class TestOpenedAndReplayed:
         assert journal.units_without_end((OPENED, REPLAYED, ENTERED, ENDED)) == ()
 
 
+@pytest.mark.defect('review:15453:bf283015ceee')
+class TestUnitsFellBack:
+    """R1: units whose `run` started the test itself, on a fault of its own before the client did."""
+
+    def test_are_those_a_fault_names_that_no_attempt_entered_or_replayed_each_once(self) -> None:
+        fell_back = tuple(journal.Fault(unit, 'prepare failed') for unit in ('scripts/a.sh', 'scripts/b.sh', 'scripts/a.sh'))
+
+        assert journal.units_fell_back((FIRST_USE, *fell_back)) == ('scripts/a.sh', 'scripts/b.sh')
+
+    @pytest.mark.parametrize('of_the_unit', [
+        (journal.Fault(ENTERED.test_unit, 'the decide call failed; the unit runs'), ENTERED, ENDED),
+        (ENTERED, ENDED, journal.Fault(ENTERED.test_unit, "a later run's temporary directory cannot be made")),
+        (REPLAYED, journal.Fault(REPLAYED.test_unit, 'a replayed output cannot be written')),
+    ])
+    def test_are_none_of_those_entered_or_replayed_whatever_else_went_wrong(self, of_the_unit) -> None:
+        assert journal.units_fell_back(of_the_unit) == ()
+
+    def test_are_none_for_a_fault_that_names_no_unit(self) -> None:
+        assert journal.units_fell_back((FIRST_USE, FAULT)) == ()
+
+
+PREPARING = journal.Preparing(test_unit=ENTERED.test_unit)
+
+
+class TestUnitsGivenUp:
+    """R1: units whose `run` was stopped while it waited for the session's first call."""
+
+    def test_the_record_as_the_client_spells_it_reads_as_that_record(self, tmp_path: Path) -> None:
+        (tmp_path / journal.JOURNAL).write_text('{"record":"preparing","test_unit":"scripts/probe.sh"}\n')
+        journal.append(tmp_path, PREPARING)
+
+        assert journal.read_journal(tmp_path)[0] == (PREPARING, PREPARING)
+
+    def test_are_those_that_waited_and_of_which_nothing_came_each_once(self) -> None:
+        other = journal.Preparing('scripts/other.sh')
+
+        assert journal.units_given_up((PREPARING, FIRST_USE, other, PREPARING)) == (ENTERED.test_unit, 'scripts/other.sh')
+
+    @pytest.mark.parametrize('came', [
+        (ENTERED,), (ENTERED, ENDED), (REPLAYED,), (journal.Fault(ENTERED.test_unit, 'prepare failed'),),
+    ], ids=['entered', 'ended', 'replayed', 'fell-back'])
+    def test_are_none_of_those_a_later_record_names(self, came) -> None:
+        assert journal.units_given_up((PREPARING, FIRST_USE, *came)) == ()
+
+
 GRANTED = journal.LaterRunGranted(unit_dir='u-AbC123', number=1, limit_seconds=12.5, unit_temp='/tmp/df-unit-later1')
 LATER_ENDED = journal.LaterRunEnded(unit_dir='u-AbC123', number=1, exit_code=7, signal=None, stopped=False, wall_seconds=2.5)
 

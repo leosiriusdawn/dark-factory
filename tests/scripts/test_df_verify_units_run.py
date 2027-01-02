@@ -14,13 +14,15 @@ compiler, or with ptrace refused, FAILS here, naming why: it never skips.
 from __future__ import annotations
 
 import contextlib
+import fcntl
 import json
 import os
 import shutil
 import signal
 import subprocess
 import sys
-from collections.abc import Iterator, Mapping, Sequence
+import time
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
 
@@ -215,6 +217,42 @@ def _await_ready(client: subprocess.Popen[str]) -> None:
     assert client.stdout.readline() == 'ready\n'
 
 
+@contextlib.contextmanager
+def _lock_held(directory: Path) -> Iterator[None]:
+    """Holds the lock on *directory* under which a session's calls prepare it, one at a time."""
+    descriptor = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    try:
+        fcntl.flock(descriptor, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(descriptor)
+
+
+def _until(holds: Callable[[], bool]) -> None:
+    """Returns once *holds* does; an AssertionError after WAIT_SECONDS."""
+    deadline = time.monotonic() + WAIT_SECONDS
+    while not holds():
+        assert time.monotonic() < deadline, 'it did not come to hold'
+        time.sleep(0.01)
+
+
+@pytest.mark.defect('review:15453:bf283015ceee')
+@pytest.mark.parametrize('broken', [
+    {'TMPDIR': '/nonexistent/df-verify-units'}, {'GIT_TEST_ASSUME_DIFFERENT_OWNER': '1'},
+], ids=['no-temporary-directory', 'git-refuses-the-checkout'])
+def test_a_unit_whose_run_faults_before_it_starts_still_runs_and_only_the_journal_names_it(
+    scene: Scene, broken: Mapping[str, str],
+) -> None:
+    session = scene.session()
+
+    ran = scene.call(run_arguments('scripts/exits.sh', 'sh', 'scripts/exits.sh'), session, broken)
+    closed = scene.call(['close'], session)
+
+    assert (ran.returncode, closed.returncode) == (7, 0), (ran.stderr, closed.stderr)
+    assert report_of(session).units == ()
+    assert journal.units_fell_back(records_of(session)) == ('scripts/exits.sh',), records_of(session)
+
+
 def test_sigterm_to_the_client_alone_reaches_the_test_and_the_client_dies_of_it(scene: Scene) -> None:
     session = scene.session()
     client = scene.start(run_arguments('scripts/sleeps.sh', *READY_THEN_SLEEP), session)
@@ -246,6 +284,47 @@ def test_sigkill_of_the_client_leaves_an_entered_unit_with_no_end(scene: Scene) 
         client.communicate()
 
     assert [entered.test_unit for entered in journal.units_without_end(records)] == ['scripts/sleeps.sh']
+
+
+def test_sigkill_of_a_run_that_waits_for_the_first_call_leaves_a_unit_given_up(scene: Scene) -> None:
+    session = scene.session()
+    client_dir = session_dir_of(session) / journal.CLIENT_DIR
+    client_dir.mkdir()
+    with _lock_held(client_dir):  # as the call that runs the session's canary holds it
+        client = scene.start(run_arguments('scripts/exits.sh', 'sh', 'scripts/exits.sh'), session)
+        try:
+            _until(lambda: journal.units_given_up(records_of(session)) == ('scripts/exits.sh',))
+        finally:
+            os.killpg(client.pid, signal.SIGKILL)
+            client.communicate()
+
+    other = scene.call(run_arguments('scripts/reads.sh', 'sh', 'scripts/reads.sh'), session)
+
+    assert other.returncode == 0, other.stderr
+    assert journal.units_given_up(records_of(session)) == ('scripts/exits.sh',), records_of(session)
+
+
+#: Starts the client in its arguments as the canary does, naming itself in the variable given first.
+_STARTS_A_CLIENT = '''
+import os, subprocess, sys
+subprocess.run(sys.argv[2:], env={**os.environ, sys.argv[1]: str(os.getpid())}, start_new_session=True)
+'''
+
+
+def test_a_client_that_was_named_its_starter_ends_with_it_and_so_does_its_unit(scene: Scene) -> None:
+    session = scene.session()
+    unit = run_arguments('scripts/sleeps.sh', 'sh', '-c', 'echo ready; exec sleep 600')
+    starter = subprocess.Popen(
+        [sys.executable, '-c', _STARTS_A_CLIENT, docs.STARTER_VARIABLE, str(scene.built.client), *unit],
+        cwd=scene.checkout, env=scene.env(session), stdout=subprocess.PIPE, text=True,
+    )
+    try:
+        _await_ready(starter)
+        starter.kill()
+        starter.communicate(timeout=WAIT_SECONDS)  # which ends once the client, its unit and the tracer have
+    finally:
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(entered_of(session, 'scripts/sleeps.sh').pid, signal.SIGKILL)
 
 
 NEVER_TRACE_POLICY = """schema = "df.verify-policy/1"
@@ -767,3 +846,36 @@ def test_a_unit_of_a_class_the_session_does_not_list_runs_untraced_and_is_not_re
     assert report.not_recorded.get(R.CLASS_OFF) == 1, report.not_recorded
     assert READS not in {run.test_unit for run in report.recordings}
     assert stored(scene, READS) == ()
+
+
+_BY_SIZE = 'scripts/by_size.sh'
+
+
+def test_once_its_canary_failed_a_session_runs_a_held_unit_as_if_there_were_no_cache(scene: Scene) -> None:
+    hidden = scene.checkout / 'hidden.txt'
+    hidden.write_text('12345')
+    (scene.checkout / _BY_SIZE).write_text('test "$(stat -c %s hidden.txt)" = 5 || exit 3\n')
+    recording = scene.session()
+    assert scene.call(run_arguments(_BY_SIZE, 'sh', _BY_SIZE), recording).returncode == 0
+    assert scene.call(['close'], recording).returncode == 0
+    held = docs.CitedRun(docs.Citation(1, 1), recording_of(collected_of(recording)[_BY_SIZE]))
+    hidden.write_text('longer than it was')
+    session = scene.session(on=['infra'])
+    session_file = session_dir_of(session) / journal.SESSION_FILE
+    handed = docs.load_session(session_file.read_bytes())
+    decide.write_recordings(Path(handed.recordings), docs.SessionRecordings(runs=(held,), builds=()))
+    session_file.write_text(docs.dump_session(replace(handed, canary=docs.CanaryState.FAILED)))
+
+    ran = scene.call(run_arguments(_BY_SIZE, 'sh', _BY_SIZE), session)
+    closed = scene.call(['close'], session)
+
+    assert (ran.returncode, closed.returncode) == (3, 0), (ran.stderr, closed.stderr)
+    assert entered_of(session, _BY_SIZE).untraced_reason is journal.UntracedReason.CANARY_FAILED
+    with pytest.raises(OSError):
+        _decision(session, _BY_SIZE)
+    assert not any(isinstance(record, journal.LaterRunEnded) for record in records_of(session))
+    report = report_of(session)
+    unit = unit_report_of(session, _BY_SIZE)
+    assert (unit.decision, unit.reason) == (docs.TestUnitDecision.RUN, docs.DecisionReason.CANARY_FAILED), unit
+    assert report.not_recorded.get(R.CANARY_FAILED) == 1, report.not_recorded
+    assert (report.canary, report.divergences) == (docs.CanaryState.FAILED, ())

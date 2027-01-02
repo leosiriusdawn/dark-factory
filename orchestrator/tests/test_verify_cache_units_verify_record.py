@@ -10,6 +10,7 @@ from _verify_cache_units_sessions import DEPLOYED, divergence, report, shared_pa
 from orchestrator.deployed_sha import DeployedSha
 from orchestrator.verify_cache.units import documents as docs
 from orchestrator.verify_cache.units.verify_record import (
+    CacheUse,
     LegSession,
     NoVerdict,
     OffReason,
@@ -30,13 +31,14 @@ def _session(
     use: SessionUse = SessionUse.REPORTED, *, module: str | None = 'alpha', leg: Leg = Leg.TEST,
     reason: OffReason | UnreportedReason | None = None, report_: docs.SessionReport | None = None, failed_units: bool = False,
     unended: bool = False, stopped: bool = False, classes_on: frozenset[docs.TestUnitClass] = _ON,
-    faults: tuple[str, ...] = (), superseded: bool = False,
+    faults: tuple[str, ...] = (), superseded: bool = False, fell_back: tuple[str, ...] = (),
 ) -> LegSession:
     if use is SessionUse.UNREPORTED and reason is None:
         reason = UnreportedReason.NO_REPORT
     if report_ is None and use in (SessionUse.REPORTED, SessionUse.VOID):
         report_ = report(divergences=(shared_path(_ADDS),)) if use is SessionUse.VOID else report()
-    return LegSession(module, leg, use, reason, report_, failed_units, unended, stopped, classes_on, faults, superseded)
+    return LegSession(
+        module, leg, use, reason, report_, failed_units, unended, stopped, classes_on, faults, superseded, fell_back=fell_back)
 
 
 def _record(*sessions: LegSession) -> TestUnitsRecord:
@@ -55,6 +57,17 @@ class TestOneRecordPerVerify:
         assert (joined.deployed_sha, joined.deployed_flagged) == (DEPLOYED.sha, False)
         assert joined.no_verdict is None and joined.second_run is False
 
+    def test_they_join_under_the_verifys_role_and_host_which_a_second_run_keeps(self):
+        records = [
+            TestUnitsRecord.of(DEPLOYED, [_session(module=module)], role='merge', host='ws-1') for module in ('alpha', 'beta')
+        ]
+
+        joined = TestUnitsRecord.joined(records)
+
+        assert joined is not None
+        assert (joined.role, joined.host) == ('merge', 'ws-1')
+        assert (joined.second_ran().role, joined.second_ran().host) == ('merge', 'ws-1')
+
     def test_no_records_join_into_none(self):
         assert TestUnitsRecord.joined([]) is None
 
@@ -63,6 +76,54 @@ class TestOneRecordPerVerify:
 
         assert TestUnitsRecord.of(flagged, ()).deployed_flagged is True
         assert (TestUnitsRecord.of(None, ()).deployed_sha, TestUnitsRecord.of(None, ()).deployed_flagged) == (None, None)
+
+
+_OFF_BY_RULE = (OffReason.NO_CLASS_ALLOWED, OffReason.FORCED_OFF, OffReason.KILL_SWITCH, OffReason.NO_ACCESS)
+_OFF_UNUSABLE = (OffReason.NO_CLIENT, OffReason.NOT_PREPARED, OffReason.KILL_SWITCH_UNREADABLE)
+_CANARY_DUE = report(canary=docs.CanaryState.DUE)
+
+
+class TestWhetherAVerifyUsedTheCache:
+    """R1's streak: a verify used it, could not, or asked nothing of it."""
+
+    @pytest.mark.parametrize(('record', 'use'), [
+        *(pytest.param(_record(LegSession.off('alpha', Leg.TEST, reason)), CacheUse.NOT_ASKED, id=f'off-{reason}')
+          for reason in _OFF_BY_RULE),
+        *(pytest.param(_record(LegSession.off('alpha', Leg.TEST, reason)), CacheUse.UNUSABLE, id=f'off-{reason}')
+          for reason in _OFF_UNUSABLE),
+        pytest.param(_record(), CacheUse.NOT_ASKED, id='no-session'),
+        pytest.param(_record(_session(SessionUse.UNUSED)), CacheUse.NOT_ASKED, id='unused'),
+        pytest.param(_record(_session(SessionUse.UNUSED, faults=('no policy',))), CacheUse.UNUSABLE, id='unused-at-fault'),
+        pytest.param(_record(_session(SessionUse.UNREPORTED)), CacheUse.UNUSABLE, id='unreported'),
+        pytest.param(_record(_session()), CacheUse.USED, id='reported'),
+        pytest.param(_record(_session(SessionUse.VOID)), CacheUse.USED, id='void'),
+        pytest.param(_record(_session(report_=report(units=(unit_report(_ADDS),)), faults=('one unit',))),
+                     CacheUse.USED, id='reported-with-a-fault'),
+        pytest.param(_record(_session(report_=report(units=(unit_report(_ADDS),)), fell_back=(_PLATE,))),
+                     CacheUse.UNUSABLE, id='a-unit-fell-back'),
+        pytest.param(_record(_session(report_=report(canary=docs.CanaryState.FAILED))), CacheUse.UNUSABLE, id='canary-failed'),
+        pytest.param(_record(_session(report_=_CANARY_DUE)), CacheUse.UNUSABLE, id='canary-never-ended'),
+        pytest.param(_record(_session(), _session(report_=_CANARY_DUE)), CacheUse.UNUSABLE,
+                     id='canary-never-ended-over-used'),
+        pytest.param(_record(_session(report_=report(not_recorded={docs.NotRecordedReason.UNTRACED: 1}))),
+                     CacheUse.UNUSABLE, id='untraced'),
+        pytest.param(_record(_session(report_=report(units=(
+            unit_report(_ADDS), unit_report(_PLATE, reason=docs.DecisionReason.UNDECIDED))))),
+                     CacheUse.UNUSABLE, id='a-unit-no-call-decided'),
+        pytest.param(_record(_session(report_=report(units=(
+            unit_report(_ADDS), unit_report(_PLATE, reason=docs.DecisionReason.FLAKE_DEBT_UNREADABLE))))),
+                     CacheUse.UNUSABLE, id='the-flake-debt-could-not-be-read'),
+        pytest.param(_record(_session(report_=report(units=(
+            unit_report(_ADDS, reason=docs.DecisionReason.FAULT), unit_report(_PLATE, reason=docs.DecisionReason.RETRY))))),
+                     CacheUse.USED, id='units-run-for-other-reasons'),
+        pytest.param(_record(_session(report_=report(not_recorded={docs.NotRecordedReason.LIVE: 1}))),
+                     CacheUse.USED, id='not-recorded-otherwise'),
+        pytest.param(_record(_session()).second_ran(), CacheUse.UNUSABLE, id='second-run'),
+        pytest.param(_record(_session(), _session(SessionUse.UNREPORTED)), CacheUse.UNUSABLE, id='unusable-over-used'),
+        pytest.param(_record(_session(SessionUse.UNUSED), _session()), CacheUse.USED, id='used-over-not-asked'),
+    ])
+    def test_is_told_from_all_its_sessions_together(self, record, use):
+        assert record.cache_use is use
 
 
 class TestR1:
