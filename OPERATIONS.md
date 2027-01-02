@@ -1367,7 +1367,7 @@ named per-project error with **empty** sections (never a bundle of
 zeros), the remaining projects still print, and the exit code is 1.
 
 Prints six sections per project — landings/day, the lead-time split
-(queue wait → re-queued → verify → finalize+CAS residual, plus a
+(pick-up delay → re-queued → verify → finalize+CAS residual, plus a
 non-additive verify->land row), verify duration by runner, host occupancy, heartbeat queue depth, and the
 `merge_attempt`/`merge_finalized` outcome mixes — plus two behind flags:
 `--speculation` (depth distributions, the chain-dead void rate, and a
@@ -1444,7 +1444,10 @@ lead-time split fails to decompose for some landing, a `WARNING …
 NEGATIVE finalize+CAS residual` line names the count instead of letting
 it average away inside the residual percentile. *(e) Reading the
 lead-time split.* For every landing with an in-span dequeue, lead =
-queue wait + re-queued + verify + finalize+CAS. An internal re-queue
+pick-up delay + re-queued + verify + finalize+CAS. The pick-up delay ends
+when the merger takes the request, before any merge, host or verify;
+`scripts/merge_evidence_readout.py` prints the wait to the first verify,
+batch followers included. An internal re-queue
 (`orchestrator/src/orchestrator/merge_lane/worker.py::SpeculativeMergeWorker._requeue_request`,
 reached from the dead-verify no-progress abort among its other callers)
 emits no `merge_queued`, so it shows as a further `merge_dequeued` under
