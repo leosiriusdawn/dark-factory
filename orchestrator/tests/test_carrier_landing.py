@@ -289,6 +289,36 @@ class TestGates:
         assert closing.unclosed(TASK_ID) == [(1, 'info')]
 
 
+class TestNoSuchTask:
+    """A landing whose ``task_id`` names no task has no row to settle (task 14267)."""
+
+    @pytest.mark.defect('followup:8260:fe1c71f62d420c2f')
+    async def test_a_deploy_branch_name_settles_quietly(self, closing: _Closing) -> None:
+        sc = landing_scene(closing.tmp_path / 'repo', MERGED_LANDING_SCENE)
+        assert sc.landed_sha is not None
+        branch = 'deploy-legibility-dark_factory-20261230T044620Z'
+
+        closing.closer(_scene_git_ops(sc)).note_unawaited_landing(
+            landed(sc.landed_sha, tid=branch, branch=branch),
+        )
+
+        [(_, result)] = await closing.schedule.run_all()
+        assert result is CarrierSettled.NOT_PARKED
+        assert closing.queue.get_by_task(branch, status='pending') == []
+
+    async def test_a_numeric_id_with_no_row_settles_quietly(self, closing: _Closing) -> None:
+        sc = landing_scene(closing.tmp_path / 'repo', MERGED_LANDING_SCENE)
+        assert sc.landed_sha is not None
+
+        closing.closer(_scene_git_ops(sc)).note_unawaited_landing(
+            landed(sc.landed_sha, tid='999999'),
+        )
+
+        [(_, result)] = await closing.schedule.run_all()
+        assert result is CarrierSettled.NOT_PARKED
+        assert closing.queue.get_by_task('999999', status='pending') == []
+
+
 class TestAlreadyOnMain:
     async def test_a_patch_equivalent_landing_is_found_on_main_at_the_equivalent_commit(
         self, closing: _Closing,
