@@ -87,6 +87,21 @@ async def test_a_landing_indexes_its_rider_as_it_does_its_host(world: RiderWorld
     assert await world.stack.backend.unindexed_merged_completions(world.root) == []
 
 
+@pytest.mark.parametrize('lost', [EventType.rider_closed, EventType.task_status_changed])
+async def test_a_close_that_could_not_be_journaled_fails_neither_the_landing_nor_the_next_close(
+    world: RiderWorld, lost: EventType,
+) -> None:
+    host, first, second = await _deliverable(world, 'Tidy a', 'Tidy b')
+
+    with world.unjournaled(first, lost):
+        await world.land(host, world.commit_on_main())
+
+    assert [await world.status(task) for task in (host, first, second)] == ['done'] * 3
+    journaled = {event['task_id'] for event in await world.events(EventType.task_status_changed)}
+    assert {str(host), str(second)} <= journaled
+    assert second in {event['rider'] for event in await world.events(EventType.rider_closed)}
+
+
 async def test_row_11_a_host_found_on_main_closes_its_rider_as_merged(world: RiderWorld) -> None:
     host, rider = await _deliverable(world, 'Tidy a')
     commit = world.commit_on_main()

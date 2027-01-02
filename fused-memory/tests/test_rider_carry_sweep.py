@@ -219,6 +219,29 @@ async def test_one_host_that_fails_does_not_stop_the_others(
     assert await world.rider_of(stuck) == broken
 
 
+@pytest.mark.parametrize('lost', [EventType.rider_closed, EventType.task_status_changed])
+@pytest.mark.asyncio
+@pytest.mark.usefixtures('rider_guard')
+async def test_a_close_that_could_not_be_journaled_is_still_reported_and_the_next_one_journaled(
+    world: RiderWorld, caplog: pytest.LogCaptureFixture, lost: EventType,
+) -> None:
+    host, first, second = await world.carried('Tidy a', 'Tidy b')
+    for rider in (first, second):
+        assert await world.stamp(host, rider)
+    provenance = {'kind': 'merged', 'commit': world.commit_on_main()}
+    await _set_behind_the_interceptor(world, host, 'done', done_provenance=provenance)
+
+    with world.unjournaled(first, lost):
+        report = await _sweep(world)
+
+    assert report == _report(world, closed=[first, second])
+    assert [event['closed'] for event in await world.events(EventType.rider_reconciled)] == [[first, second]]
+    assert str(second) in {event['task_id'] for event in await world.events(EventType.task_status_changed)}
+    assert second in {event['rider'] for event in await world.events(EventType.rider_closed)}
+    assert 'no space left on device' in caplog.text
+    assert 'could not settle' not in caplog.text
+
+
 @pytest.mark.asyncio
 @pytest.mark.usefixtures('rider_guard')
 async def test_row_13r_a_sweep_after_the_landing_finds_nothing_to_do(world: RiderWorld) -> None:

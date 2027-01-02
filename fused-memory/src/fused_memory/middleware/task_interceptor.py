@@ -10,6 +10,7 @@ import uuid as uuid_mod
 from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Mapping, Sequence
 from datetime import UTC, datetime
 from enum import StrEnum
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, Protocol, TypedDict, TypeVar, runtime_checkable
 
@@ -2627,8 +2628,11 @@ class TaskInterceptor:
             result['reconciliation'] = {'status': 'async', 'task_id': task_id}
 
         # 6b. The riders this landing closed took the same transition in its write.
-        for rider in settlement.closed if settlement is not None else ():
-            await self._journal_closed_rider(rider, host_id=task_id, project_root=project_root, agent_id=_journal_agent_id)
+        if settlement is not None:
+            await rider_carry.journal_closed_riders(
+                int(task_id), settlement,
+                partial(self._journal_closed_rider, project_root=project_root, agent_id=_journal_agent_id),
+            )
 
         # 7. Decision 14 across projects, last: it waits on each cited project's write lock, and
         # the transition's own event and reconciliation must not wait with it. A status write
@@ -2668,14 +2672,14 @@ class TaskInterceptor:
         return True
 
     async def _journal_closed_rider(
-        self, rider: rider_carry.ClosedRider, *, host_id: str, project_root: str, agent_id: str | None,
+        self, host_id: int, rider: rider_carry.ClosedRider, *, project_root: str, agent_id: str | None,
     ) -> None:
         """Journal and index a rider's done, which landed in its host's write, as a set_task_status of its own would be."""
         task_id, status = str(rider.rider_id), TaskStatus.DONE.value
         provenance = dict(rider.provenance)
         await self._log_write_op_row(
             'set_task_status', project_root,
-            {'task_id': task_id, 'status': status, 'done_provenance': provenance, 'rider_of': host_id},
+            {'task_id': task_id, 'status': status, 'done_provenance': provenance, 'rider_of': str(host_id)},
             agent_id=agent_id,
         )
         await self._journal(self._make_event(EventType.task_status_changed, project_root, {
@@ -2872,18 +2876,14 @@ class TaskInterceptor:
 
     async def reconcile_carries(self, project_root: str) -> rider_carry.ReconcileReport:
         """One pass of the carry sweep over *project_root*; see ``rider_carry.reconcile_carries``."""
-
-        async def journal_closed(host_id: int, rider: rider_carry.ClosedRider) -> None:
-            await self._journal_closed_rider(
-                rider, host_id=str(host_id), project_root=project_root, agent_id='rider-carry-sweep',
-            )
-
         return await rider_carry.reconcile_carries(
             await self._ensure_taskmaster(),
             write_lock=self._write_lock(resolve_project_id(project_root)),
             project_root=project_root,
             emit=self.hold_emit(project_root),
-            journal_closed=journal_closed,
+            journal_closed=partial(
+                self._journal_closed_rider, project_root=project_root, agent_id='rider-carry-sweep',
+            ),
             now=datetime.now(UTC),
         )
 

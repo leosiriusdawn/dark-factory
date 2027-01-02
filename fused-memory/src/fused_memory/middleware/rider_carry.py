@@ -103,9 +103,11 @@ __all__ = [
     'FlipHost',
     'HostSettlement',
     'HostTransition',
+    'JournalClosed',
     'ReconcileReport',
     'apply_rider_verdicts',
     'close_or_release_riders_for',
+    'journal_closed_riders',
     'reconcile_carries',
     'release_rider',
     'rider_promotion_guard',
@@ -361,6 +363,9 @@ class HostSettlement:
 FlipHost = Callable[[Sequence[RowPatch]], Awaitable[Mapping[str, Any]]]
 """Performs the host's own write with the given patches in its write unit, and answers as that write does."""
 
+JournalClosed = Callable[[int, ClosedRider], Awaitable[None]]
+"""Records the closing of a rider of the given host, as a status write of its own would have been recorded."""
+
 
 @dataclass(frozen=True)
 class _Ending:
@@ -432,7 +437,10 @@ async def _settle(
     flip_host: FlipHost,
     emit: HoldEmit,
 ) -> HostSettlement:
-    """End the *judged* carries among the host's *riders* through *flip_host*, then journal what landed."""
+    """End the *judged* carries among the host's *riders* through *flip_host*, then journal what landed.
+
+    What landed is the answer whether or not it could be journaled.
+    """
     failures = {
         ending.rider.rider_id: f'the rider is {ending.rider.row["status"]}, not pending'
         for ending in judged if ending.reason is RiderReleaseReason.CLOSE_FAILED
@@ -441,6 +449,7 @@ async def _settle(
     result, landed = await _flip_with_endings(host_id, host, riders, judged, flip_host=flip_host, failures=failures)
     if write_failure_reason(result) is not None:
         return HostSettlement(result=result)
+    emit = _logging_failures(emit)
     for rider_id, error in failures.items():
         await emit(EventType.rider_close_failed, {'host': host_id, 'rider': rider_id, 'error': error})
     for ending in landed:
@@ -454,6 +463,27 @@ async def _settle(
         released=tuple(ending.rider.rider_id for ending in landed if ending.reason is not None),
         unblocked=tuple(ending.rider.rider_id for ending in landed if ending.unblocks(host_id)),
     )
+
+
+def _logging_failures(emit: HoldEmit) -> HoldEmit:
+    """*emit* for an event whose write has landed: a failure is logged, since raising it would deny the write."""
+
+    async def journal(event_type: EventType, payload: Mapping[str, object]) -> None:
+        try:
+            await emit(event_type, payload)
+        except Exception:
+            logger.exception('rider_carry: %s landed but was not journaled: %s', event_type.value, dict(payload))
+
+    return journal
+
+
+async def journal_closed_riders(host_id: int, settlement: HostSettlement, journal: JournalClosed) -> None:
+    """Have *journal* record every rider *settlement* closed; one it fails on is logged, and the next still recorded."""
+    for rider in settlement.closed:
+        try:
+            await journal(host_id, rider)
+        except Exception:
+            logger.exception('rider_carry: rider %s closed with host %s but was not journaled', rider.rider_id, host_id)
 
 
 async def _flip_with_endings(
@@ -507,7 +537,7 @@ async def reconcile_carries(
     write_lock: asyncio.Lock,
     project_root: str,
     emit: HoldEmit,
-    journal_closed: Callable[[int, ClosedRider], Awaitable[None]],
+    journal_closed: JournalClosed,
     now: datetime,
 ) -> ReconcileReport:
     """End every carry its host can no longer deliver, one host at a time (decision 18).
@@ -515,21 +545,20 @@ async def reconcile_carries(
     A rider whose host is finished, or gone, is settled as that host's own landing would have
     settled it. A pending rider carried longer than ``followup_packing.RIDER_RESERVE_DAYS`` by a host
     that is not at work is released. Each host is one acquisition of *write_lock*, under which its
-    row and its riders are read again, so nothing found before is acted on. A host that fails is
-    logged and the next pass tries it again. *journal_closed* is told of each closed rider and its
-    host once that lock is free; one ``rider_reconciled`` event reports the pass.
+    row and its riders are read again, so nothing found before is acted on. A host that could not be
+    settled is logged and the next pass tries it again. *journal_closed* is told of each closed rider
+    and its host once that lock is free; one ``rider_reconciled`` event reports the pass.
     """
     settled: list[HostSettlement] = []
     for host_id in await _carrying_hosts(tm, project_root):
         try:
             async with write_lock:
                 settlement = await _settle_standing_host(tm, project_root, host_id, emit=emit, now=now)
-            for rider in settlement.closed:
-                await journal_closed(host_id, rider)
         except Exception:
             logger.exception('rider_carry: the sweep could not settle the riders of host %s in %s', host_id, project_root)
             continue
         settled.append(settlement)
+        await journal_closed_riders(host_id, settlement, journal_closed)
     report = ReconcileReport(
         project_id=resolve_project_id(project_root),
         closed=tuple(rider.rider_id for settlement in settled for rider in settlement.closed),

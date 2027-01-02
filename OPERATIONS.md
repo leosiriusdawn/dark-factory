@@ -3650,6 +3650,7 @@ cancel of its own host had blocked it. A host that is `in-progress` or
 - `rider_carry_sweep_failed: project_root=` — a whole pass failed for one project.
 - `rider_carry: the sweep could not settle the riders of host` — one host failed; the next pass retries it.
 - `rider_carry: host <id> lands without one of its patches` — a close or release was refused, and the host landed anyway.
+- `rider_carry: .* but was not journaled` — a rider closed or was released, and only its event is missing. A closed rider may also lack its landed-files entry, which `fused-memory/scripts/rebuild_task_landed_files.py` adds.
 
 In the orchestrator log, `release_rider failed for`,
 `stamp_rider_deliverability failed for`, `find_tasks_by_metadata failed for` and

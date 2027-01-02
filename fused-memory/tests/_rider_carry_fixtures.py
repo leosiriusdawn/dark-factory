@@ -24,7 +24,7 @@ A module using ``world`` is ``pytest.mark.medium``: the repository is made by re
 
 ``refusing`` and ``losing`` inject a store fault on one row with a SQLite trigger opened on its own
 connection: ``refusing`` aborts the update, ``losing`` skips it without an error, so only a
-read-back can tell.
+read-back can tell. ``unjournaled`` loses one task's events of one type instead, and no row.
 """
 
 from __future__ import annotations
@@ -32,7 +32,7 @@ from __future__ import annotations
 import itertools
 import json
 from collections.abc import AsyncIterator, Iterator, Mapping, Sequence
-from contextlib import AbstractAsyncContextManager, asynccontextmanager
+from contextlib import AbstractAsyncContextManager, asynccontextmanager, contextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -58,7 +58,7 @@ from fused_memory.middleware.followup_hold import (
     unregister_promotion_guard,
 )
 from fused_memory.middleware.rider_carry import rider_promotion_guard
-from fused_memory.models.reconciliation import EventType
+from fused_memory.models.reconciliation import EventType, ReconciliationEvent
 
 HOST_TEXT = 'The host an implementer works on.'
 HOST_DETAILS = 'Host details'
@@ -215,6 +215,20 @@ class RiderWorld:
     def losing(self, task_id: int, *, status: str | None = None) -> AbstractAsyncContextManager[None]:
         """While open, the store skips every such update without an error."""
         return self._fault(task_id, status, 'SELECT RAISE(IGNORE)')
+
+    @contextmanager
+    def unjournaled(self, task_id: int, event_type: EventType) -> Iterator[None]:
+        """While open, journaling an event of *event_type* about *task_id* raises."""
+        push = self.stack.event_buffer.push
+
+        async def failing(event: ReconciliationEvent) -> None:
+            if event.type is event_type and str(task_id) in {str(event.payload.get(key)) for key in ('rider', 'task_id')}:
+                raise OSError('no space left on device')
+            await push(event)
+
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(self.stack.event_buffer, 'push', failing)
+            yield
 
     @asynccontextmanager
     async def _fault(self, task_id: int, status: str | None, body: str) -> AsyncIterator[None]:
