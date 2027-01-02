@@ -49,6 +49,7 @@ CREATE TABLE IF NOT EXISTS test_unit_hosts (
     canary_failing_since TEXT,
     unusable_streak INTEGER NOT NULL,
     canary_failed_at TEXT,
+    canary_recovered_at TEXT,
     verified_at TEXT,
     merge_verified_at TEXT,
     updated_at TEXT NOT NULL
@@ -131,26 +132,27 @@ def _class_record(row: tuple[Any, ...]) -> ClassRecord:
 def write_host_record(conn: sqlite3.Connection, record: HostRecord, now: datetime) -> None:
     conn.execute(
         'INSERT OR REPLACE INTO test_unit_hosts (host, canary_passed_at, canary_failing_since, unusable_streak, '
-        'canary_failed_at, verified_at, merge_verified_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+        'canary_failed_at, canary_recovered_at, verified_at, merge_verified_at, updated_at) '
+        'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
         (
             record.host, iso_or_none(record.canary_passed_at), iso_or_none(record.canary_failing_since),
-            record.unusable_streak, iso_or_none(record.canary_failed_at), iso_or_none(record.verified_at),
-            iso_or_none(record.merge_verified_at), now.isoformat(),
+            record.unusable_streak, iso_or_none(record.canary_failed_at), iso_or_none(record.canary_recovered_at),
+            iso_or_none(record.verified_at), iso_or_none(record.merge_verified_at), now.isoformat(),
         ),
     )
 
 
 def host_records(conn: sqlite3.Connection) -> tuple[HostRecord, ...]:
     rows = conn.execute(
-        'SELECT host, canary_passed_at, canary_failing_since, unusable_streak, canary_failed_at, verified_at, '
-        'merge_verified_at FROM test_unit_hosts ORDER BY host',
+        'SELECT host, canary_passed_at, canary_failing_since, unusable_streak, canary_failed_at, '
+        'canary_recovered_at, verified_at, merge_verified_at FROM test_unit_hosts ORDER BY host',
     )
     return tuple(
         HostRecord(
             host, datetime_or_none(passed), datetime_or_none(failing), streak, datetime_or_none(failed),
-            datetime_or_none(verified), datetime_or_none(merge_verified),
+            datetime_or_none(recovered), datetime_or_none(verified), datetime_or_none(merge_verified),
         )
-        for host, passed, failing, streak, failed, verified, merge_verified in rows
+        for host, passed, failing, streak, failed, recovered, verified, merge_verified in rows
     )
 
 

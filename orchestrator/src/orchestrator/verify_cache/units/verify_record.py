@@ -152,11 +152,13 @@ class LegSession:
     def cache_use(self) -> CacheUse:
         """Whether this session used the cache. Its report notwithstanding, it could not when its canary
         failed, when no call of it ended its canary (then no conf was written, so nothing was decided,
-        traced or recorded), or when it ran a unit without a tracer."""
+        traced or recorded), when it ran a unit no call had decided (its `open` or the unit's `decide`
+        failed or was given up on), or when it ran one without a tracer."""
         if self.report is not None:
             never_ended = self.report.canary is CanaryState.DUE
             untraced = self.report.not_recorded.get(NotRecordedReason.UNTRACED, 0)
-            return CacheUse.UNUSABLE if self.canary_failed or never_ended or untraced else CacheUse.USED
+            could_not = self.canary_failed or never_ended or self.report.undecided_units or untraced
+            return CacheUse.UNUSABLE if could_not else CacheUse.USED
         unusable = (
             self.use is SessionUse.UNREPORTED
             or self.use is SessionUse.UNUSED and bool(self.faults)
@@ -240,6 +242,11 @@ class TestUnitsRecord:
         if self.second_run or CacheUse.UNUSABLE in uses:
             return CacheUse.UNUSABLE
         return CacheUse.USED if CacheUse.USED in uses else CacheUse.NOT_ASKED
+
+    @property
+    def canary_failed(self) -> bool:
+        """Whether the canary of any session failed."""
+        return any(session.canary_failed for session in self.sessions)
 
     @property
     def canary_passes(self) -> tuple[datetime, ...]:

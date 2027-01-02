@@ -298,8 +298,8 @@ it started.
   leaves no mark or falls together with a test that failed and passed on retry. It cannot cost a wrong green one.
   A session the project never used needs no report; one whose directory cannot be read back counts as used. The
   event always says which of *off*, *unused*, *reported*, *unreported* or *void* each session was, with the
-  reason. Three verifies in a row on one host that could not use the cache, a tracer that cannot start included,
-  raise one level-1 escalation.
+  reason. Three verifies in a row on one host that could not use the cache, a tracer that cannot start and a
+  session with a unit no call decided included, raise one level-1 escalation.
 - **R2 A replay cites** the recording and the event that ran it, for units of programs left out too. The
   dispatcher backs every citation against its registry before the verdict is used, as I9 does today; a recording
   evicted meanwhile backs nothing.
@@ -351,7 +351,7 @@ with one batched read (I7).
 | `open` for reify's full debug pass, 837 programs and 36,789 tests | 21 to 83 s of wall time with no recordings, and 64 to 65 s when every test has one that holds, which writes three files a test instead of one (same day and host, load 50 to 130, the programs' contents in the page cache) |
 | Log mode | the tracing cost on every verify, with no saving, until the class turns on |
 | The spot check | about 2% of what is saved |
-| The canary | 3.2 to 4.0 s of wall time and 3.0 to 3.5 s of CPU, once a day per host and in every session while it fails (five runs, 2027-01-01, workstation with 32 threads, load 57 to 61). On the same host at load 204 to 249 one start of Python took 11 s, and a canary starts three. It runs inside the session's first call, so that call takes this much longer |
+| The canary | 3.2 to 4.0 s of wall time and 3.0 to 3.5 s of CPU, once a day per host and in every session while it fails (on the day it is due, in every session prepared before the first pass is admitted, so several legs or verifies in flight each run one; five runs, 2027-01-01, workstation with 32 threads, load 57 to 61). On the same host at load 204 to 249 one start of Python took 11 s, and a canary starts three. It runs inside the session's first call, so that call takes this much longer |
 | The later runs | up to ten minutes per verify command, spent only when a test that should have replayed has failed |
 
 - **Before any verify is traced:** leaf P builds a harness that runs a class traced with production options and
@@ -465,10 +465,11 @@ that ends with its canary still due could not use the cache: it says so among it
 R1's three in a row, so a host on which the project always gives up before the canary ends is reported.
 
 The dispatcher learns of a failure from a report, while other sessions of that host run. It dates a failure when
-it admits the report, and a pass when the session started. A session counts only if its host is not failing and
-it started after the last failure. So no order of overlapping sessions lets one count that ran while observing
-was broken; now and then a sound session is thrown away. What such a session found is not filed either: where
-observing is broken, a divergence says nothing about the test.
+it admits the report, and a pass when the session started. Once a host has failed, a session counts only if it
+started no earlier than the first session that passed the canary after that failure. Starting after the failure is
+not enough: whether the canary is due is decided once per verify, so a later command of a verify prepared before
+the failure runs none. Now and then a sound session is thrown away. What such a session found is not filed
+either: where observing is broken, a divergence says nothing about the test.
 
 This is weaker evidence than it looks. A missed input shows only when a test that would have replayed fails,
 and few fail: on verify-trial 16 Rust tests in seven days, all in task verifies. The spot check, which never

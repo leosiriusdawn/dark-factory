@@ -116,6 +116,7 @@ def test_a_client_that_cannot_be_started_fails_it(built: Built, directory: Path,
     assert ran.why is not None and str(missing) in ran.why
 
 
+@pytest.mark.timing(reason='a canary that outlives its bound is stopped: the bound is the behaviour under test')
 def test_a_client_that_does_not_come_back_is_stopped_with_its_processes(
     built: Built, directory: Path, tmp_path: Path,
 ) -> None:

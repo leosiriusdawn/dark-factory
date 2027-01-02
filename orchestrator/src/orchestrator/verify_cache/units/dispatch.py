@@ -201,12 +201,21 @@ class HandedSession:
                 faults.extend(found.faults)
             else:
                 use, report = SessionUse.VOID if found.void else SessionUse.REPORTED, found
-                if found.canary is CanaryState.DUE:
-                    faults.insert(0, _CANARY_NEVER_ENDED)
+                faults[:0] = _left_undone(found)
         return LegSession(
             self.module, self.leg, use, reason, report, journalled.failed_units, journalled.unended, timed_out,
             self.classes_on, _bounded(faults), started_at=self.started_at,
         )
+
+
+def _left_undone(report: SessionReport) -> tuple[str, ...]:
+    """What no call of the session of *report* did, though it needed doing for the cache to be used."""
+    undecided = report.undecided_units
+    return (
+        *([_CANARY_NEVER_ENDED] if report.canary is CanaryState.DUE else []),
+        *([f'no call decided {len(undecided)} of its units, {undecided[0]} the first: open or decide was not called for '
+           f'them, failed or was given up on'] if undecided else []),
+    )
 
 
 @dataclass(frozen=True)
@@ -560,13 +569,11 @@ class TestUnitsAccess:
         return record.settled(NoVerdict.UNBACKED if unbacked or doubted.rests_on_replays else None, unbacked)
 
     async def _host_of(self, record: TestUnitsRecord) -> HostRecord | None:
-        """The row of *record*'s host as its admission will leave it, if one of its own canaries failed."""
+        """The row of *record*'s host as what its own canaries found will leave it once admitted."""
         if record.host is None:
             return None
         host = await self.store.host_record(record.host)
-        if not any(session.canary_failed for session in record.sessions):
-            return host
-        return state.canary_failed(host or HostRecord(record.host), self.clock()).record
+        return state.canaries_noted(host or HostRecord(record.host), record, self.clock()).record
 
     async def admit(self, record: TestUnitsRecord, *, evidence_event_id: int, run_id: str) -> None:
         """Admit what *record*'s verify brought, citing verify event *evidence_event_id* of run *run_id*,

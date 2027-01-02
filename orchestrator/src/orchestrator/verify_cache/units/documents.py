@@ -995,6 +995,11 @@ class SessionReport:
         return tuple(unit.cites for unit in self.units if unit.of_no_use_to_begin and unit.cites is not None)
 
     @property
+    def undecided_units(self) -> tuple[str, ...]:
+        """The units that ran because no call decided them."""
+        return tuple(unit.test_unit for unit in self.units if unit.reason is DecisionReason.UNDECIDED)
+
+    @property
     def checked(self) -> int:
         """How many units' recordings held and had their first attempt checked by a real run."""
         return sum(1 for unit in self.units if unit.checked)

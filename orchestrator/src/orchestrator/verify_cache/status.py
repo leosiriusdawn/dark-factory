@@ -186,6 +186,7 @@ def _host_json(host: HostRecord) -> dict[str, Any]:
         'canary_passed_at': iso_or_none(host.canary_passed_at),
         'canary_failing_since': iso_or_none(host.canary_failing_since),
         'canary_failed_at': iso_or_none(host.canary_failed_at),
+        'canary_recovered_at': iso_or_none(host.canary_recovered_at),
         'verified_at': iso_or_none(host.verified_at),
         'merge_verified_at': iso_or_none(host.merge_verified_at),
         'unusable_streak': host.unusable_streak,

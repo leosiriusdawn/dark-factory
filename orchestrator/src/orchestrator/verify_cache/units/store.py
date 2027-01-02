@@ -864,21 +864,14 @@ def _class_record(conn: sqlite3.Connection, unit_class: TestUnitClass, now: date
 
 
 def _note_hosts(conn: sqlite3.Connection, verify: TestUnitsRecord, name: str, now: datetime) -> PrunedTestUnits | None:
-    """Writes *verify* into the record of its host *name*, its failed canaries before its passed ones;
-    what a failed one evicted, None when none failed."""
+    """Writes *verify* into the record of its host *name*; what a failed canary evicted, None when none failed."""
     host = state_rows.host_record(conn, name)
-    notices: list[state.Notice] = []
-    evicted = None
-    if any(session.canary_failed for session in verify.sessions):
-        evicted = _evict_from_host(conn, name, host.canary_passed_at)
-        failed = state.canary_failed(host, now)
-        host, notices = failed.record, [*failed.notices]
-    for started_at in verify.canary_passes:
-        host = state.canary_passed(host, started_at)
+    evicted = _evict_from_host(conn, name, host.canary_passed_at) if verify.canary_failed else None
+    noted = state.canaries_noted(host, verify, now)
     asked = state.asked_the_cache(
-        host, could_use_it=verify.cache_use is CacheUse.USED, merge=verify.role == 'merge', now=now)
+        noted.record, could_use_it=verify.cache_use is CacheUse.USED, merge=verify.role == 'merge', now=now)
     state_rows.write_host_record(conn, asked.record, now)
-    state_rows.add_notices(conn, [*notices, *asked.notices])
+    state_rows.add_notices(conn, [*noted.notices, *asked.notices])
     return evicted
 
 

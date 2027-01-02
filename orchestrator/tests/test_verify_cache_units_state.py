@@ -278,6 +278,10 @@ class TestStorms:
         assert sorted(_kinds(moved)) == [NoticeKind.STATE_CHANGED, NoticeKind.STORM]
 
 
+#: Its canary failed an hour ago, and has passed since in a session that started now.
+_RECOVERED = _host(canary_passed_at=NOW, canary_failed_at=NOW - HOUR, canary_recovered_at=NOW)
+
+
 class TestTheCanaryOfAHost:
     @pytest.mark.parametrize(('host', 'due'), [
         (None, True),
@@ -293,11 +297,30 @@ class TestTheCanaryOfAHost:
         (None, NOW, True),
         (_host(), NOW, True),
         (_host(canary_failing_since=NOW - HOUR, canary_failed_at=NOW - HOUR), NOW, False),
-        (_host(canary_failed_at=NOW - HOUR), NOW - HOUR, False),
-        (_host(canary_failed_at=NOW - HOUR), NOW - HOUR + SECOND, True),
-    ], ids=['no-row', 'never-failed', 'failing', 'started-at-the-last-failure', 'started-after-it'])
-    def test_trusts_only_a_session_that_started_after_its_last_failure(self, host, started_at, trusted):
+        (_RECOVERED, NOW - HOUR + SECOND, False),
+        (_RECOVERED, NOW, True),
+    ], ids=['no-row', 'never-failed', 'failing', 'started-before-the-pass-that-ended-the-failure', 'started-with-it'])
+    def test_trusts_only_a_session_that_started_no_earlier_than_the_pass_that_ended_its_last_failure(
+        self, host, started_at, trusted,
+    ):
         assert state.trusted(host, started_at) is trusted
+
+    def test_a_later_daily_pass_leaves_a_session_trusted_that_started_before_it(self):
+        later = state.canary_passed(_RECOVERED, NOW + DAY)
+
+        assert later.canary_passed_at == NOW + DAY
+        assert state.trusted(later, NOW)
+
+    def test_of_the_passes_since_the_failure_the_earliest_started_ends_it(self):
+        two_passes = state.canary_passed(_RECOVERED, NOW - SECOND)
+
+        assert state.trusted(two_passes, NOW - SECOND) and not state.trusted(two_passes, NOW - 2 * SECOND)
+
+    def test_a_failure_after_a_pass_ends_the_trust_of_every_session_known(self):
+        failed = state.canary_failed(_RECOVERED, NOW + HOUR).record
+
+        assert not state.trusted(failed, NOW + 2 * HOUR)
+        assert not state.trusted(state.canary_passed(failed, NOW + 3 * HOUR), NOW + 2 * HOUR)
 
 
 class TestRules:

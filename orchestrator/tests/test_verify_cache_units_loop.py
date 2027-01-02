@@ -53,6 +53,11 @@ def _recording(event_unit: str = _UNIT) -> docs.SessionReport:
 _CANARY_PASSED = report(canary=_CANARY.PASSED)
 _CANARY_FAILED = report(canary=_CANARY.FAILED)
 _CANARY_DUE = report(canary=_CANARY.DUE)
+_NO_CALL_DECIDED = report(units=(unit_report(_UNIT, reason=docs.DecisionReason.UNDECIDED),))
+
+
+def _replaying(cites: docs.Citation, *, canary: docs.CanaryState = _CANARY.NOT_DUE) -> docs.SessionReport:
+    return report(units=(unit_report(_UNIT, decision=docs.TestUnitDecision.REPLAY, cites=cites),), canary=canary)
 
 
 class _Dispatcher:
@@ -75,26 +80,32 @@ class _Dispatcher:
 
     async def verify(
         self, *reports: docs.SessionReport, role: VerifyRole = 'merge', config: VerifyCacheConfig = _AUTO,
+        before_its_last: Callable[[], Awaitable[object]] | None = None,
         before_it_ends: Callable[[], Awaitable[object]] | None = None,
     ) -> TestUnitsRecord:
         """A green *role* verify with one test command for each of *reports*, which it left; its settled
-        record, once admitted. *before_it_ends* runs while its commands do."""
-        settled = await self.ended(*reports, role=role, config=config, before_it_ends=before_it_ends)
+        record, once admitted. *before_its_last* runs a minute before its last command starts, and
+        *before_it_ends* while all its commands do."""
+        settled = await self.ended(
+            *reports, role=role, config=config, before_its_last=before_its_last, before_it_ends=before_it_ends)
         await self.admit(settled)
         return settled
 
     async def ended(
         self, *reports: docs.SessionReport, role: VerifyRole = 'merge', config: VerifyCacheConfig = _AUTO,
+        before_its_last: Callable[[], Awaitable[object]] | None = None,
         before_it_ends: Callable[[], Awaitable[object]] | None = None,
     ) -> TestUnitsRecord:
         """As verify, its record settled and not admitted."""
         self.now += _MINUTE
         async with self._prepared(config, role) as sessions, AsyncExitStack() as commands:
-            handed = [
-                await commands.enter_async_context(sessions.session(
-                    f'module-{number}', Leg.TEST, leg_env={}, first_of_leg=True, timeout=None))
-                for number, _ in enumerate(reports)
-            ]
+            handed = []
+            for number, _ in enumerate(reports, start=1):
+                if number == len(reports) and before_its_last is not None:
+                    await before_its_last()
+                    self.now += _MINUTE
+                handed.append(await commands.enter_async_context(sessions.session(
+                    f'module-{number}', Leg.TEST, leg_env={}, first_of_leg=True, timeout=None)))
             if before_it_ends is not None:
                 await before_it_ends()
             self.now += _MINUTE
@@ -232,8 +243,7 @@ class TestAFailedCanary:
     @pytest.mark.parametrize('failed_in', ['another verify', 'another leg of it'])
     async def test_a_pass_resting_on_a_replay_of_the_other_session_is_unbacked(self, dispatcher, failed_in):
         [other_hosts] = await dispatcher.store.record_runs([run()], host='ws-1', evidence_event_id=1, run_id='r')
-        replay = report(units=(
-            unit_report(_UNIT, decision=docs.TestUnitDecision.REPLAY, cites=other_hosts.citation),))
+        replay = _replaying(other_hosts.citation)
 
         if failed_in == 'another verify':
             settled = await dispatcher.ended(replay, before_it_ends=lambda: dispatcher.verify(_CANARY_FAILED))
@@ -242,8 +252,43 @@ class TestAFailedCanary:
 
         assert (settled.no_verdict, settled.unbacked) == (NoVerdict.UNBACKED, (other_hosts.citation,))
 
+    @pytest.mark.defect('review:15453:4c8eb1d92b66')
     @pytest.mark.asyncio
-    async def test_after_a_pass_only_a_session_that_started_since_the_failure_is_admitted(self, dispatcher):
+    async def test_a_command_started_between_the_failure_and_the_pass_brings_nothing(self, dispatcher):
+        await dispatcher.verify(_CANARY_PASSED)
+
+        await dispatcher.verify(
+            report(), _recording(), before_its_last=lambda: dispatcher.verify(_CANARY_FAILED),
+            before_it_ends=lambda: dispatcher.verify(_CANARY_PASSED))
+
+        assert (await dispatcher.host()).canary_failing_since is None
+        assert (await dispatcher.store.snapshot()).runs == ()
+
+    @pytest.mark.defect('review:15453:4c8eb1d92b66')
+    @pytest.mark.asyncio
+    async def test_a_pass_resting_on_a_replay_of_such_a_command_is_unbacked(self, dispatcher):
+        [other_hosts] = await dispatcher.store.record_runs([run()], host='ws-1', evidence_event_id=1, run_id='r')
+        await dispatcher.verify(_CANARY_PASSED)
+
+        settled = await dispatcher.ended(
+            report(), _replaying(other_hosts.citation), before_its_last=lambda: dispatcher.verify(_CANARY_FAILED),
+            before_it_ends=lambda: dispatcher.verify(_CANARY_PASSED))
+
+        assert (settled.no_verdict, settled.unbacked) == (NoVerdict.UNBACKED, (other_hosts.citation,))
+
+    @pytest.mark.asyncio
+    async def test_the_sessions_that_passed_it_since_the_failure_are_believed_whichever_ends_first(self, dispatcher):
+        [other_hosts] = await dispatcher.store.record_runs([run()], host='ws-1', evidence_event_id=1, run_id='r')
+        await dispatcher.verify(_CANARY_FAILED)
+
+        settled = await dispatcher.ended(
+            _replaying(other_hosts.citation, canary=_CANARY.PASSED),
+            before_it_ends=lambda: dispatcher.verify(_CANARY_PASSED))
+
+        assert settled.no_verdict is None
+
+    @pytest.mark.asyncio
+    async def test_after_a_pass_only_a_session_that_started_since_it_is_admitted(self, dispatcher):
         async def fail_and_pass() -> None:
             await dispatcher.verify(_CANARY_FAILED)
             await dispatcher.verify(_CANARY_PASSED)
@@ -334,6 +379,16 @@ class TestAVerifyWithoutTheCache:
     async def test_whose_canary_no_call_ended_adds_to_the_streak_told_once(self, dispatcher):
         for _ in range(4):
             await dispatcher.verify(_CANARY_DUE)
+
+        told = [pending.notice.kind for pending in await dispatcher.store.pending_notices()]
+        assert told == [state.NoticeKind.CACHE_UNUSABLE]
+        assert (await dispatcher.host()).unusable_streak == 4
+
+    @pytest.mark.defect('review:15453:a4109290f6f1')
+    @pytest.mark.asyncio
+    async def test_whose_units_no_call_decided_adds_to_the_streak_told_once(self, dispatcher):
+        for _ in range(4):
+            await dispatcher.verify(_NO_CALL_DECIDED)
 
         told = [pending.notice.kind for pending in await dispatcher.store.pending_notices()]
         assert told == [state.NoticeKind.CACHE_UNUSABLE]

@@ -149,22 +149,27 @@ class ClassRecord:
 
 @dataclass(frozen=True)
 class HostRecord:
-    """The loop's record of one host: when its canary last passed, since when it fails and when it
-    last failed, how many verifies in a row could not use the cache (R1), and when it last ran a
-    verify that asked something of the cache, and a merge verify that did."""
+    """The loop's record of one host: when its canary last passed, since when it fails, when it last
+    failed and the start of the first session that passed it since, how many verifies in a row could
+    not use the cache (R1), and when it last ran a verify that asked something of the cache, and a
+    merge verify that did."""
 
     host: str
     canary_passed_at: datetime | None = None
     canary_failing_since: datetime | None = None
     unusable_streak: int = 0
     canary_failed_at: datetime | None = None
+    canary_recovered_at: datetime | None = None
     verified_at: datetime | None = None
     merge_verified_at: datetime | None = None
 
     def __post_init__(self) -> None:
         if not self.host:
             raise ValueError('host_record.host is empty')
-        for name in ('canary_passed_at', 'canary_failing_since', 'canary_failed_at', 'verified_at', 'merge_verified_at'):
+        for name in (
+            'canary_passed_at', 'canary_failing_since', 'canary_failed_at', 'canary_recovered_at', 'verified_at',
+            'merge_verified_at',
+        ):
             require_aware(f'host_record.{name}', getattr(self, name))
         if self.unusable_streak < 0:
             raise ValueError(f'host_record.unusable_streak must be >= 0, got {self.unusable_streak}')
@@ -504,13 +509,14 @@ def canary_due(host: HostRecord | None, now: datetime) -> bool:
 
 
 def trusted(host: HostRecord | None, started_at: datetime) -> bool:
-    """Whether what a session of *host* handed over at *started_at* brought may be believed: its host is
-    not failing its canary, and the session started after the last failure known of. A failure is
-    dated when its report was admitted, and a pass when its session started, so no order of
-    overlapping sessions lets one through that ran while observing was broken."""
-    if host is None:
+    """Whether what a session of *host* handed over at *started_at* brought may be believed: its host
+    never failed its canary, or the session started no earlier than the first that passed it since
+    the last failure. One that started between the two may not: whether its canary is due was decided
+    when its verify was prepared, so it need not have run one. A failure is dated when its report was
+    admitted, and a pass when its session started."""
+    if host is None or host.canary_failed_at is None:
         return True
-    return host.canary_failing_since is None and (host.canary_failed_at is None or started_at > host.canary_failed_at)
+    return host.canary_recovered_at is not None and started_at >= host.canary_recovered_at
 
 
 def believed(verify: TestUnitsRecord, host: HostRecord | None) -> TestUnitsRecord:
@@ -528,7 +534,7 @@ def canary_failed(host: HostRecord, now: datetime) -> HostMoved:
     CANARY_FAILS_FOR."""
     since = host.canary_failing_since or now
     told_already = host.canary_failing_since is not None and (host.canary_failed_at or since) - since >= CANARY_FAILS_FOR
-    failed = dataclasses.replace(host, canary_failing_since=since, canary_failed_at=now)
+    failed = dataclasses.replace(host, canary_failing_since=since, canary_failed_at=now, canary_recovered_at=None)
     if told_already or now - since < CANARY_FAILS_FOR:
         return HostMoved(failed)
     return HostMoved(failed, (Notice(
@@ -545,7 +551,19 @@ def canary_passed(host: HostRecord, started_at: datetime) -> HostRecord:
     if host.canary_failed_at is not None and started_at <= host.canary_failed_at:
         return host
     passed_at = started_at if host.canary_passed_at is None else max(started_at, host.canary_passed_at)
-    return dataclasses.replace(host, canary_passed_at=passed_at, canary_failing_since=None)
+    passed = dataclasses.replace(host, canary_passed_at=passed_at, canary_failing_since=None)
+    if host.canary_failed_at is None:
+        return passed
+    return dataclasses.replace(passed, canary_recovered_at=min(started_at, host.canary_recovered_at or started_at))
+
+
+def canaries_noted(host: HostRecord, verify: TestUnitsRecord, now: datetime) -> HostMoved:
+    """*host* after what the canaries of *verify*'s sessions found, its failed ones before its passed ones."""
+    moved = canary_failed(host, now) if verify.canary_failed else HostMoved(host)
+    record = moved.record
+    for started_at in verify.canary_passes:
+        record = canary_passed(record, started_at)
+    return HostMoved(record, moved.notices)
 
 
 def asked_the_cache(host: HostRecord, *, could_use_it: bool, merge: bool, now: datetime) -> HostMoved:

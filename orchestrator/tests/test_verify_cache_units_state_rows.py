@@ -94,8 +94,8 @@ class TestLoopRecords:
     async def test_a_host_record_written_is_read_by_a_fresh_store(self, db_path):
         record = state.HostRecord(
             'runner-1', canary_passed_at=NOW - timedelta(days=2), canary_failing_since=NOW - timedelta(days=1),
-            unusable_streak=2, canary_failed_at=NOW, verified_at=NOW - timedelta(hours=2),
-            merge_verified_at=NOW - timedelta(hours=3),
+            unusable_streak=2, canary_failed_at=NOW, canary_recovered_at=NOW - timedelta(hours=1),
+            verified_at=NOW - timedelta(hours=2), merge_verified_at=NOW - timedelta(hours=3),
         )
         await _store(db_path).write_host_record(record)
 
