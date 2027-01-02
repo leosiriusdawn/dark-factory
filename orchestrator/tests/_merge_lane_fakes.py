@@ -404,8 +404,10 @@ class FakeVerifier:
 
     * ``check_post_merge_equivalence`` and ``check_post_merge_pyright`` ARE
       injected: ``orchestrator/src/orchestrator/merge_lane/gates.py::_finalize_advanced_merge``
-      asks the lane's verifier for both on every landing, leaving out the type
-      check only where the landing's own verify already covered it.
+      asks the lane's verifier for the equivalence check on every landing, then
+      for the type check unless the equivalence check blocked the landing or a
+      passed verify already covers it
+      (``orchestrator/src/orchestrator/merge_lane/typecheck_coverage.py::post_landing_typecheck``).
       This fake answers clean unless scripted, so a clean outcome alone does
       not show a check was asked for: assert on its record. A test that needs
       the real checks replaces single legs of ``PRODUCTION_VERIFIER`` instead.
