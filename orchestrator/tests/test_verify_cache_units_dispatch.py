@@ -580,6 +580,27 @@ class TestHowALegCommandsSessionEnded:
         assert 'the policy is refused' in warning and 'prepare failed' in warning
 
     @pytest.mark.asyncio
+    async def test_a_canary_no_call_of_it_ended_is_its_one_fault_and_logged(self, tmp_path, caplog):
+        canary_due = report(canary=docs.CanaryState.DUE)
+
+        with caplog.at_level(logging.WARNING, logger=dispatch.__name__):
+            outcome, _ = await _outcome(units_access(tmp_path), lambda d: leave(d, first_use(), report=canary_due))
+
+        assert (outcome.use, outcome.report) == (SessionUse.REPORTED, canary_due)
+        [fault] = outcome.faults
+        assert 'canary' in fault
+        [warning] = caplog.messages
+        assert fault in warning
+
+    @pytest.mark.parametrize('canary', [docs.CanaryState.NOT_DUE, docs.CanaryState.PASSED])
+    @pytest.mark.asyncio
+    async def test_a_canary_not_due_or_passed_is_no_fault(self, tmp_path, canary):
+        outcome, _ = await _outcome(
+            units_access(tmp_path), lambda d: leave(d, first_use(), report=report(canary=canary)))
+
+        assert (outcome.use, outcome.faults) == (SessionUse.REPORTED, ())
+
+    @pytest.mark.asyncio
     async def test_a_journal_line_that_cannot_be_read_is_a_fault(self, tmp_path):
         def torn(directory: Path) -> None:
             leave(directory, first_use(), report=_CLEAN)
