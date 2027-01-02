@@ -3,6 +3,7 @@ plans/verify-result-cache-prd-a8-recorded-runs.md A8.5 "A class must pay for its
 
 from __future__ import annotations
 
+import dataclasses
 from collections.abc import Iterable, Mapping
 from datetime import UTC, datetime, time, timedelta
 from pathlib import Path
@@ -160,6 +161,16 @@ class TestWhatAVerifySpentOnAClass:
 
         assert economics.spent(verify, RUST) == Spent(0.0, 0.0, tracer_cpu_unknown=1)
         assert economics.spent(verify, INFRA) == Spent(0.0, 0.0, tracer_cpu_unknown=0)
+
+    def test_nor_has_one_of_a_class_the_offline_lane_records_which_hides_none_of_another(self):
+        scripts = [unit_report(f'scripts/{number}.sh', unit_class=INFRA, tracer_cpu_seconds=None) for number in range(3)]
+        rust = [unit_report(unit, tracer_cpu_seconds=None) for unit in (_UNIT, _OTHER)]
+        verify = dataclasses.replace(
+            _verify(report(units=(*scripts, *rust), not_recorded={docs.NotRecordedReason.OFFLINE: 3})),
+            unobserved=frozenset({INFRA}))
+
+        assert economics.spent(verify, INFRA) == Spent(0.0, 0.0, tracer_cpu_unknown=0)
+        assert economics.spent(verify, RUST) == Spent(0.0, 0.0, tracer_cpu_unknown=2)
 
     def test_is_nothing_when_no_report_names_a_unit_of_it(self):
         assert economics.spent(_verify(report(units=(unit_report(_UNIT),))), GUI) is None

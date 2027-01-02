@@ -270,6 +270,19 @@ class TestEachLegCommandOfAnAllowedVerify:
         assert exports[docs.ON_VARIABLE] == 'infra'
 
     @pytest.mark.asyncio
+    async def test_the_classes_the_offline_lane_records_are_unobserved_when_allowed(self, tmp_path):
+        access = units_access(tmp_path)
+        await access.store.write_class_record(class_record(INFRA, docs.ClassState.ON))
+        both = VerifyCacheConfig(units_rust=TestUnitSwitch.AUTO, units_infra=TestUnitSwitch.AUTO)
+        offline = both.model_copy(update={'units_offline_recording': (INFRA, docs.TestUnitClass.GUI)})
+
+        listed, unlisted = await _session(access, offline), await _session(access, both)
+
+        assert listed.unobserved_classes == {INFRA}
+        assert unlisted.unobserved_classes == frozenset()
+        assert listed.classes == unlisted.classes == {RUST: docs.ClassState.LOG, INFRA: docs.ClassState.ON}
+
+    @pytest.mark.asyncio
     async def test_a_retry_verify_hands_every_leg_command_a_retry_session(self, tmp_path):
         access = units_access(tmp_path)
 
@@ -909,6 +922,18 @@ class TestTheRecordOfAVerifysSessions:
 
         assert (record.role, record.host) == (again.role, again.host) == ('task', 'ws-1')
         assert [session.started_at for session in record.sessions] == [None]
+
+    @pytest.mark.asyncio
+    async def test_carries_the_classes_whose_units_ran_unobserved(self, tmp_path):
+        config = VerifyCacheConfig(
+            units_rust=TestUnitSwitch.AUTO, units_infra=TestUnitSwitch.AUTO, units_offline_recording=(INFRA,))
+
+        async with units_access(tmp_path).prepare_verify(
+            config, role='merge', worktree=_WORKTREE, dispatch_reason=None, retry=False, environ={},
+        ) as sessions:
+            record = sessions.record([])
+
+        assert (record.classes, record.unobserved) == ({RUST, INFRA}, {INFRA})
 
     def test_of_a_verify_given_no_access_names_neither(self):
         record = dispatch.VerifySessions.off_for(OffReason.NO_ACCESS, deployed=None).record([])
