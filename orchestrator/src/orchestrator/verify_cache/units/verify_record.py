@@ -14,7 +14,8 @@ with an unreported one whose class was on; or a failing verify where no unit end
 some session the dispatcher did not stop left a unit unended, or given up before it was entered. A
 pass is asked only of the sessions it rests on: one whose command's result another attempt replaced is
 superseded, and stays on the record for everything else. R2 adds a fourth: a replay whose citation the
-store does not back (the dispatcher checks it, units/dispatch.py). A verify with no verdict is run once
+store does not back (the dispatcher checks it, units/dispatch.py), the build recording of a program
+left out among them. A verify with no verdict is run once
 more with no sessions, and that run's record says so. R1 is settled on the verdict the commands gave: a
 later step that turns that red into a pass asks refuses_later_pass first.
 """
@@ -34,9 +35,9 @@ from orchestrator.deployed_sha import DeployedSha
 from orchestrator.verify_cache.modes import VerifyRole
 from orchestrator.verify_cache.units.documents import (
     CanaryState,
-    Citation,
     DecisionReason,
     NotRecordedReason,
+    ReplayCitation,
     SessionReport,
     TestUnitClass,
     TestUnitDecision,
@@ -205,7 +206,7 @@ class TestUnitsRecord:
     sessions: tuple[LegSession, ...]
     no_verdict: NoVerdict | None = None
     second_run: bool = False
-    unbacked: tuple[Citation, ...] = ()
+    unbacked: tuple[ReplayCitation, ...] = ()
     classes: frozenset[TestUnitClass] = frozenset()
     role: VerifyRole | None = None
     host: str | None = None
@@ -270,11 +271,13 @@ class TestUnitsRecord:
         )
 
     @property
-    def replay_citations(self) -> tuple[Citation, ...]:
-        """The citation of every unit decided REPLAY: what R2 backs before the verdict counts."""
-        return tuple(
-            unit.cites for report in self.reports for unit in report.units
-            if unit.decision is TestUnitDecision.REPLAY and unit.cites is not None
+    def replay_citations(self) -> tuple[ReplayCitation, ...]:
+        """The citation of every unit decided REPLAY, those of programs left out among them, and then of every
+        program left out: what R2 backs before the verdict counts."""
+        return (
+            *(unit.cites for report in self.reports for unit in report.units
+              if unit.decision is TestUnitDecision.REPLAY and unit.cites is not None),
+            *(program.cites for report in self.reports for program in report.left_out),
         )
 
     @property
@@ -308,7 +311,7 @@ class TestUnitsRecord:
         given that pass. None when it may, as after a second run, whose verdict rests on no session."""
         return None if self.second_run else self.no_verdict_for(True)
 
-    def settled(self, no_verdict: NoVerdict | None, unbacked: Iterable[Citation] = ()) -> TestUnitsRecord:
+    def settled(self, no_verdict: NoVerdict | None, unbacked: Iterable[ReplayCitation] = ()) -> TestUnitsRecord:
         return dataclasses.replace(self, no_verdict=no_verdict, unbacked=tuple(unbacked))
 
     def second_ran(self) -> TestUnitsRecord:
@@ -316,7 +319,8 @@ class TestUnitsRecord:
         return dataclasses.replace(self, second_run=True)
 
     def event_fields(self) -> dict[str, Any]:
-        """The ``test_unit`` field of a verify event: counts, never per-unit lists (design decision 6)."""
+        """The ``test_unit`` field of a verify event: counts, never per-unit lists, and the names of the programs
+        left out. The units of those are among the replayed."""
         reports = self.reports
         units = [unit for report in reports for unit in report.units]
         decisions = Counter(unit.decision for unit in units)
@@ -335,7 +339,8 @@ class TestUnitsRecord:
             'recordings': sum(len(report.recordings) for report in reports),
             'builds': sum(len(report.builds) for report in reports),
             'programs_built': sum(len(report.built) for report in reports),
-            'programs_left_out': sum(len(report.left_out) for report in reports),
+            'programs_left_out': sorted(program.program for report in reports for program in report.left_out),
+            'contents_checked': sum(len(report.checked_builds) for report in reports),
             'checked': sum(report.checked for report in reports),
             'divergences': dict(Counter(
                 divergence.kind.value for report in reports for divergence in report.divergences)),

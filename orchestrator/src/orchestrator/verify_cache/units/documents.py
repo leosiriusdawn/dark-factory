@@ -23,7 +23,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from enum import StrEnum
 from types import MappingProxyType
-from typing import Any, Final, TypeVar, cast
+from typing import Any, Final, TypeAlias, TypeVar, cast
 
 from orchestrator.verify_cache.instants import require_aware
 from orchestrator.verify_cache.modes import VERIFY_ROLES, TestUnitClass, VerifyRole
@@ -810,6 +810,10 @@ class BuildCitation:
     def from_wire(cls, raw: object, where: str = 'cites') -> BuildCitation:
         fields = Fields(raw, where, ('build_id', 'evidence_event_id'))
         return cls(fields.integer('build_id'), fields.integer('evidence_event_id'))
+
+
+#: What a replay cites, and R2 backs: a unit its recording, a program left out its build recording.
+ReplayCitation: TypeAlias = Citation | BuildCitation
 
 
 @dataclass(frozen=True)
