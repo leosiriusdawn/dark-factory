@@ -89,6 +89,7 @@ def test_a_settled_landing_is_forgotten_across_a_restart(path: Path, clock: Cloc
     journal.settled(LANDED)
 
     assert journal.all() == (kept,)
+    assert (journal.holds(LANDED), journal.holds(ALREADY_ON_MAIN)) == (False, True)
     assert UnsettledLandings(path, now=clock).all() == (kept,)
 
 

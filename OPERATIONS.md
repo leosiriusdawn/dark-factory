@@ -3409,6 +3409,9 @@ The `carrier-landing-retry` service settles whatever is still there every
 7.5 minutes (`carrier_landing.py::RETRY_INTERVAL_SECS`), and a restarted
 orchestrator does so at startup. So a carrier that landed during a fused-memory
 outage is marked done within minutes of its end, with nothing for you to do.
+A done-write can also be applied while its reply is lost. The next pass then
+finds the task already `done` by that landing, repeats the same write, and so
+still releases `merge_carrier_hold` and consumes the landed-outbox row.
 
 A landing still unsettled after 30 minutes (`carrier_landing.py::ALARM_AFTER`)
 files one `info` L1 `merge_deferred_abandoned` record from

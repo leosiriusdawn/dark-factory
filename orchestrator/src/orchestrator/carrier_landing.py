@@ -13,7 +13,7 @@ whose task row could not be read, whose evidence git could not give or whose
 done-write was refused stays there, and is settled again every
 :data:`RETRY_INTERVAL_SECS` and at the next process's start (task 15904).
 
-The closer acts only on a task that is merge-deferred and that no workflow
+The closer closes only a task that is merge-deferred and that no workflow
 holds (``Scheduler.is_workflow_held``). That keeps it apart from three other
 done-writers: a workflow, which owns its own outcome; a train's callbacks; and
 ``recovered_merge_owner.py::RecoveredMergeOwner``, which marks only in-progress
@@ -21,6 +21,10 @@ and pending rows done. The file hold a merge submitted for the carrier takes
 (task 10214) is no workflow, so it does not stop the close; that owner ends
 the hold. Once the closer marks a task done, the abandoned merge-deferred
 sweep (``merge_deferred_recovery.py``) no longer lists it.
+
+A task already done by a landing that is still journaled is a close that
+stopped partway, such as a done-write that was applied but never answered. The
+closer repeats that write to finish it.
 """
 
 from __future__ import annotations
@@ -85,7 +89,11 @@ class CarrierSettled(enum.StrEnum):
 
     MARKED_DONE = 'marked_done'
     NOT_PARKED = 'not_parked'
-    """No merge-deferred task to settle: the row has another status, or the request's ``task_id`` names no task."""
+    """No merge-deferred task to settle: the row has another status, or the request's ``task_id`` names no task.
+
+    A row done by this landing while it was still journaled is MARKED_DONE instead
+    (:meth:`CarrierLandingCloser._finish_done`).
+    """
     WORKFLOW_HELD = 'workflow_held'
     STATUS_UNREADABLE = 'status_unreadable'
     UNATTRIBUTED = 'unattributed'
@@ -97,7 +105,7 @@ class CarrierSettled(enum.StrEnum):
     CHECKS_WITHHELD = 'checks_withheld'
     STALE_EVIDENCE = 'stale_evidence'
     WRITE_REFUSED = 'write_refused'
-    """The done-write, or a read it needed, raised; the row is as it was."""
+    """The done-write, or a read it needed, raised. The store may still have applied the write."""
 
 
 class CarrierTasks(Protocol):
@@ -138,7 +146,9 @@ class CarrierLandingCloser:
     landed carrier the closer left ``merge-deferred`` is not silent. An info
     record never pins, so the abandoned-member sweep can still recover an
     unheld carrier. One landing is settled at a time, so a fresh note and a
-    retry pass never both write the same done. The delivered-checks gate is armed while *delivered_checks* is given,
+    retry pass never both write the same done.
+
+    The delivered-checks gate is armed while *delivered_checks* is given,
     *project_root* is given and ``delivered_checks.enabled`` is true, the
     rule ``merge_lane/worker.py::reconcile_landed_row`` uses. Both
     ``enabled`` and ``check_timeout_secs`` are read at settle time from the
@@ -183,8 +193,10 @@ class CarrierLandingCloser:
 
     async def settle(self, landing: UnawaitedLanding) -> CarrierSettled:
         async with self._settling:
+            # Not held: new, or settled by another pass since the caller listed it.
+            unfinished = self.unsettled.holds(landing)
             entry = self.unsettled.note(landing)
-            settled = await self._attempt(landing)
+            settled = await self._attempt(landing, unfinished=unfinished)
             self._dispose(entry, settled)
         level = logging.INFO if settled in _QUIET else logging.WARNING
         logger.log(
@@ -193,16 +205,16 @@ class CarrierLandingCloser:
         )
         return settled
 
-    async def _attempt(self, landing: UnawaitedLanding) -> CarrierSettled:
+    async def _attempt(self, landing: UnawaitedLanding, *, unfinished: bool) -> CarrierSettled:
         try:
-            return await self._settle(landing)
+            return await self._settle(landing, unfinished=unfinished)
         except StaleEvidenceRejection as exc:
             self._record_stale(exc)
             return CarrierSettled.STALE_EVIDENCE
         except Exception:
             logger.warning(
                 'Task %s: settling the %s landing of merge request %s raised; '
-                'the task row is as it was', landing.task_id, landing.kind.value,
+                'a later pass retries it', landing.task_id, landing.kind.value,
                 landing.request_id, exc_info=True,
             )
             return CarrierSettled.WRITE_REFUSED
@@ -221,7 +233,7 @@ class CarrierLandingCloser:
             self._file_unclosed(landing, settled)
         self.unsettled.settled(landing)
 
-    async def _settle(self, landing: UnawaitedLanding) -> CarrierSettled:
+    async def _settle(self, landing: UnawaitedLanding, *, unfinished: bool) -> CarrierSettled:
         tid = landing.task_id
         if not looks_like_task_id(tid):
             return CarrierSettled.NOT_PARKED
@@ -235,10 +247,12 @@ class CarrierLandingCloser:
         if not isinstance(status, str):
             logger.warning('Task %s: its row carries no status (%r)', tid, status)
             return CarrierSettled.STATUS_UNREADABLE
-        if status != TaskStatus.MERGE_DEFERRED:
+        if status not in (TaskStatus.MERGE_DEFERRED, TaskStatus.DONE):
             return CarrierSettled.NOT_PARKED
         if self.tasks.is_workflow_held(tid):
             return CarrierSettled.WORKFLOW_HELD
+        if status == TaskStatus.DONE:
+            return await self._finish_done(landing, read.task) if unfinished else CarrierSettled.NOT_PARKED
         if landing.kind is UnawaitedLandingKind.ALREADY_ON_MAIN:
             return await self._found_on_main(landing, read.task)
         assert landing.merge_sha is not None
@@ -246,6 +260,25 @@ class CarrierLandingCloser:
             tid, kind='merged', sha=landing.merge_sha,
             note=f'carrier landing: merge request {landing.request_id} landed '
                  'with no workflow awaiting it',
+        )
+        return CarrierSettled.MARKED_DONE
+
+    async def _finish_done(
+        self, landing: UnawaitedLanding, task: Mapping[str, Any],
+    ) -> CarrierSettled:
+        """Repeat the done *landing* already has, when the row carries one.
+
+        A done-write the store applied but never answered raises before
+        ``Scheduler.mark_done`` resets the landing-scoped metadata, and a process
+        can stop before the landed row is consumed. The store takes a repeat of
+        the row's own provenance as a repair, so the repeat finishes both.
+        """
+        provenance = (task.get('metadata') or {}).get('done_provenance')
+        if not isinstance(provenance, Mapping) or not _is_done_of(landing, provenance):
+            return CarrierSettled.NOT_PARKED
+        await self.tasks.mark_done(
+            landing.task_id, kind=provenance['kind'], sha=provenance['commit'],
+            note=provenance.get('note'),
         )
         return CarrierSettled.MARKED_DONE
 
@@ -427,6 +460,14 @@ class CarrierLandingCloser:
                 'Task %s is done, but consuming its landed-outbox row raised', tid,
                 exc_info=True,
             )
+
+
+def _is_done_of(landing: UnawaitedLanding, provenance: Mapping[str, Any]) -> bool:
+    """Whether a done row's *provenance* is the one settling *landing* writes."""
+    kind, commit = provenance.get('kind'), provenance.get('commit')
+    if landing.kind is UnawaitedLandingKind.LANDED:
+        return kind == 'merged' and commit == landing.merge_sha
+    return kind == 'found_on_main' and isinstance(commit, str)
 
 
 def _reached_main(landing: UnawaitedLanding) -> str:

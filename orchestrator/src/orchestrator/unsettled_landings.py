@@ -55,6 +55,9 @@ class UnsettledLandings:
         self._keep(noted)
         return noted
 
+    def holds(self, landing: UnawaitedLanding) -> bool:
+        return self._read(landing.request_id) is not None
+
     def all(self) -> tuple[UnsettledLanding, ...]:
         return tuple(
             entry for request_id in list(self._rows)

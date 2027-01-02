@@ -43,6 +43,7 @@ from _parked_task_store import ParkedScheduler, abandoned_records, single_reques
 from _scene_git import commit, git, gitops_task_branch
 from escalation.models import Escalation
 from escalation.queue import EscalationQueue
+from shared.merge_carrier_hold import MERGE_CARRIER_HOLD_KEY
 
 from orchestrator.carrier_landing import (
     ALARM_AFTER,
@@ -97,6 +98,25 @@ class RefusingScheduler(ParkedScheduler):
         if self.refusal is not None:
             raise self.refusal
         await super().mark_done(task_id, kind=kind, sha=sha, note=note)
+
+
+class LostReplyScheduler(RefusingScheduler):
+    """Its first ``mark_done`` writes the done, then raises as if no reply came.
+
+    Like ``scheduler.py::Scheduler.mark_done``, it releases the carrier hold only
+    after a write that was answered.
+    """
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._reply_lost = False
+
+    async def mark_done(self, task_id: str, *, kind: str, sha: str, note: str | None = None) -> None:
+        await super().mark_done(task_id, kind=kind, sha=sha, note=note)
+        if not self._reply_lost:
+            self._reply_lost = True
+            raise TimeoutError('the done-write was applied, but no reply came')
+        self.task_data[task_id]['metadata'][MERGE_CARRIER_HOLD_KEY] = False
 
 
 class BlockingScheduler(RefusingScheduler):
@@ -691,6 +711,65 @@ class TestRetries:
         assert closing.schedule.scheduled == []
 
 
+class TestDoneWriteWhoseReplyWasLost:
+    """A done-write the store applied but never answered leaves the landed row and the hold to the next pass."""
+
+    @pytest.mark.parametrize(
+        ('scene', 'landing_of'),
+        [
+            (MERGED_LANDING_SCENE, _landed_in),
+            (REBASED_LANDING_SCENE, lambda sc: already_on_main()),
+        ],
+        ids=['landed', 'already_on_main'],
+    )
+    async def test_the_next_pass_finishes_the_close(
+        self, closing: _Closing, scene: GitScene[LandingFacts],
+        landing_of: Callable[[Scenario], UnawaitedLanding],
+    ) -> None:
+        sc = landing_scene(closing.tmp_path / 'repo', scene)
+        closing.sched = LostReplyScheduler()
+        await closing.park(TASK_ID, {**sc.metadata, MERGE_CARRIER_HOLD_KEY: True})
+        closer = closing.closer(_scene_git_ops(sc))
+        assert await closer.settle(landing_of(sc)) is CarrierSettled.WRITE_REFUSED
+        written = dict(closing.sched.provenance[TASK_ID])
+        assert closing.consumed == []
+
+        await closer.retry_unsettled()
+
+        assert await closing.sched.get_status(TASK_ID) == 'done'
+        assert closing.sched.provenance[TASK_ID] == written
+        assert closing.sched.task_data[TASK_ID]['metadata'][MERGE_CARRIER_HOLD_KEY] is False
+        assert closing.consumed == [TASK_ID]
+        assert closing.queue.get_by_task(TASK_ID, status='pending') == []
+        assert closing.journal().all() == ()
+
+    async def test_a_done_at_another_commit_is_left_alone(self, closing: _Closing) -> None:
+        sc = await _parked_scene(closing, MERGED_LANDING_SCENE)
+        closer = closing.closer(_scene_git_ops(sc))
+        closer.note_unawaited_landing(_landed_in(sc))
+        await closing.sched.mark_done(TASK_ID, kind='merged', sha='a' * 40)
+
+        [(_, result)] = await closing.schedule.run_all()
+
+        assert result is CarrierSettled.NOT_PARKED
+        assert closing.sched.statuses[TASK_ID] == ['merge-deferred', 'done']
+        assert closing.consumed == []
+
+    async def test_a_done_row_a_workflow_holds_is_left_to_it(self, closing: _Closing) -> None:
+        sc = await _parked_scene(closing, MERGED_LANDING_SCENE)
+        assert sc.landed_sha is not None
+        closer = closing.closer(_scene_git_ops(sc))
+        closer.note_unawaited_landing(_landed_in(sc))
+        await closing.sched.mark_done(TASK_ID, kind='merged', sha=sc.landed_sha)
+        closing.sched.held.add(TASK_ID)
+
+        [(_, result)] = await closing.schedule.run_all()
+
+        assert result is CarrierSettled.WORKFLOW_HELD
+        assert closing.sched.statuses[TASK_ID] == ['merge-deferred', 'done']
+        assert closing.consumed == []
+
+
 class TestSettledLandingsAreNotRetried:
     """Every outcome but the three an outage causes takes the landing out of the journal."""
 
@@ -734,6 +813,19 @@ class TestSettledLandingsAreNotRetried:
         result = await self._settle(closing, sc, already_on_main())
 
         assert result is CarrierSettled.LANDING_REFUTED
+        assert closing.journal().all() == ()
+
+    async def test_a_landing_nothing_attributes(self, closing: _Closing) -> None:
+        sc = landing_scene(closing.tmp_path / 'repo', UNLANDED_BRANCH_SCENE)
+        await closing.park(TASK_ID)
+        sc.repo.git('checkout', '-b', 'task/uncited')
+        sc.repo.commit('Add a file, citing no task', {'uncited.txt': 'uncited\n'})
+        sc.repo.git('checkout', 'main')
+        sc.repo.git('merge', '--ff-only', 'task/uncited')
+
+        result = await self._settle(closing, sc, already_on_main(branch='task/uncited'))
+
+        assert result is CarrierSettled.UNATTRIBUTED
         assert closing.journal().all() == ()
 
     async def test_a_done_write_refused_as_stale(self, closing: _Closing) -> None:
@@ -869,6 +961,7 @@ class TestOverdueRecord:
         [record] = closing.queue.get_by_task(TASK_ID, status='pending')
         assert record.category == 'merge_deferred_abandoned'
         assert UNCLOSED_REASONS[final] in record.detail
+        assert closing.journal().all() == ()
 
     async def test_another_roles_record_of_the_category_stays_open(self, closing: _Closing) -> None:
         sc, closer = await self._noted_in_an_outage(closing)

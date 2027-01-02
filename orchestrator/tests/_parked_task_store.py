@@ -55,10 +55,10 @@ class ParkedScheduler(FakeScheduler):
         if not history:
             return TaskAbsent()
         row = self.task_data.get(task_id) or {}
-        return TaskFound({
-            **row, 'id': task_id, 'status': history[-1],
-            'metadata': dict(row.get('metadata') or {}),
-        })
+        metadata = dict(row.get('metadata') or {})
+        if task_id in self.provenance:
+            metadata['done_provenance'] = dict(self.provenance[task_id])
+        return TaskFound({**row, 'id': task_id, 'status': history[-1], 'metadata': metadata})
 
     async def get_tasks(
         self, *, statuses: Iterable[str] | None = None, distinguish_failure: bool = False,
