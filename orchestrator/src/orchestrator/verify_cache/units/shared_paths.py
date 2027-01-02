@@ -10,8 +10,8 @@ A place is shared when another test could have written it:
 - any path under the base of the units' temporary directories, which is another unit's (a unit's
   own temporary directory is never observed).
 
-Leaf G and leaf C1 reuse is_shared for the rule that a program reading a shared place is always
-built.
+is_shared also tells begin which programs it has to build, those with a unit that read content in such a
+place, and which answers of a program it left out are asked again (leave_out.py).
 
 At close, each shared observation is asked again. For a unit that ran, an answer holds when it is
 unchanged and was last changed before the session's earlier tests could have written it: before

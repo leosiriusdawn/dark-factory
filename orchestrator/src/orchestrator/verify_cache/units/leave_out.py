@@ -7,31 +7,51 @@ program of which a build recording held when begin asked its inputs again, with 
 for a program begin left out, the recording each of its units replays. hand_on saves it under
 BEGUN_DIR, before begin answers, and journals its name. The document cites recordings by their ids, as
 a unit's decision does (decide.py), and the session's recordings hold the rest.
+
+- stays_left_out is the one rule of which programs were left out in the end. A build tool may build
+  one begin left out, and then open sees it built.
+- with_changed_answers asks the units of those again about places a verify can write: open their
+  absences, which the build may have ended, and the report everything, as for a unit that replayed.
+- compare_builds holds what open was told of each built program against its builds that had held. They
+  are those begin found to hold, since the build itself may change what open reads of its inputs.
 """
 from __future__ import annotations
 
 import json
 import secrets
-from collections.abc import Iterable
+from collections.abc import Callable, Container, Iterable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Final
 
 from shared.safe_io import atomic_write_text
 
-from orchestrator.verify_cache.units import journal
+from orchestrator.verify_cache.units import divergence, journal, shared_paths
+from orchestrator.verify_cache.units.build_recording import is_build_of
 from orchestrator.verify_cache.units.documents import (
     BuildCitation,
     Citation,
     CitedBuild,
     CitedRun,
+    Divergence,
     DocumentError,
+    ProgramEntry,
+    RecordedRun,
+    SavedProgram,
     SessionRecordings,
+    TestUnitClass,
     loaded,
 )
 from orchestrator.verify_cache.units.fields import Fields
+from orchestrator.verify_cache.units.observations import Ask
+from orchestrator.verify_cache.units.parts import ObservationKind, ObservationSet
 
 BEGUN_SCHEMA: Final = 'df.verify-begun/1'
+#: What open asks again of the units of a program left out.
+ABSENCES: Final = frozenset({ObservationKind.ABSENT})
+#: What the report does: all but their own program. Begin builds a program of which a unit read another,
+#: and for its own the build recording answers, whatever lies in target/.
+ALL_BUT_THE_PROGRAM: Final = frozenset(ObservationKind) - {ObservationKind.PROGRAM}
 
 
 @dataclass(frozen=True)
@@ -139,3 +159,95 @@ def _begun_pass(path: Path, recordings: SessionRecordings | None) -> BegunPass:
         raise DocumentError(f"begun {path}: the session's recordings, which it cites, cannot be read")
     text = path.read_bytes()
     return loaded(f'begun {path}', lambda: BegunPass.from_wire(json.loads(text), recordings))
+
+
+def begun_since_open(session_dir: Path, recordings: SessionRecordings | None) -> tuple[BegunPass, ...]:
+    """What begin handed on since the session last opened a pass: of the pass that open is called for."""
+    unopened: list[journal.Record] = []
+    for line in journal.read_lines(session_dir)[0]:
+        if isinstance(line.record, journal.Opened):
+            unopened.clear()
+        elif isinstance(line.record, journal.Begun):
+            unopened.append(line.record)
+    return begun_passes(session_dir, unopened, recordings)
+
+
+@dataclass(frozen=True)
+class LeftOut:
+    """A program that stays left out: the build recording it was left out on, the recording each of its
+    units that nothing started replays, and under which conf and for which places begin asked them."""
+
+    build: CitedBuild
+    replays: tuple[CitedRun, ...]
+    policy_key: str
+    places: shared_paths.SharedPlaces
+
+    @property
+    def program(self) -> str:
+        return self.build.build.program
+
+
+def stays_left_out(
+    begun: Iterable[BegunPass], *, built: Container[str], started: Container[str] = (),
+) -> tuple[LeftOut, ...]:
+    """Each program one of *begun* left out, unless it is among *built*, the programs an open saw, or
+    every unit of it is among *started*. So one that no open settled still counts as left out, until the
+    project has run it all: nothing else would say that its tests were not run."""
+    left: dict[str, LeftOut] = {}
+    for one in begun:
+        for program in one.programs:
+            if program.replays is None or program.program in built or program.program in left:
+                continue
+            not_started = tuple(cited for cited in program.replays if cited.run.test_unit not in started)
+            if not_started:
+                left[program.program] = LeftOut(
+                    program.held[0], not_started, one.policy_key, shared_paths.SharedPlaces(one.units_temp_base))
+    return tuple(left.values())
+
+
+def with_changed_answers(
+    left_out: Iterable[LeftOut], ask_of: Callable[[str], Ask], kinds: frozenset[ObservationKind],
+) -> tuple[RecordedRun, ...]:
+    """The recorded run of each unit of *left_out* of which an observation of *kinds* in a shared place
+    no longer answers as stored, asked through what *ask_of* gives for a conf. Each distinct set of
+    observations is judged once, since the units of one program mostly share theirs."""
+    judged: dict[tuple[str, shared_paths.SharedPlaces, ObservationSet], bool] = {}
+
+    def changed(program: LeftOut, observations: ObservationSet) -> bool:
+        asked = program.policy_key, program.places, observations
+        if asked not in judged:
+            shared = [one for one in observations if one.kind in kinds and shared_paths.is_shared(one, program.places)]
+            judged[asked] = bool(shared_paths.recheck_replayed(shared, ask_of(program.policy_key)))
+        return judged[asked]
+
+    return tuple(cited.run for program in left_out for cited in program.replays if changed(program, cited.run.observations))
+
+
+@dataclass(frozen=True)
+class Compared:
+    """The programs whose builds were compared with recordings that had held, and the wrong builds among them."""
+
+    checked: tuple[str, ...]
+    wrong: tuple[Divergence, ...]
+
+
+def compare_builds(
+    begun: Iterable[BegunPass], unit_class: TestUnitClass, built: Iterable[tuple[ProgramEntry, SavedProgram]],
+) -> Compared:
+    """Compares what came out of each build of a pass of *unit_class*, *built* giving what open was told
+    of it and what open made of that, with the recordings *begun* says held, those of this selection and
+    these facts. A program that could not be read is not compared."""
+    held: dict[str, list[CitedBuild]] = {}
+    for program in (program for one in begun for program in one.programs):
+        held.setdefault(program.program, []).extend(program.held)
+    checked: list[str] = []
+    wrong: list[Divergence] = []
+    for entry, saved in built:
+        recorded = [cited.build for cited in held.get(entry.program, ()) if is_build_of(cited.build, entry, unit_class)]
+        if not recorded or saved.outcome is None:
+            continue
+        checked.append(entry.program)
+        found = divergence.after_build(saved.outcome, None if saved.build is None else saved.build.inputs, recorded)
+        if found is not None:
+            wrong.append(found)
+    return Compared(tuple(checked), tuple(wrong))

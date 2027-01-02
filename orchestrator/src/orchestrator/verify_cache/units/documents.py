@@ -1213,6 +1213,11 @@ class SavedProgram:
     tests: tuple[str, ...]
     build: RecordedBuild | None
 
+    @property
+    def outcome(self) -> BuildOutcome | None:
+        """What came out of its build; None when it could not be read."""
+        return None if self.identity is None else BuildOutcome(self.identity, frozenset(self.tests))
+
     def to_wire(self, parts: PartsWriter) -> dict[str, Any]:
         return {
             'program': self.program, 'path': self.path, 'identity': self.identity, 'tests': list(self.tests),
