@@ -41,6 +41,7 @@ from orchestrator.agent_attempt_state import (
     AttemptRecord,
     AttemptState,
     EffectOutcome,
+    EffectReported,
     FenceReason,
     HandedToOperator,
     HoldReason,
@@ -580,6 +581,114 @@ class TestAnOperatorAsksAgain:
         ):
             assert (await _refused(recovery.recover(ref, operator='leo', reason='try'))).code is code
         assert await scene.again(running) == running
+
+
+class TestAnEffectNobodyCanSettle:
+    _UNKNOWN = EffectReported(call_id='call-1', outcome=EffectOutcome.UNKNOWN)
+
+    async def _handed_over(self, scene: RecoveryScene) -> tuple[AttemptRecord, AgentRecovery]:
+        """A stored attempt with an unknown effect, after the first pass that found it."""
+        stored = await scene.stored_after(EFFECT, self._UNKNOWN)
+        recovery = scene.recovery()
+        await recovery.reconcile()
+        return stored, recovery
+
+    async def test_goes_to_a_person_at_once_and_publishes_nothing(self, scene: RecoveryScene, ladder: Ladder) -> None:
+        stored, recovery = await self._handed_over(scene)
+        await _passes(scene, recovery, secs=2 * _HOUR, every=300)
+
+        handed = await scene.again(stored)
+        [escalation] = _about(ladder, '42')
+        assert (handed.state, handed.owner) == (S.HELD, Owner.OPERATOR)
+        hold = handed.require_hold()
+        assert (hold.cause.reason, hold.escalation_id) == (HoldReason.EFFECT_UNKNOWN, escalation.id)
+        assert 'call-1' in hold.cause.detail
+        assert 'recover with their outcomes' in hold.cause.next_action
+        assert _verdicts(scene.publisher) == []
+        assert await recovery.teardown_refusal('42') is not None
+
+    @pytest.mark.parametrize('outcome', [EffectOutcome.APPLIED, EffectOutcome.NOT_APPLIED])
+    async def test_is_settled_by_the_operators_word_and_the_result_is_published(
+        self, scene: RecoveryScene, ladder: Ladder, outcome: EffectOutcome,
+    ) -> None:
+        stored, recovery = await self._handed_over(scene)
+
+        report = await recovery.recover(
+            stored.ref, operator='leo', reason='the ticket is there', effects={'call-1': outcome})
+
+        assert (report.resolved, report.state) == (True, 'settled')
+        [effect] = (await scene.again(stored)).effects
+        assert (effect.outcome, effect.response) == (outcome, None)
+        assert _verdicts(scene.publisher) == [VERDICT]
+        assert _about(ladder, '42') == []
+
+    async def test_goes_to_a_person_again_when_they_do_not_say_what_it_did(
+        self, scene: RecoveryScene, ladder: Ladder,
+    ) -> None:
+        stored, recovery = await self._handed_over(scene)
+
+        report = await recovery.recover(stored.ref, operator='leo', reason='try it')
+        assert (report.resolved, report.state) == (False, 'held')
+        assert (await scene.again(stored)).owner is Owner.RECOVERY
+
+        await _passes(scene, recovery, secs=1.5 * _HOUR, every=300)
+        assert (await scene.again(stored)).owner is Owner.OPERATOR
+        assert _verdicts(scene.publisher) == []
+
+    @pytest.mark.parametrize('effects', [
+        {'call-1': EffectOutcome.APPLIED, 'never-begun': EffectOutcome.APPLIED},
+        {'never-begun': EffectOutcome.NOT_APPLIED},
+    ], ids=['one of two', 'alone'])
+    async def test_is_not_settled_together_with_one_nobody_began(
+        self, scene: RecoveryScene, ladder: Ladder, effects: dict[str, EffectOutcome],
+    ) -> None:
+        stored, recovery = await self._handed_over(scene)
+        before = await scene.again(stored)
+
+        refused = await _refused(recovery.recover(stored.ref, operator='leo', reason='seen', effects=effects))
+
+        assert refused.code is Refusal.MISMATCH
+        assert 'never-begun' in str(refused)
+        assert await scene.again(stored) == before
+
+    async def test_is_not_settled_twice_in_two_ways(self, scene: RecoveryScene) -> None:
+        stored = await scene.stored_after(EFFECT, APPLIED)
+        scene.publisher = None
+        recovery = scene.recovery()
+        await recovery.reconcile()
+        before = await scene.again(stored)
+
+        refused = await _refused(recovery.recover(
+            stored.ref, operator='leo', reason='seen', effects={'call-1': EffectOutcome.NOT_APPLIED}))
+
+        assert refused.code is Refusal.MISMATCH
+        assert await scene.again(stored) == before
+
+    async def test_is_not_the_operators_while_a_live_workflow_drives_the_attempt(self, scene: RecoveryScene) -> None:
+        stored = await scene.stored_after(EFFECT, self._UNKNOWN)
+        scene.live.add(stored.identity.claimant)
+
+        refused = await _refused(scene.recovery().recover(
+            stored.ref, operator='leo', reason='seen', effects={'call-1': EffectOutcome.APPLIED}))
+
+        assert refused.code is Refusal.NOT_OWNER
+        assert await scene.again(stored) == stored
+
+    async def test_needs_nobody_when_its_own_broker_still_reports_it(self, scene: RecoveryScene) -> None:
+        stored = await scene.stored_after(EFFECT)
+        recovery = scene.recovery()
+        await recovery.reconcile()
+        waiting = await scene.again(stored)
+        await scene.ledger.apply(stored.ref, APPLIED, by=Owner.WORKFLOW)
+
+        await _passes(scene, recovery, secs=scene.policy.tool_call_secs, every=30)
+
+        assert (waiting.state, waiting.owner) == (S.STAGED, Owner.RECOVERY)
+        ended = await scene.again(stored)
+        assert ended.state is S.SETTLED
+        assert [effect.response for effect in ended.effects] == [None]
+        assert isinstance(scene.escalations, RecordingEscalations)
+        assert scene.escalations.filed == []
 
 
 class TestTheProductionPublisher:

@@ -13,6 +13,7 @@ from typing import Any
 import pytest
 from _agent_attempt_fakes import (
     CHARGE,
+    EFFECT,
     PLAN,
     WallClock,
     attempt_spec,
@@ -36,15 +37,17 @@ from orchestrator.agent_attempt_state import (
     StartIntended,
     StepPublished,
 )
+from orchestrator.agent_channel import ToolAnswer, ToolService
 from orchestrator.agent_collection import CollectedAttempt
 from orchestrator.agent_execution import AttemptUnresolved
 from orchestrator.agent_host_health import HostHealth
 from orchestrator.agent_host_ssh import host_binding
 from orchestrator.agent_ledger import AgentLedger
-from orchestrator.agent_protocol import Side, TransportPolicy
+from orchestrator.agent_protocol import Side, ToolCall, TransportPolicy
 from orchestrator.agent_recovery import AgentRecovery
 from orchestrator.agent_recovery_escalations import AttemptEscalations
 from orchestrator.agent_recovery_ports import RecoveryEscalations, Ruling
+from orchestrator.agent_transport import RemoteWork
 
 __all__ = ['Ladder', 'RecordingEscalations', 'RecordingPublisher', 'RecoveryScene', 'rig', 'scene', 'worker_host']
 
@@ -208,8 +211,25 @@ class RecoveryScene:
 
     async def stored(self, **spec: Any) -> AttemptRecord:
         """An attempt whose result arrived here before its controller died."""
+        return await self._run_to_its_result(await self.rig.leased(**spec))
+
+    async def stored_after(self, *effects: AttemptEvent) -> AttemptRecord:
+        """A stored attempt whose agent made one tool call, of which its broker journaled *effects*."""
+        ledger = self.ledger
+        work = await self.rig.leased()
+
+        class Broker:
+            async def answer(self, call: ToolCall) -> ToolAnswer:
+                for effect in effects:
+                    await ledger.apply(call.request, effect, by=Owner.WORKFLOW)
+                return ToolAnswer('ok', is_error=False)
+
+        self.rig.worker.tool_calls = [(EFFECT.server, EFFECT.tool, {})]
+        return await self._run_to_its_result(work, tools=Broker())
+
+    async def _run_to_its_result(self, work: RemoteWork, *, tools: ToolService | None = None) -> AttemptRecord:
         self.rig.connections = 0
-        await self.rig.transport().run(await self.rig.leased(**spec), CREDENTIAL)
+        await self.rig.transport().run(work, CREDENTIAL, tools=tools)
         return await self.rig.record()
 
     async def again(self, record: AttemptRecord) -> AttemptRecord:
