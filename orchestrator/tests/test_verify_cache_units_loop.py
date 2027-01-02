@@ -91,7 +91,7 @@ class _Dispatcher:
         async with self._prepared(config, role) as sessions, AsyncExitStack() as commands:
             handed = [
                 await commands.enter_async_context(sessions.session(
-                    f'module-{number}', Leg.TEST, leg_env={}, first_of_leg=True, timeout=900.0))
+                    f'module-{number}', Leg.TEST, leg_env={}, first_of_leg=True, timeout=None))
                 for number, _ in enumerate(reports)
             ]
             if before_it_ends is not None:
@@ -116,7 +116,7 @@ class _Dispatcher:
         """The session.json a command starting now is handed."""
         async with (
             self._prepared(_AUTO, 'task') as sessions,
-            sessions.session('alpha', Leg.TEST, leg_env={}, first_of_leg=True, timeout=900.0) as handed,
+            sessions.session('alpha', Leg.TEST, leg_env={}, first_of_leg=True, timeout=None) as handed,
         ):
             assert isinstance(handed.session, Path)
             return docs.load_session((handed.session / 'session.json').read_bytes())
