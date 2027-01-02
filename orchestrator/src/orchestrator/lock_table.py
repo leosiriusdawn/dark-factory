@@ -25,12 +25,13 @@ from enum import Enum
 from typing import NamedTuple
 
 from shared.built_on_edge import EdgeKind
-from shared.locking import modules_conflict, normalize_lock
+from shared.locking import normalize_lock
 
 from orchestrator.attempt_register import AttemptId, AttemptRegister, AttemptState, AttemptView
 from orchestrator.config import OrchestratorConfig
 from orchestrator.id_tie_break import id_tie_break
 from orchestrator.lock_key_index import LockKeyIndex
+from orchestrator.park_stacks import ParkEntry, ParkStacks
 from orchestrator.pin_reservation import (
     Blocker,
     BlockerKind,
@@ -185,15 +186,14 @@ class ModuleLockTable:
         self._attempts: AttemptView = attempts if attempts is not None else AttemptRegister()
         self._depends_on = depends_on if depends_on is not None else _depends_on_nothing
         self._on_held_change = on_held_change if on_held_change is not None else _observe_nothing
-        # normalized_module -> LIFO stack of (owner_task_id, priority_rank).
-        # Top = last element = the ACTIVE reservation.  Preemption by an entry
-        # with a smaller _ParkKey PUSHES (shadows) the top entry instead of
-        # destroying it.  Restoration happens when the top entry is removed.
+        # Preemption by an entry with a smaller _ParkKey PUSHES (shadows) the
+        # top entry instead of destroying it.  Restoration happens when the top
+        # entry is removed.
         # INV-3: every stack is strictly ordered by _ParkKey, smallest key on
         # top (task 7799), so its depth is bounded by one entry per owner per
         # band (tier, pin, task 6040).  An owner's pin entry sits above its
         # own tier entry.
-        self._parked: dict[str, list[tuple[str, int]]] = {}
+        self._parks = ParkStacks()
         # task_id -> ISO8601 timestamp of first install_parks call for that owner
         self._park_install_at: dict[str, str] = {}
         self._config = config
@@ -208,15 +208,6 @@ class ModuleLockTable:
         )
 
     # --- Hierarchy helpers ---
-
-    @staticmethod
-    def _conflicts(a: str, b: str) -> bool:
-        """Two modules conflict if one is a prefix of the other (or exact match).
-
-        Thin delegate to ``shared.locking.modules_conflict`` so the prefix rule
-        has a single definition shared with the dashboard's holder lookup.
-        """
-        return modules_conflict(a, b)
 
     def _conflicting_holders(
         self, module: str, exclude_task: str | None = None
@@ -367,7 +358,7 @@ class ModuleLockTable:
         """``(owner, parked_key)`` for every foreign active top *task_id* cannot pass on *module*.
 
         A buried (shadowed) reservation is never consulted — only the active
-        top of each stack (INV-2).  Order is ``_parked`` iteration order.
+        top of each stack (INV-2).  Order is the order the keys were first parked.
 
         INV-8, park precedence (task 7799): a foreign conflicting top blocks a
         requester that owns parks only when that entry's :class:`_ParkKey`
@@ -386,19 +377,13 @@ class ModuleLockTable:
         held-lock limit gate.
         """
         own = self._best_park_key(task_id)
-        blocking: list[tuple[str, str]] = []
-        for parked_module, stack in self._parked.items():
-            if not stack:
-                continue
-            owner, rank = stack[-1]  # active TOP only (INV-2)
-            if owner == task_id or owner in ignore_owners:
-                continue
-            if not self._conflicts(parked_module, module):
-                continue
-            if own is not None and own < _ParkKey.of(owner, rank):
-                continue
-            blocking.append((owner, parked_module))
-        return blocking
+        return [
+            (owner, parked_module)
+            for parked_module, (owner, rank) in self._parks.conflicting_tops(module)
+            if owner != task_id
+            and owner not in ignore_owners
+            and (own is None or _ParkKey.of(owner, rank) < own)
+        ]
 
     def _iter_blocking_park_owners(
         self,
@@ -520,7 +505,7 @@ class ModuleLockTable:
         will actually test.
 
         This is C7's ``c.modules ∩ M ≠ ∅`` clause: the hierarchical
-        ``_conflicts`` rule already IS the intersection test, so an empty list
+        conflict rule already IS the intersection test, so an empty list
         means there is nothing to backfill through and admission must refuse.
 
         UNIONS every blocking owner per module, not the first one found: two
@@ -606,24 +591,9 @@ class ModuleLockTable:
             module, task_id, built_on=built_on, ignore_owners=ignore_owners
         ) is not None
 
-    def _owned_ranks(self, task_id: str) -> dict[str, int]:
-        """``{key: rank}`` for every stack holding *task_id* at ANY level, top or buried.
-
-        THE single definition of "the owner already parks this key": the
-        install idempotency skip, the completion remainder, ``has_parks`` and
-        :meth:`_best_park_key` all read it, so they cannot disagree about a
-        buried entry.  The rank is the owner's best (lowest) one on that key.
-        """
-        owned: dict[str, int] = {}
-        for module, stack in self._parked.items():
-            ranks = [rank for owner, rank in stack if owner == task_id]
-            if ranks:
-                owned[module] = min(ranks)
-        return owned
-
     def _best_park_key(self, task_id: str) -> _ParkKey | None:
         """*task_id*'s smallest :class:`_ParkKey` over every entry it holds, at any level; None without parks."""
-        owned = self._owned_ranks(task_id)
+        owned = self._parks.ranks_of(task_id)
         return _ParkKey.of(task_id, min(owned.values())) if owned else None
 
     @staticmethod
@@ -639,10 +609,10 @@ class ModuleLockTable:
     def has_parks(self, task_id: str) -> bool:
         """Return True if *task_id* owns any reservation at ANY stack level (INV-5).
 
-        A pure query over :meth:`_owned_ranks`, so an owner buried beneath a
+        A pure query over ``ParkStacks.ranks_of``, so an owner buried beneath a
         higher-priority shadow still counts as parked.
         """
-        return bool(self._owned_ranks(task_id))
+        return bool(self._parks.ranks_of(task_id))
 
     def reservation_source(
         self, owner: str, modules: Iterable[str] | None = None
@@ -657,7 +627,7 @@ class ModuleLockTable:
         parks reads FAIRNESS, so callers that ask after a removal get the
         automatic default rather than an error.
         """
-        owned = self._owned_ranks(owner)
+        owned = self._parks.ranks_of(owner)
         keys = owned.keys() if modules is None else owned.keys() & set(modules)
         if any(is_pin_rank(owned[key]) for key in keys):
             return ReservationSource.PIN
@@ -683,7 +653,7 @@ class ModuleLockTable:
         :meth:`install_parks` then stacks above it.
         """
         depth = self._config.lock_depth
-        owned = self._owned_ranks(task_id)
+        owned = self._parks.ranks_of(task_id)
         floor = park_rank(priority) if isinstance(priority, PinOrder) else None
         requested = {normalize_lock(m, depth) for m in modules}
         return sorted(
@@ -706,7 +676,7 @@ class ModuleLockTable:
         resolves either to the stack rank (task 6040).
 
         Idempotent per owner (task 5308): a key *task_id* already parks at
-        *priority* or better, at any stack level (:meth:`_owned_ranks`), is
+        *priority* or better, at any stack level (``ParkStacks.ranks_of``), is
         skipped, and so is a second input normalizing to a key this call
         already handled.  A key it parks at a LOWER priority is a rank
         upgrade: it runs the same conflict scan at the new rank and, unless
@@ -736,36 +706,20 @@ class ModuleLockTable:
         rank = park_rank(priority)
         key = _ParkKey.of(task_id, rank)
         installed: list[str] = []
-        # Accumulate shadows: victim_owner -> list of original module keys shadowed.
-        shadow_acc: dict[str, list[str]] = {}
-        # Track insertion order of shadowed owners for stable output.
-        shadow_order: list[str] = []
-        owned = self._owned_ranks(task_id)
+        # victim_owner -> original module keys shadowed, victims in first-seen order.
+        shadowed: dict[str, list[str]] = {}
         for m in modules:
             normalized = normalize_lock(m, depth)
-            if not normalized or self._covers(owned.get(normalized), rank):
+            if not normalized or self._covers(self._parks.ranks_of(task_id).get(normalized), rank):
                 continue
-            # Scan only the ACTIVE TOP of each conflicting stack (INV-2).
-            to_shadow: list[tuple[str, str]] = []  # (parked_m_key, victim_owner)
-            blocked = False
-            for parked_m, stack in list(self._parked.items()):
-                if not stack:
-                    continue
-                owner, existing_rank = stack[-1]  # active TOP (INV-2)
-                if owner == task_id:
-                    continue
-                if not self._conflicts(parked_m, normalized):
-                    continue
-                # Hierarchical conflict with a different top owner.
-                if _ParkKey.of(owner, existing_rank) > key:
-                    # The new entry outranks TOP → shadow (push), retain beneath.
-                    to_shadow.append((parked_m, owner))
-                else:
-                    # TOP outranks the new entry → block our install (INV-3).
-                    blocked = True
-                    break
-            if blocked:
-                continue
+            # Only the ACTIVE TOP of each conflicting stack counts (INV-2).
+            foreign = [
+                (parked_m, top)
+                for parked_m, top in self._parks.conflicting_tops(normalized)
+                if top.owner != task_id
+            ]
+            if any(_ParkKey.of(*top) < key for _parked_m, top in foreign):
+                continue  # A TOP outranks the new entry: it blocks our install (INV-3).
             # Record shadows — all victim parks stay under their ORIGINAL keys.
             # For exact-match conflicts (parked_m == normalized), the victim's
             # entry stays in its stack; the new entry will be pushed on top
@@ -773,29 +727,18 @@ class ModuleLockTable:
             # conflicts, the victim park is also left untouched: precedence-
             # aware blocking in _is_parked_blocks lets the preemptor acquire its own
             # module without moving victim entries (step-12 fix).
-            for parked_m, victim_owner in to_shadow:
-                if victim_owner not in shadow_acc:
-                    shadow_acc[victim_owner] = []
-                    shadow_order.append(victim_owner)
-                shadow_acc[victim_owner].append(parked_m)
+            for parked_m, victim in foreign:
+                shadowed.setdefault(victim.owner, []).append(parked_m)
 
             # Push task_id onto the top of the (possibly freshly created)
             # stack, dropping the same-band entry a rank upgrade replaces.
-            stack = [
-                (owner, entry_rank)
-                for owner, entry_rank in self._parked.get(normalized, [])
-                if owner != task_id or is_pin_rank(entry_rank) != is_pin_rank(rank)
-            ]
-            stack.append((task_id, rank))
-            self._parked[normalized] = stack
-            owned[normalized] = rank
+            kept = (
+                entry for entry in self._parks.stack(normalized)
+                if entry.owner != task_id or is_pin_rank(entry.rank) != is_pin_rank(rank)
+            )
+            self._parks.write(normalized, (*kept, ParkEntry(task_id, rank)))
             installed.append(normalized)
 
-        # Build shadowed list in first-seen victim order, original module keys sorted.
-        shadowed = [
-            (owner, sorted(shadow_acc[owner]))
-            for owner in shadow_order
-        ]
         if installed:
             # ``setdefault``, not assignment: C7's ``park_age(p)`` is the owner's
             # TOTAL wait, so a re-install must not reset the clock — a refreshed
@@ -804,7 +747,7 @@ class ModuleLockTable:
             self._park_install_at.setdefault(
                 task_id, self._wall_time_source().isoformat()
             )
-        return installed, shadowed
+        return installed, [(owner, sorted(keys)) for owner, keys in shadowed.items()]
 
     def _remove_owner(
         self, task_id: str, *, source: ReservationSource | None = None
@@ -840,44 +783,27 @@ class ModuleLockTable:
         newly-unblocked entries on every removal.  Exact-match shadows (same
         key) always produce a restore pair; hierarchical shadows do not.
         """
-        def removed(entry: tuple[str, int]) -> bool:
+        def removed(entry: ParkEntry) -> bool:
             owner, rank = entry
             return owner == task_id and (
                 source is None or ReservationSource.source_of_rank(rank) is source
             )
 
-        # Track which modules had a removed entry as their ACTIVE TOP.
-        was_top = {m for m, stack in self._parked.items() if stack and removed(stack[-1])}
-
-        # Rebuild stacks without the removed entries.
-        new_parked: dict[str, list[tuple[str, int]]] = {}
-        for m, stack in self._parked.items():
-            new_stack = [entry for entry in stack if not removed(entry)]
-            if new_stack:
-                new_parked[m] = new_stack
-        self._parked = new_parked
+        # new_top_owner -> the modules whose active top this removal exposed.
+        restored: dict[str, list[str]] = {}
+        # A copy, because each write changes the view.
+        for module in tuple(self._parks.ranks_of(task_id)):
+            stack = self._parks.stack(module)
+            kept = tuple(entry for entry in stack if not removed(entry))
+            self._parks.write(module, kept)
+            if kept and removed(stack[-1]):
+                restored.setdefault(kept[-1].owner, []).append(module)
 
         # Drop install_at only when task_id is fully gone.
         if not self.has_parks(task_id):
             self._park_install_at.pop(task_id, None)
 
-        # Identify newly-exposed tops: modules where task_id WAS the top and
-        # a lower entry is now exposed.
-        restored_acc: dict[str, list[str]] = {}  # new_top_owner -> [modules]
-        restored_order: list[str] = []
-        for m in was_top:
-            new_stack = self._parked.get(m)
-            if new_stack:  # there is a newly-exposed lower entry
-                new_top_owner, _ = new_stack[-1]
-                if new_top_owner not in restored_acc:
-                    restored_acc[new_top_owner] = []
-                    restored_order.append(new_top_owner)
-                restored_acc[new_top_owner].append(m)
-
-        return [
-            (owner, sorted(restored_acc[owner]))
-            for owner in restored_order
-        ]
+        return [(owner, sorted(modules)) for owner, modules in restored.items()]
 
     def clear_parks_for(self, task_id: str) -> list[tuple[str, list[str]]]:
         """Remove every reservation owned by *task_id* and return restored pairs.
@@ -915,7 +841,7 @@ class ModuleLockTable:
         """
         # Collect unique owners in first-seen order across all stack levels.
         seen: dict[str, bool] = {}
-        for stack in self._parked.values():
+        for _module, stack in self._parks.items():
             for owner, rank in stack:
                 if source is not None and ReservationSource.source_of_rank(rank) is not source:
                     continue
@@ -950,13 +876,13 @@ class ModuleLockTable:
 
     def _top_owner(self, module: str) -> str | None:
         """The owner of *module*'s active top entry, or None for no stack."""
-        stack = self._parked.get(module)
-        return stack[-1][0] if stack else None
+        stack = self._parks.stack(module)
+        return stack[-1].owner if stack else None
 
     def top_park_rank(self, owner: str) -> int | None:
         """The strongest rank among the stack tops *owner* holds: the rank its parks gate a requester at (only an active top blocks, INV-2); None when it tops none.  A READ."""
-        ranks = [stack[-1][1] for stack in self._parked.values() if stack and stack[-1][0] == owner]
-        return min(ranks, default=None)
+        tops = (self._parks.stack(module)[-1] for module in self._parks.ranks_of(owner))
+        return min((top.rank for top in tops if top.owner == owner), default=None)
 
     def force_clear(
         self, owner: str
@@ -974,10 +900,7 @@ class ModuleLockTable:
             restored_pairs: list of (owner, sorted_modules) for each buried
                             owner newly exposed as the active top.
         """
-        modules = sorted(
-            m for m, stack in self._parked.items()
-            if any(o == owner for o, _ in stack)
-        )
+        modules = sorted(self._parks.ranks_of(owner))
         _evicted, restored = self.prune_owners(lambda o: o == owner)
         return modules, restored
 
@@ -1042,14 +965,10 @@ class ModuleLockTable:
         ``_module_contention_counts`` and fused-memory ``get_scheduler_state``
         working without changes.
 
-        Builds a fresh dict from ``_parked`` and ``_park_install_at`` so callers
-        cannot mutate internal state.  Preferred over direct ``_parked`` access in
-        :meth:`Scheduler.get_state_snapshot`.
+        Builds a fresh dict, so callers cannot mutate internal state.
         """
         result: dict[str, dict] = {}
-        for module, stack in self._parked.items():
-            if not stack:
-                continue
+        for module, stack in self._parks.items():
             owner, _rank = stack[-1]  # active TOP only (INV-7)
             if owner not in result:
                 result[owner] = {
@@ -1082,13 +1001,10 @@ class ModuleLockTable:
         INV-3: ranks are non-increasing top-ward (``entry[i].rank >= entry[i+1].rank``),
         and equal ranks are ordered by the id tie-break of :class:`_ParkKey`.
 
-        Builds fresh dicts/lists from ``_parked`` and ``_park_install_at`` so
-        callers cannot mutate internal state.
+        Builds fresh dicts/lists, so callers cannot mutate internal state.
         """
         result: dict[str, list[dict]] = {}
-        for module, stack in self._parked.items():
-            if not stack:
-                continue
+        for module, stack in self._parks.items():
             last_index = len(stack) - 1
             entries: list[dict] = []
             for idx, (owner, rank) in enumerate(stack):
@@ -1111,7 +1027,7 @@ class ModuleLockTable:
         dicts, sorted modules.
         """
         result: dict[str, dict] = {}
-        for module, stack in self._parked.items():
+        for module, stack in self._parks.items():
             for owner, rank in stack:
                 if not is_pin_rank(rank):
                     continue

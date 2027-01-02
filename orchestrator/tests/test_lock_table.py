@@ -7,7 +7,7 @@ Tests here cover:
   - prune_owners(predicate) owner-state GC
   - the pin reservation rank band (task 6040)
 
-Existing ModuleLockTable / hierarchical locking / conflicts tests remain in
+Existing ModuleLockTable / hierarchical locking tests remain in
 test_scheduler.py alongside TestModuleLockTable / TestHierarchicalLocking.
 """
 

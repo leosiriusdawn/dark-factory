@@ -303,32 +303,6 @@ class TestFilesToModules:
         ]
 
 
-class TestConflictsMethod:
-    """Direct unit tests for the _conflicts static method."""
-
-    def test_exact_match(self):
-        assert ModuleLockTable._conflicts('a/b', 'a/b')
-
-    def test_parent_child(self):
-        assert ModuleLockTable._conflicts('a', 'a/b')
-
-    def test_child_parent(self):
-        assert ModuleLockTable._conflicts('a/b', 'a')
-
-    def test_siblings(self):
-        assert not ModuleLockTable._conflicts('a/b', 'a/c')
-
-    def test_prefix_string_not_hierarchy(self):
-        """'ab' is not a parent of 'abc'."""
-        assert not ModuleLockTable._conflicts('ab', 'abc')
-
-    def test_deep_hierarchy(self):
-        assert ModuleLockTable._conflicts('a/b/c', 'a/b/c/d/e')
-
-    def test_completely_unrelated(self):
-        assert not ModuleLockTable._conflicts('foo', 'bar')
-
-
 class TestModuleLockWithModuleConfig:
     """Test that ModuleConfig overrides are respected in lock limits."""
 

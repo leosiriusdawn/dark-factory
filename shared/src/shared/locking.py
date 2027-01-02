@@ -340,9 +340,10 @@ def strip_directory_locks(files: list[Any] | tuple[Any, ...]) -> list[str]:
 def modules_conflict(a: str, b: str) -> bool:
     """Two module locks conflict if one is a prefix of the other (or exact match).
 
-    This is the canonical hierarchical-conflict rule used by the orchestrator's
-    ``ModuleLockTable`` (which delegates to it) and by the dashboard's holder
-    lookup. Keeping it here means the prefix semantics live in exactly one place.
+    This is the definition of the rule, and the dashboard's holder lookup calls
+    it. The orchestrator's lock table answers it by lookup instead, in
+    ``orchestrator/src/orchestrator/lock_key_index.py::LockKeyIndex``;
+    ``orchestrator/tests/test_lock_key_index.py`` checks that the two agree.
     """
     return a == b or a.startswith(b + '/') or b.startswith(a + '/')
 
