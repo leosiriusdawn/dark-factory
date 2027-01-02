@@ -38,7 +38,7 @@ from _landing_git_scenarios import (
 from _live_merge_worker import REAL_GIT_MERGE_RESULT_TIMEOUT, running_merge_worker
 from _merge_intake_fixtures import INTAKE_GIT, settled
 from _merge_lane_fakes import lane_scene_config, make_lane
-from _orch_helpers import wait_responsive
+from _orch_helpers import MERGE_RESULT_TIMEOUT, wait_responsive
 from _parked_task_store import ParkedScheduler, abandoned_records, single_request, submit_single
 from _scene_git import commit, git, gitops_task_branch
 from escalation.models import Escalation
@@ -662,7 +662,9 @@ class TestRetries:
         closing.sched = sched = BlockingScheduler()
         await closing.park(TASK_ID, sc.metadata)
         settling = asyncio.create_task(closing.closer(_scene_git_ops(sc)).settle(_landed_in(sc)))
-        await wait_responsive(sched.writing.wait(), timeout=30.0, label='the done-write to begin')
+        await wait_responsive(
+            sched.writing.wait(), timeout=MERGE_RESULT_TIMEOUT, label='the done-write to begin',
+        )
 
         settling.cancel()
         await asyncio.gather(settling, return_exceptions=True)
