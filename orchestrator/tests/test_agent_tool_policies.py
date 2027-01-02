@@ -251,37 +251,34 @@ def test_a_role_without_central_tools_gets_none() -> None:
     assert relayed_tools(REVIEWER_COMPREHENSIVE) == {}
 
 
-def test_a_server_entry_shows_every_tool_of_that_server_the_role_is_not_denied() -> None:
-    granted = {'escalate_info', 'get_escalation'}
-    denied = [f'mcp__escalation__{tool}' for tool in _served_by(McpServer.ESCALATION) if tool not in granted]
-    role = AgentRole(
-        name='probe', system_prompt='', allowed_tools=['mcp__escalation__*'], disallowed_tools=denied,
+def test_a_server_entry_stands_for_every_tool_of_that_server() -> None:
+    role = dataclasses.replace(
+        REVIEWER_COMPREHENSIVE, allowed_tools=['mcp__escalation__*'], disallowed_tools=[],
         mcp_families=frozenset({'orchestrator'}))
 
-    assert _names(role) == {McpServer.ESCALATION: granted}
+    with pytest.raises(ToolsNotRelayed) as refused:
+        relayed_tools(role)
 
-
-def _served_by(server: McpServer) -> tuple[str, ...]:
-    return MCP_TOOL_CATALOGUE.tools[server]
-
-
-def _also_sees(*tools: str, denied: tuple[str, ...] = ()) -> AgentRole:
-    return dataclasses.replace(
-        IMPLEMENTER, ungranted_visible_tools=IMPLEMENTER.ungranted_visible_tools | set(tools),
-        disallowed_tools=[*IMPLEMENTER.declared_disallowed_tools, *denied])
+    policed = {policy.tool for policy in TOOL_POLICIES}
+    for tool in MCP_TOOL_CATALOGUE.tools[McpServer.ESCALATION]:
+        assert (f'mcp__escalation__{tool}' in str(refused.value)) == (tool not in policed)
 
 
 def test_a_visible_tool_nobody_wrote_a_policy_for_is_named() -> None:
-    with pytest.raises(ToolsNotRelayed, match='implementer.*fused-memory/get_tasks'):
-        relayed_tools(_also_sees('mcp__fused-memory__get_tasks'))
+    role = dataclasses.replace(
+        IMPLEMENTER, ungranted_visible_tools=IMPLEMENTER.ungranted_visible_tools | {'mcp__fused-memory__get_tasks'})
+
+    with pytest.raises(ToolsNotRelayed, match='implementer.*mcp__fused-memory__get_tasks'):
+        relayed_tools(role)
 
 
 def test_a_tool_the_role_sees_but_is_denied_is_not_relayed() -> None:
-    unpoliced, policed = 'mcp__fused-memory__get_tasks', 'mcp__fused-memory__search'
+    # A role refuses a deny that names a tool it shows, but not one that names the whole server.
+    role = dataclasses.replace(
+        IMPLEMENTER, disallowed_tools=[*IMPLEMENTER.declared_disallowed_tools, 'mcp__fused-memory__*'],
+        ungranted_visible_tools=IMPLEMENTER.ungranted_visible_tools | {'mcp__fused-memory__get_tasks'})
 
-    relayed = _names(_also_sees(unpoliced, denied=(unpoliced, policed)))
-
-    assert relayed[McpServer.FUSED_MEMORY] == _names(IMPLEMENTER)[McpServer.FUSED_MEMORY] - {'search'}
+    assert _names(role) == {McpServer.ESCALATION: _names(IMPLEMENTER)[McpServer.ESCALATION]}
 
 
 def test_a_role_that_is_denied_every_tool_gets_none() -> None:

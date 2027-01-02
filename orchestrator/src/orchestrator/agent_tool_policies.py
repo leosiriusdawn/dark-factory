@@ -20,17 +20,25 @@ from enum import StrEnum
 from types import MappingProxyType
 from typing import Any, Final
 
-from shared.mcp_tool_catalogue import McpServer
+from shared.mcp_tool_catalogue import MCP_TOOL_CATALOGUE, McpServer, id_visible_in, mcp_tool_id
 
 from orchestrator.agents.briefing import caller_agent_id
+from orchestrator.agents.roles import AgentRole
 
-__all__ = ['TOOL_POLICIES', 'WITHHELD', 'ArgumentRule', 'Caller', 'CallRefused', 'Consequence', 'ToolPolicy']
+__all__ = [
+    'TOOL_POLICIES', 'WITHHELD', 'ArgumentRule', 'Caller', 'CallRefused', 'Consequence', 'ToolPolicy',
+    'ToolsNotRelayed', 'relayed_tools',
+]
 
 _BARE_TASK_ID: Final = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]*', re.ASCII)
 
 
 class CallRefused(Exception):
     """This call may not be made. The reason names arguments and the right identity, and quotes nothing else."""
+
+
+class ToolsNotRelayed(Exception):
+    """A role sees central tools that nobody wrote a policy for, so no worker can run it."""
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -92,6 +100,20 @@ class ToolPolicy:
         if self.metadata and bound.get('metadata') is not None:
             bound['metadata'] = self._bind_metadata(bound['metadata'], caller)
         return bound
+
+    def offered(self, listed: Mapping[str, Any]) -> dict[str, Any] | None:
+        """*listed*, this tool as its server lists it, with only the arguments a worker may send.
+
+        None when the server requires one that no worker may send, so that no
+        call could succeed.
+        """
+        schema = listed.get('inputSchema', {})
+        if not self.arguments.keys() >= set(schema.get('required', ())):
+            return None
+        if 'properties' not in schema:
+            return dict(listed)
+        ours = {name: about for name, about in schema['properties'].items() if name in self.arguments}
+        return {**listed, 'inputSchema': {**schema, 'properties': ours}}
 
     def _bind_metadata(self, metadata: object, caller: Caller) -> dict[str, Any]:
         """*metadata* as an object, so that the server reads the very keys that were checked here."""
@@ -244,3 +266,27 @@ WITHHELD: Final[Mapping[tuple[McpServer, str], str]] = MappingProxyType({
         'list_tickets shows the tickets of this one',
 })
 """The tools a role may see on the workstation that no worker gets, each with the reason."""
+
+_BY_TOOL_ID: Final = MappingProxyType({
+    mcp_tool_id(policy.server, policy.tool): policy for policy in TOOL_POLICIES})
+_WITHHELD_IDS: Final = frozenset(mcp_tool_id(server, tool) for server, tool in WITHHELD)
+
+
+def relayed_tools(role: AgentRole) -> Mapping[McpServer, Mapping[str, ToolPolicy]]:
+    """The central tools a worker relays for *role*, by server and name.
+
+    They are what the role sees on the workstation and is not denied, without
+    the withheld ones. Raises ``ToolsNotRelayed`` for one that has no policy.
+    """
+    if role.denies_every_tool:
+        return {}
+    wanted = [
+        tool_id for tool_id in MCP_TOOL_CATALOGUE.tool_ids
+        if id_visible_in(tool_id, role.visible_tools) and not id_visible_in(tool_id, role.disallowed_tools)
+        and tool_id not in _WITHHELD_IDS]
+    if unknown := [tool_id for tool_id in wanted if tool_id not in _BY_TOOL_ID]:
+        raise ToolsNotRelayed(f'role {role.name} sees {", ".join(unknown)}, which no policy lets a worker call')
+    relayed: dict[McpServer, dict[str, ToolPolicy]] = {}
+    for policy in map(_BY_TOOL_ID.__getitem__, wanted):
+        relayed.setdefault(policy.server, {})[policy.tool] = policy
+    return relayed
