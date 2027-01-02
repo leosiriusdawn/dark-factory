@@ -44,6 +44,7 @@ from orchestrator.event_store import EventType
 from orchestrator.mcp import plan_tools
 from orchestrator.plan_riders import RiderAuthority, RiderVerdict, rider_verdicts
 from orchestrator.plan_text_drift import PlanTextDriftSite, find_plan_text_drift
+from orchestrator.riders import RiderCarriesUnsettled
 from orchestrator.workflow import WorkflowOutcome
 
 pytestmark = [pytest.mark.medium, pytest.mark.asyncio]
@@ -129,7 +130,7 @@ class TestTheReviewTop:
         assert [verdict.rider_id for verdict in rider_verdicts(f.plan())] == [RIDER]
         assert _released(f) == []
 
-    async def test_row_9_an_undone_rider_leaves_the_plan_and_is_then_released(
+    async def test_row_9_an_undone_rider_is_released_and_then_leaves_the_plan(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         plan = UNDONE | {'files': [A, B, C, D], '_riders': [accepted(RIDER, C, D)]}
@@ -144,10 +145,13 @@ class TestTheReviewTop:
 
         assert await reviewed(f, monkeypatch) is WorkflowOutcome.DONE
 
-        [left] = plans_at_release
-        assert _step_ids(left) == ['step-1']
-        assert rider_verdicts(left) == ()
-        assert left['files'] == [A, B, D], 'the branch touched D, so the host keeps it'
+        [carrying] = plans_at_release
+        assert _step_ids(carrying) == ['step-1', f'rider-{RIDER}']
+        assert [verdict.rider_id for verdict in rider_verdicts(carrying)] == [RIDER]
+        assert carrying['files'] == [A, B, C, D]
+        assert _step_ids(f.plan()) == ['step-1']
+        assert rider_verdicts(f.plan()) == ()
+        assert f.plan()['files'] == [A, B, D], 'the branch touched D, so the host keeps it'
         assert f.wf.plan == f.plan()
         assert f.carry_calls() == [_lookup(), _release(RIDER, 'steps_undone')]
         assert _released(f) == [{'host': HOST, 'rider': RIDER, 'reason': 'steps_undone'}]
@@ -302,7 +306,7 @@ def _unreachable(_arguments: dict[str, Any]) -> dict[str, Any]:
 
 
 class TestAStoreThatFails:
-    """Whatever the store does, the host goes on to its review; a later reconcile or the sweep repairs the carry."""
+    """Whatever the store does, the host goes on to its review, and its plan still names a rider it could not release."""
 
     @pytest.mark.parametrize('fail', [_error_reply, _unreachable], ids=['error-reply', 'raises'])
     @pytest.mark.parametrize('tool', ['find_tasks_by_metadata', 'stamp_rider_deliverability', 'release_rider'])
@@ -320,11 +324,12 @@ class TestAStoreThatFails:
             assert await reviewed(f, monkeypatch) is WorkflowOutcome.DONE
 
         assert any(tool in record.getMessage() and 'store is down' in record.getMessage() for record in caplog.records)
-        lookup_failed = tool == 'find_tasks_by_metadata'
-        assert (f'rider-{RIDER}' in _step_ids(f.plan())) is lookup_failed
-        assert len(_released(f)) == (tool == 'stamp_rider_deliverability')
+        released = tool == 'stamp_rider_deliverability'
+        assert (f'rider-{RIDER}' in _step_ids(f.plan())) is not released
+        assert (RIDER in {verdict.rider_id for verdict in rider_verdicts(f.plan())}) is not released
+        assert len(_released(f)) == released
 
-    async def test_one_failed_release_does_not_stop_the_next(
+    async def test_a_failed_release_keeps_its_rider_in_the_plan_and_does_not_stop_the_next(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         plan = UNDONE | {
@@ -340,6 +345,9 @@ class TestAStoreThatFails:
         assert await reviewed(f, monkeypatch) is WorkflowOutcome.DONE
 
         assert [row['rider'] for row in _released(f)] == [OTHER]
+        assert _step_ids(f.plan()) == ['step-1', f'rider-{RIDER}']
+        assert [verdict.rider_id for verdict in rider_verdicts(f.plan())] == [RIDER]
+        assert f.plan()['files'] == [A, B, C]
 
 
 class TestThePlanBoundary:
@@ -518,6 +526,8 @@ def _narrowing(f: RiderPlanScene, monkeypatch: pytest.MonkeyPatch, *, succeeds: 
     return blocked
 
 
+#: The branch touched A and B, so the gate flags only C, which RIDER brought, and passes the narrowed plan.
+ONLY_THE_RIDERS_FILE_UNTOUCHED = {'touched': (A, B), 'carried': CARRIES_BOTH, 'plan': BOTH_DONE}
 #: The branch touched A alone, so the gate flags B, the host's own, and C, which RIDER brought.
 UNTOUCHED_BY_THE_BRANCH = {'touched': (A,), 'carried': CARRIES_BOTH, 'plan': BOTH_DONE}
 
@@ -550,3 +560,22 @@ class TestAMergeGateNarrowing:
 
         assert f.carry_calls() == []
         assert f.plan()['files'] == [A, B, C]
+
+    @pytest.mark.parametrize('fail', [_error_reply, _unreachable], ids=['error-reply', 'raises'])
+    @pytest.mark.parametrize('tool', [
+        pytest.param('find_tasks_by_metadata', marks=pytest.mark.defect('review:8440:e6b48dbdb260')),
+        pytest.param('release_rider', marks=pytest.mark.defect('review:8440:e6b48dbdb260')),
+        'stamp_rider_deliverability',
+    ])
+    async def test_a_call_the_store_keeps_failing_holds_the_branch_back(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        tool: str, fail: Callable[[dict[str, Any]], dict[str, Any]],
+    ) -> None:
+        f = await _scene(tmp_path, monkeypatch, **ONLY_THE_RIDERS_FILE_UNTOUCHED)
+        _narrowing(f, monkeypatch, succeeds=True)
+        f.scheduler.dispatch_tool_replies[tool] = fail
+
+        with pytest.raises(RiderCarriesUnsettled):
+            await submitted(f)
+
+        assert f.wf.merge_queue.mock_calls == []

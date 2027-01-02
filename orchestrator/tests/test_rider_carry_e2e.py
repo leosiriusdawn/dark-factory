@@ -6,6 +6,10 @@ plan.json, git worktree and ``Scheduler`` drives a real fused-memory server over
 plan-tools functions, and VERIFY and the reviewers pass at once. The rows a store alone can show are in
 fused-memory/tests/integration/test_followup_riders.py.
 
+A landing closes every rider stamped deliverable, so the branch must not reach the merge queue while the
+store has not confirmed what the plan says of its carries. :class:`Outage` makes chosen rider tools
+unreachable for the host, to show that it then waits in the pool instead.
+
 :meth:`HostRun.agreed` is the invariant every row but the landing ends on: the store, the plan, the
 host's text and the workflow's own copy of the host name the same carried riders, and the plan is
 written for the text the store holds, so merge entry finds no drift.
@@ -17,7 +21,8 @@ import asyncio
 import contextlib
 import json
 import logging
-from collections.abc import AsyncIterator, Callable, Iterator
+import math
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -56,8 +61,9 @@ from orchestrator.event_store import EventStore, EventType
 from orchestrator.mcp import plan_tools
 from orchestrator.module_charter import derive_modules
 from orchestrator.plan_riders import RIDERS_KEY, rider_verdicts
+from orchestrator.requeue_cause import RequeueCause
 from orchestrator.scheduler import Scheduler, TaskAssignment
-from orchestrator.workflow import TaskWorkflow, WorkflowOutcome, WorkflowState
+from orchestrator.workflow import TaskWorkflow, WorkflowOutcome
 
 #: ``real_mcp_session``: every call goes to the fixture's own server, on a loopback port it picked.
 pytestmark = [
@@ -72,7 +78,7 @@ RIDER_FILES = (C, A)
 _HELD_AT = '2026-12-20T10:00:00+00:00'
 _TOOL_TIMEOUT_S = 30.0
 _CLOSE_TIMEOUT_S = 5.0
-_SUBMIT_TIMEOUT_S = 60.0
+_MERGE_TIMEOUT_S = 60.0
 BLOCKING_REVIEW = ReviewAggregation(
     has_blocking_issues=True, suggestions=[], reviews={},
     blocking_issues=[{
@@ -170,21 +176,32 @@ class HostRun:
             if step.get('rider_id') not in leave:
                 _ok(plan_tools._mark_step_done(self.artifacts, step['id'], sha))
 
-    async def submit(self) -> None:
-        """MERGE: hand the branch to the merge queue, which it reaches only past the plan-files gate."""
-        self.wf.state = WorkflowState.MERGE
+    async def merge(self) -> WorkflowOutcome | None:
+        """MERGE: the merge phase's outcome, or None once it has queued the branch, which ends the phase here."""
         self.wf._base_commit = self.artifacts.read_base_commit()
         self.wf.merge_queue = asyncio.Queue()
-        submission = asyncio.create_task(self.wf._submit_to_merge_queue(str(self.host)))
+        phase = asyncio.create_task(self.wf._merge_and_finalise(str(self.host)))
         queued = asyncio.create_task(self.wf.merge_queue.get())
         try:
-            await asyncio.wait({submission, queued}, timeout=_SUBMIT_TIMEOUT_S, return_when=asyncio.FIRST_COMPLETED)
-            assert queued.done(), f'the gate held the branch: {submission.result() if submission.done() else "timeout"}'
+            async with asyncio.timeout(_MERGE_TIMEOUT_S):
+                await asyncio.wait({phase, queued}, return_when=asyncio.FIRST_COMPLETED)
+            return None if queued.done() else phase.result()
         finally:
-            for task in (submission, queued):
+            for task in (phase, queued):
                 task.cancel()
                 with contextlib.suppress(asyncio.CancelledError):
                     await task
+
+    async def submit(self) -> None:
+        assert await self.merge() is None, 'the merge phase did not queue the branch'
+
+    async def assert_held(self) -> None:
+        """The merge phase queues nothing and sends the host back to the pool, its carries unconfirmed."""
+        assert await self.merge() is WorkflowOutcome.REQUEUED
+        report = self.wf._terminal_report
+        assert report is not None
+        assert report.requeue_cause == RequeueCause.RIDER_CARRIES_UNSETTLED
+        assert (await self.row(self.host))['status'] == 'pending'
 
     async def land(self) -> str:
         """Merge the branch to main and mark the host done as the merge phase does; the merge's sha."""
@@ -319,11 +336,42 @@ async def host(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> AsyncIterator
             server.stop()
 
 
+class Outage:
+    """The fused-memory tools the host cannot reach: none until :meth:`begin` names them."""
+
+    def __init__(self, dispatch_tool: Callable[..., Awaitable[dict[str, Any]]]) -> None:
+        self._dispatch_tool = dispatch_tool
+        self._failures_left: dict[str, float] = {}
+
+    def begin(self, *tools: str, calls: float = math.inf) -> None:
+        """Fail the next *calls* calls of each of *tools*."""
+        self._failures_left = dict.fromkeys(tools, calls)
+
+    def end(self) -> None:
+        self._failures_left = {}
+
+    async def dispatch_tool(self, name: str, arguments: dict[str, Any], *, timeout: float) -> dict[str, Any]:
+        left = self._failures_left.get(name, 0)
+        if left > 0:
+            self._failures_left[name] = left - 1
+            raise ConnectionError(f'{name} is unreachable')
+        return await self._dispatch_tool(name, arguments, timeout=timeout)
+
+
+@pytest.fixture
+def outage(host: HostRun, monkeypatch: pytest.MonkeyPatch) -> Outage:
+    opened = Outage(host.scheduler.dispatch_tool)
+    monkeypatch.setattr(host.scheduler, 'dispatch_tool', opened.dispatch_tool)
+    return opened
+
+
 @pytest.fixture(autouse=True)
-def every_reply_is_read(caplog: pytest.LogCaptureFixture) -> Iterator[None]:
-    """No reply the real server sent about a rider may be one the orchestrator could not read."""
+def every_reply_is_read(request: pytest.FixtureRequest, caplog: pytest.LogCaptureFixture) -> Iterator[None]:
+    """No reply the real server sent about a rider may be one the orchestrator could not read; an outage sends none."""
     with caplog.at_level(logging.WARNING, logger='orchestrator.workflow'):
         yield
+    if 'outage' in request.fixturenames:
+        return
     unread = [
         record.getMessage() for record in caplog.get_records('call')
         if any(text in record.getMessage() for text in (
@@ -379,14 +427,61 @@ async def test_row_9_a_rider_left_undone_leaves_every_record_before_the_gate(hos
 
 async def test_row_10_a_narrowing_that_drops_a_riders_only_file_releases_it(host: HostRun) -> None:
     rider, other = host.riders
+    await _stage_a_narrowing(host, during=lambda: None)
+    assert await host.agreed() == {rider, other}
+
+    await host.submit()
+
+    assert host.released() == [(rider, 'file_dropped')]
+    assert await host.agreed() == {other}
+
+
+async def _stage_a_narrowing(host: HostRun, *, during: Callable[[], None]) -> None:
+    """Row 10's host: both riders stamped deliverable, and a narrowing pass that drops the first one's file, then runs *during*."""
+    rider, other = host.riders
     await host.dispatch(rider, other)
     sha = await host.commit(A, B)
     host.implement = lambda: host.finish(sha)
     await host.review()
-    assert await host.agreed() == {rider, other}
-    host.sessions[SpawnSite.ARCHITECT_PLAN_NARROWING] = lambda: _ok(
-        plan_tools._drop_plan_file(host.artifacts, C, 'the rider needed no change there'),
-    )
+
+    def narrow() -> None:
+        _ok(plan_tools._drop_plan_file(host.artifacts, C, 'the rider needed no change there'))
+        during()
+
+    host.sessions[SpawnSite.ARCHITECT_PLAN_NARROWING] = narrow
+
+
+RELEASE_TOOLS = pytest.mark.parametrize('tool', ['release_rider', 'find_tasks_by_metadata'])
+
+
+@pytest.mark.defect('review:8440:e6b48dbdb260')
+@RELEASE_TOOLS
+async def test_a_host_whose_narrowing_could_not_release_a_rider_is_not_queued(
+    host: HostRun, outage: Outage, tool: str,
+) -> None:
+    rider, other = host.riders
+    await _stage_a_narrowing(host, during=lambda: outage.begin(tool))
+
+    await host.assert_held()
+
+    assert host.released() == []
+    undelivered = await host.row(rider)
+    assert undelivered['status'] == 'pending'
+    assert undelivered['metadata'][RIDER_OF_METADATA_KEY] == host.host
+
+    outage.end()
+    assert await host.wf._plan() is WorkflowOutcome.PLANNED
+    assert host.released() == [(rider, 'file_dropped')]
+    assert await host.agreed() == {other}
+
+
+@pytest.mark.defect('review:8440:e6b48dbdb260')
+@RELEASE_TOOLS
+async def test_a_release_that_failed_once_in_a_narrowing_is_made_before_the_branch_is_queued(
+    host: HostRun, outage: Outage, tool: str,
+) -> None:
+    rider, other = host.riders
+    await _stage_a_narrowing(host, during=lambda: outage.begin(tool, calls=1))
 
     await host.submit()
 
