@@ -253,18 +253,18 @@ class _HeldRuns:
 
 def _left_out(
     session_dir: Path, records: Sequence[journal.Record], passes: _Passes, held_runs: _HeldRuns,
-) -> tuple[leave_out.LeftOut, ...]:
+) -> tuple[leave_out.StaysLeftOut, ...]:
     """The programs left out of the session's builds, with the units of them that nothing started."""
     handed_on = [record for record in records if isinstance(record, journal.Begun)]
     if not handed_on:
         return ()
     return leave_out.stays_left_out(
         leave_out.begun_passes(session_dir, handed_on, held_runs.recordings),
-        built=passes.programs, started=journal.units_entered_or_replayed(records),
+        built=passes.programs, started=journal.units_started(records),
     )
 
 
-def _taken_over(found_by_open: Iterable[Divergence], left_out: Iterable[leave_out.LeftOut]) -> list[Divergence]:
+def _taken_over(found_by_open: Iterable[Divergence], left_out: Iterable[leave_out.StaysLeftOut]) -> list[Divergence]:
     """What the report takes over of *found_by_open*: a changed shared answer only for a unit that replays as
     one of *left_out*. One started since has a result of its own."""
     replaying = {cited.run.test_unit for program in left_out for cited in program.replays}
@@ -405,7 +405,7 @@ def _recheck_replayed(
         tally.divergences.append(divergence.of_replay(decided.held.run))
 
 
-def _recheck_left_out(left_out: Sequence[leave_out.LeftOut], asks: _Asks, tally: _Tally) -> None:
+def _recheck_left_out(left_out: Sequence[leave_out.StaysLeftOut], asks: _Asks, tally: _Tally) -> None:
     """Adds the divergence of each unit of *left_out* a shared answer of which has changed, but for those
     open had found already."""
     found = {one.subject for one in tally.divergences if one.kind is DivergenceKind.SHARED_PATH}

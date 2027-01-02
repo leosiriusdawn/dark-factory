@@ -115,7 +115,7 @@ def open_pass(session_dir: Path, programs_path: Path, policy_path: Path, seams: 
         )
         left_out = leave_out.stays_left_out(
             begun, built=frozenset(program.program for program in built),
-            started=journal.units_entered_or_replayed(records),
+            started=journal.units_started(records),
         )
         gone = leave_out.with_changed_answers(left_out, lambda _conf: moment.ask_stored, leave_out.ABSENCES)
         compared = leave_out.compare_builds(begun, programs.unit_class, zip(programs.programs, built, strict=True))

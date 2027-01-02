@@ -175,7 +175,7 @@ def begun_since_open(
 
 
 @dataclass(frozen=True)
-class LeftOut:
+class StaysLeftOut:
     """A program that stays left out: the build recording it was left out on, the recording each of its
     units that nothing started replays, and under which conf and for which places begin asked them."""
 
@@ -191,31 +191,31 @@ class LeftOut:
 
 def stays_left_out(
     begun: Iterable[BegunPass], *, built: Container[str], started: Container[str],
-) -> tuple[LeftOut, ...]:
+) -> tuple[StaysLeftOut, ...]:
     """Each program one of *begun* left out, unless it is among *built*, the programs an open saw, or
     every unit of it is among *started*. So one that no open settled still counts as left out, until the
     project has run it all: nothing else would say that its tests were not run."""
-    left: dict[str, LeftOut] = {}
+    left: dict[str, StaysLeftOut] = {}
     for one in begun:
         for program in one.programs:
             if program.replays is None or program.program in built or program.program in left:
                 continue
             not_started = tuple(cited for cited in program.replays if cited.run.test_unit not in started)
             if not_started:
-                left[program.program] = LeftOut(
+                left[program.program] = StaysLeftOut(
                     program.held[0], not_started, one.policy_key, shared_paths.SharedPlaces(one.units_temp_base))
     return tuple(left.values())
 
 
 def with_changed_answers(
-    left_out: Iterable[LeftOut], ask_of: Callable[[str], Ask], kinds: frozenset[ObservationKind],
+    left_out: Iterable[StaysLeftOut], ask_of: Callable[[str], Ask], kinds: frozenset[ObservationKind],
 ) -> tuple[RecordedRun, ...]:
     """The recorded run of each unit of *left_out* of which an observation of *kinds* in a shared place
     no longer answers as stored, asked through what *ask_of* gives for a conf. Each distinct set of
     observations is judged once, since the units of one program mostly share theirs."""
     judged: dict[tuple[str, shared_paths.SharedPlaces, ObservationSet], bool] = {}
 
-    def changed(program: LeftOut, observations: ObservationSet) -> bool:
+    def changed(program: StaysLeftOut, observations: ObservationSet) -> bool:
         asked = program.policy_key, program.places, observations
         if asked not in judged:
             shared = [one for one in observations if one.kind in kinds and shared_paths.is_shared(one, program.places)]

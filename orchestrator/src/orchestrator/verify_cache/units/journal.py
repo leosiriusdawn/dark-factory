@@ -572,6 +572,11 @@ def units_fell_back(records: Sequence[Record]) -> tuple[str, ...]:
     return tuple(dict.fromkeys(unit for unit in faulted if unit not in begun))
 
 
+def units_started(records: Sequence[Record]) -> frozenset[str]:
+    """Each unit that has its result from a `run` of this session: entered, replayed or fallen back."""
+    return units_entered_or_replayed(records) | frozenset(units_fell_back(records))
+
+
 def _record(line: bytes, offset: int, path: Path) -> Record | JournalError:
     try:
         raw = json.loads(line)
