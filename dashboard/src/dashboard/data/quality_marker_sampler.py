@@ -40,6 +40,7 @@ from dashboard.data.quality_root_tick import (
     run_in_root_threads,
     store_root,
 )
+from dashboard.data.quality_sampler import RootFailureLog
 from dashboard.data.quality_store import (
     read_routing_fold,
     read_snapshot_identities,
@@ -58,6 +59,7 @@ __all__ = [
 ]
 
 logger = logging.getLogger(__name__)
+_root_failures = RootFailureLog(logger, 'Quality marker refresh failed for %s')
 
 MARKER_ROUTING_BATCH = 500_000
 """Bounds one tick's fold so it stays inside the per-root budget, yet folds a cold start in one tick.
@@ -161,7 +163,6 @@ async def _store(
 ) -> None:
     """The root's new derivation, or a failure keeping its previous one; the caller commits."""
     if isinstance(result, BaseException):
-        logger.warning('Quality marker refresh failed for %s', project_id, exc_info=result)
         await _record_failure(conn, project_id, now,
                               describe_root_failure(result, 'marker refresh', per_root_budget_s))
         return
@@ -201,7 +202,8 @@ async def refresh_markers(
         thread_name_prefix='quality-markers',
     )
 
-    for pid, result in zip(project_ids, results, strict=True):
+    for root, pid, result in zip(checkouts, project_ids, results, strict=True):
+        _root_failures.note(root, result)
         await store_root(
             conn, pid, _store(conn, pid, now_dt, result, per_root_budget_s),
             partial(_record_failure, conn, pid, now_dt), what='marker',

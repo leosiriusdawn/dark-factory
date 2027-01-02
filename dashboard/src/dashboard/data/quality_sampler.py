@@ -19,7 +19,9 @@ from shared.project_id import project_id_for_root
 from shared.project_layout import runs_db
 from shared.quality_series.landings import GitCrossCheck, landings
 from shared.quality_series.rows import LandingRow, rows_for
-from shared.tasks_db_readonly import connect_ro
+from shared.runs_read.query import open_runs_db
+from shared.streak import KeyedStreaks
+from shared.tasks_db_readonly import TaskDbProblem, TaskDbUnreadable
 
 from dashboard.data.quality_root_tick import (
     describe_root_failure,
@@ -42,6 +44,7 @@ __all__ = [
     'QUALITY_PER_ROOT_BUDGET_SECONDS',
     'QUALITY_REV_LIST_TIMEOUT_SECONDS',
     'QUALITY_SAMPLE_INTERVAL_SECONDS',
+    'RootFailureLog',
     'collect_quality',
     'describe_unreadable',
 ]
@@ -59,6 +62,34 @@ QUALITY_PER_ROOT_BUDGET_SECONDS = 180.0
 DISPATCH_ROW_SETTLE_SECONDS = 1800
 
 
+class RootFailureLog:
+    """One tick's log of the roots it failed on.
+
+    A checkout with no run store is a standing state, not a fault to trace: it is one line, on the
+    tick the root enters it. Every other failure is logged with its traceback every time.
+    """
+
+    def __init__(self, log: logging.Logger, message: str) -> None:
+        """*message* takes the root as its one ``%s``."""
+        self._log = log
+        self._message = message
+        self._absent: KeyedStreaks[Path] = KeyedStreaks(threshold=1)
+
+    def note(self, root: Path, result: object) -> None:
+        """Take one root's tick *result*; anything but an absent store ends the root's absence."""
+        if isinstance(result, TaskDbUnreadable) and result.reason is TaskDbProblem.ABSENT:
+            if self._absent.failure(root).fired:
+                self._log.warning(f'{self._message}: %s (not repeated while it stays absent)',
+                                  root, describe_unreadable(result))
+            return
+        self._absent.success(root)
+        if isinstance(result, BaseException):
+            self._log.warning(self._message, root, exc_info=result)
+
+
+_root_failures = RootFailureLog(logger, 'Quality sampling failed for %s')
+
+
 @dataclass(frozen=True)
 class _RootMeasurement:
     rows: tuple[LandingRow, ...]
@@ -70,7 +101,7 @@ def _measure_root(
     root: Path, project_id: str, resume_cursor: str | None, git_budget_s: float,
 ) -> _RootMeasurement:
     """The landings after *resume_cursor*, measured as far as the git budget reaches."""
-    conn = connect_ro(runs_db(root))
+    conn = open_runs_db(runs_db(root))
     try:
         batch = landings(
             conn, root, resume_cursor, project_id=project_id,
@@ -97,7 +128,6 @@ async def _write_sample(
     per_root_budget_s: float,
 ) -> None:
     if isinstance(result, BaseException):
-        logger.warning('Quality sampling failed for %s', root, exc_info=result)
         await _write_gap(conn, project_id, now,
                          describe_root_failure(result, 'quality sampling', per_root_budget_s))
         return
@@ -144,6 +174,7 @@ async def collect_quality(
         )
 
         for root, pid, result in zip(checkouts, project_ids, results, strict=True):
+            _root_failures.note(root, result)
             await store_root(
                 conn, root, _write_sample(conn, root, pid, now_dt, result, per_root_budget_s),
                 partial(_write_gap, conn, pid, now_dt), what='sample',
