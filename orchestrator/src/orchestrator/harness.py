@@ -19,6 +19,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from enum import Enum, StrEnum
 from pathlib import Path
+from types import MappingProxyType
 from typing import IO, TYPE_CHECKING, Any, ClassVar, cast
 
 from escalation.abandon_children import AbandonDispositions, PreflightVerdict, TaskCancelArgs
@@ -16454,7 +16455,8 @@ class Harness:
         return task_id in self._workflow_cancel_events
 
     async def recover_agent_attempt(
-        self, ref: RequestRef, *, operator: str, reason: str, effects: Mapping[str, EffectOutcome],
+        self, ref: RequestRef, *, operator: str, reason: str,
+        effects: Mapping[str, EffectOutcome] = MappingProxyType({}),
     ) -> dict[str, Any]:
         """Try *ref*'s remote attempt again now (escalation tool of the same name)."""
         return await _attempt_answer(self.agent_recovery.recover(ref, operator=operator, reason=reason, effects=effects))
