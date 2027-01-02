@@ -156,7 +156,7 @@ from orchestrator.verify_cache.stage1_report_limits import (
 from orchestrator.verify_cache.stage1_states import STATE_TEXT, SectionState, Unproduced
 from orchestrator.verify_evidence import UnitTier
 
-pytestmark = pytest.mark.medium
+pytestmark = [pytest.mark.medium, pytest.mark.usefixtures('loop_clock_held')]
 
 NOW = STARTED + timedelta(days=1)
 MODULE = 'orchestrator'

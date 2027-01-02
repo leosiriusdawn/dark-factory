@@ -67,7 +67,7 @@ from orchestrator.verify_cache.stage1_report_checks import (
 from orchestrator.verify_cache.stage1_report_limits import FILING_CAP
 from orchestrator.verify_cache.stage1_states import SectionState
 
-pytestmark = pytest.mark.medium
+pytestmark = [pytest.mark.medium, pytest.mark.usefixtures('loop_clock_held')]
 
 RAN_AT = datetime(2026, 12, 14, 6, 0, tzinfo=UTC)
 NOTHING_FILED = Filed((), server_answered=True, lookup_failure=None, submitted=0)
