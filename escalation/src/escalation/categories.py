@@ -152,6 +152,7 @@ class EscalationCategory(StrEnum):
     TEST_UNIT_CACHE_FAULT = 'test_unit_cache_fault'
     TEST_UNIT_CACHE_STATE = 'test_unit_cache_state'
     TICKET_FAILURE = 'ticket_failure'
+    UNBLOCK_AUTO_CAP_EXCEEDED = 'unblock_auto_cap_exceeded'
     UNMERGED_STATE = 'unmerged_state'
     UNVERIFIED_COMPLETION_CLAIM = 'unverified_completion_claim'
     UUID_PREFIX_STORM = 'uuid_prefix_storm'

@@ -6,6 +6,7 @@ import asyncio
 import contextlib
 import logging
 import sqlite3
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 from unittest.mock import patch
@@ -2381,6 +2382,141 @@ class TestAttemptRowsAreSummedButCountedOnce:
 
         assert returned == 'returned = 1'
         assert [tuple(row) for row in rows] == [(1, 1.25)]
+
+
+_USAGE_NOW = datetime(2026, 12, 2, 12, 0, tzinfo=UTC)
+_USAGE_WINDOW_START = _USAGE_NOW - timedelta(hours=24)
+
+
+async def _seed_usage(
+    store: CostStore, *, age: timedelta, cost_usd: float = 0.5, **overrides: Any,
+) -> None:
+    completed_at = (_USAGE_NOW - age).isoformat()
+    await store.save_invocation(
+        **_invocation_kwargs(
+            **{
+                'project_id': 'p',
+                'task_id': '644',
+                'role': 'unblock_auto',
+                'cost_usd': cost_usd,
+                'started_at': completed_at,
+                'completed_at': completed_at,
+                **overrides,
+            },
+        ),
+    )
+
+
+class TestTaskRoleUsage:
+    """``task_role_usage`` counts one role's recent investigations of a task and sums its spend."""
+
+    async def test_counts_the_window_and_sums_every_age(self, tmp_path: Path):
+        async with CostStore(tmp_path / 'runs.db') as store:
+            await _seed_usage(store, age=timedelta(days=9), cost_usd=1.0)
+            await _seed_usage(store, age=timedelta(hours=25), cost_usd=2.0)
+            await _seed_usage(store, age=timedelta(hours=24), cost_usd=0.25)
+            await _seed_usage(store, age=timedelta(hours=3), cost_usd=0.5)
+            await _seed_usage(store, age=timedelta(0), cost_usd=0.75)
+
+            usage = await store.task_role_usage(
+                'p', '644', 'unblock_auto', count_since=_USAGE_WINDOW_START, cost_since=None,
+            )
+
+        assert usage.invocations == 3
+        assert usage.cost_usd == pytest.approx(4.5)
+
+    async def test_one_call_of_two_attempts_counts_once_and_costs_both(self, tmp_path: Path):
+        async with CostStore(tmp_path / 'runs.db') as store:
+            await _seed_usage(
+                store, age=timedelta(hours=2), cost_usd=0.5,
+                invocation_id='inv-1', attempt=1, returned=False,
+            )
+            await _seed_usage(
+                store, age=timedelta(hours=1), cost_usd=0.3,
+                invocation_id='inv-1', attempt=2, returned=True,
+            )
+
+            usage = await store.task_role_usage(
+                'p', '644', 'unblock_auto', count_since=_USAGE_WINDOW_START, cost_since=None,
+            )
+
+        assert usage.invocations == 1
+        assert usage.cost_usd == pytest.approx(0.8)
+
+    async def test_cost_since_bounds_the_sum_and_leaves_the_count_to_its_own_bound(
+        self, tmp_path: Path,
+    ):
+        cost_since = _USAGE_NOW - timedelta(days=3)
+        async with CostStore(tmp_path / 'runs.db') as store:
+            await _seed_usage(store, age=timedelta(days=4), cost_usd=10.0)
+            await _seed_usage(store, age=timedelta(days=3), cost_usd=1.0)
+            await _seed_usage(store, age=timedelta(days=2), cost_usd=2.0)
+            await _seed_usage(store, age=timedelta(hours=1), cost_usd=4.0)
+
+            usage = await store.task_role_usage(
+                'p', '644', 'unblock_auto',
+                count_since=_USAGE_WINDOW_START, cost_since=cost_since,
+            )
+
+        assert usage.invocations == 1
+        assert usage.cost_usd == pytest.approx(7.0)
+
+    @pytest.mark.parametrize(
+        'other', [{'role': 'steward'}, {'task_id': '645'}, {'project_id': 'q'}],
+    )
+    async def test_rows_of_another_scope_are_excluded(
+        self, tmp_path: Path, other: dict[str, str],
+    ):
+        async with CostStore(tmp_path / 'runs.db') as store:
+            await _seed_usage(store, age=timedelta(hours=1), cost_usd=0.5)
+            await _seed_usage(store, age=timedelta(hours=1), cost_usd=9.0, **other)
+
+            usage = await store.task_role_usage(
+                'p', '644', 'unblock_auto', count_since=_USAGE_WINDOW_START, cost_since=None,
+            )
+
+        assert usage.invocations == 1
+        assert usage.cost_usd == pytest.approx(0.5)
+
+    async def test_empty_store_is_zero_usage(self, tmp_path: Path):
+        async with CostStore(tmp_path / 'runs.db') as store:
+            usage = await store.task_role_usage(
+                'p', '644', 'unblock_auto', count_since=_USAGE_WINDOW_START, cost_since=None,
+            )
+
+        assert usage.invocations == 0
+        assert usage.cost_usd == 0.0
+
+    async def test_naive_bounds_are_rejected(self, tmp_path: Path):
+        naive = _USAGE_WINDOW_START.replace(tzinfo=None)
+        async with CostStore(tmp_path / 'runs.db') as store:
+            with pytest.raises(ValueError, match='count_since'):
+                await store.task_role_usage(
+                    'p', '644', 'unblock_auto', count_since=naive, cost_since=None,
+                )
+            with pytest.raises(ValueError, match='cost_since'):
+                await store.task_role_usage(
+                    'p', '644', 'unblock_auto',
+                    count_since=_USAGE_WINDOW_START, cost_since=naive,
+                )
+
+    async def test_cost_since_may_equal_but_not_follow_count_since(self, tmp_path: Path):
+        async with CostStore(tmp_path / 'runs.db') as store:
+            await _seed_usage(store, age=timedelta(hours=24), cost_usd=0.5)
+            with pytest.raises(ValueError, match='cost_since'):
+                await store.task_role_usage(
+                    'p', '644', 'unblock_auto',
+                    count_since=_USAGE_WINDOW_START,
+                    cost_since=_USAGE_WINDOW_START + timedelta(microseconds=1),
+                )
+
+            usage = await store.task_role_usage(
+                'p', '644', 'unblock_auto',
+                count_since=_USAGE_WINDOW_START, cost_since=_USAGE_WINDOW_START,
+            )
+
+        assert usage.invocations == 1
+        assert usage.cost_usd == pytest.approx(0.5)
 
 
 async def _drain_worker_queue(store: CostStore) -> None:

@@ -10,6 +10,7 @@ via a separate update_task(metadata_mode='merge' — overwrites dry_run_proposal
 while preserving sibling keys like memory_hints/files).
 A re-block whose branch content (a rebase-stable ``git patch-id``) and reason
 match the latest entry skips the investigation and only re-stamps that entry.
+A per-task cap can refuse the investigation outright (``unblock_auto_cap.py``).
 Never mutates task state; all writes go through the parent process.
 """
 
@@ -61,6 +62,7 @@ from orchestrator.routing import RoleDefaults
 from orchestrator.routing_dispatch import resolve_and_record_route
 from orchestrator.task_priority import TaskPriorityLookup
 from orchestrator.triage_text import clip_passage
+from orchestrator.unblock_auto_cap import refuse_over_cap
 from orchestrator.unblock_types import BlockClass, BlockRecord, classify_block_reason
 from orchestrator.workflow_types import BlockDisposition, WorkflowState, classify_failure
 
@@ -628,6 +630,7 @@ async def run_dry_run_unblock(
     reviews_dir: Path | None = None,
     task_priority: TaskPriorityLookup | None = None,
     retry_clock: RetryClock | None = None,
+    escalation_queue: Any = None,
 ) -> None:
     """Investigate a blocked task and write a proposal to metadata.
 
@@ -648,6 +651,8 @@ async def run_dry_run_unblock(
 
     *retry_clock* is the retry loop's time source, forwarded to
     invoke_with_cap_retry; production callers pass nothing.
+
+    *escalation_queue* is where a trip of the per-task cap files its L1.
     """
     import time
 
@@ -718,6 +723,14 @@ async def run_dry_run_unblock(
         # rather than degrading it.
         raw_md = task_doc.get('metadata') if task_doc else None
         md = raw_md if isinstance(raw_md, dict) else {}
+
+        if await refuse_over_cap(
+            task_id=task_id, project_id=project_id, worktree=worktree,
+            metadata=md if task_doc else None, block_reason=reason, cfg=ua_cfg,
+            cost_store=cost_store, scheduler=scheduler, event_store=event_store,
+            escalation_queue=escalation_queue, now=datetime.now(UTC),
+        ):
+            return
 
         proposals = md.get('dry_run_proposals')
         if isinstance(proposals, list) and _latest_proposal_covers(

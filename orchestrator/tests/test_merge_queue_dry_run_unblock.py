@@ -33,6 +33,7 @@ from _git_fixtures import seed_repo
 from _leaked_task_shapes import survives_one_cancel, swallows_generator_exit
 from _merge_lane_fakes import FakeVerifier, LaneRun, VerifyScript, lane_scene_config, make_lane
 from _orch_helpers import wait_responsive
+from escalation.queue import EscalationQueue
 from shared.branch_names import QueuedBranch
 from test_dry_run_unblock import _init_git_repo, _make_agent_result, _RecordingScheduler
 from test_merge_queue_main_health import (
@@ -665,8 +666,8 @@ async def _drive_red_merge_through_lane(
 
 @pytest.mark.asyncio
 class TestLaneHandsItsHandlesToTheInvestigation:
-    """The lane bundles the harness-owned scheduler/mcp/usage_gate/cost_store
-    it was constructed with and hands them to the investigation it spawns.
+    """The lane bundles the harness-owned scheduler, mcp, usage_gate,
+    cost_store and escalation_queue it was constructed with and hands them to the investigation it spawns.
 
     Replaces three construction-site tests that read
     ``worker._scheduler`` / ``._mcp`` / ``._usage_gate`` / ``._cost_store`` /
@@ -682,6 +683,7 @@ class TestLaneHandsItsHandlesToTheInvestigation:
         git_ops, config = _lane_repo(tmp_path)
         scheduler, mcp = MagicMock(), MagicMock()
         usage_gate, cost_store = MagicMock(), MagicMock()
+        escalation_queue = EscalationQueue(tmp_path / 'esc')
         verifier = FakeVerifier(
             default=VerifyScript(result=COMPILE_ERROR_RESULT),
         )
@@ -690,6 +692,7 @@ class TestLaneHandsItsHandlesToTheInvestigation:
             git_ops, config, verifier,
             scheduler=scheduler, mcp=mcp,
             usage_gate=usage_gate, cost_store=cost_store,
+            escalation_queue=escalation_queue,
         )
 
         assert outcome.status == 'blocked', outcome
@@ -699,8 +702,8 @@ class TestLaneHandsItsHandlesToTheInvestigation:
         assert spawned['task_id'] == '99'
         assert (
             spawned['scheduler'], spawned['mcp'],
-            spawned['usage_gate'], spawned['cost_store'],
-        ) == (scheduler, mcp, usage_gate, cost_store), (
+            spawned['usage_gate'], spawned['cost_store'], spawned['escalation_queue'],
+        ) == (scheduler, mcp, usage_gate, cost_store, escalation_queue), (
             'the investigation must be spawned with the handles the lane was '
             f'constructed with; got {spawned!r}'
         )
