@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import dataclasses
 import sqlite3
 from datetime import datetime, timedelta
@@ -1036,3 +1037,43 @@ class TestBacked:
         citations = [recording.citation for recording in recorded]
 
         assert await store.backed([*citations, docs.Citation(10_000, 7)]) == frozenset(citations)
+
+
+class TestOneAdmissionAtATime:
+    """Two stores over one file stand for two processes: a flock excludes two open files of one process
+    as it does those of two."""
+
+    @pytest.mark.asyncio
+    async def test_a_second_store_is_refused_at_once_without_a_wait_and_enters_once_the_first_left(self, db_path):
+        first, second = (units.TestUnitStore(db_path, clock=lambda: NOW, admission_wait_seconds=0) for _ in range(2))
+
+        async with first.admitting():
+            with pytest.raises(units.AdmissionBusy, match='verify_cache.db.admitting'):
+                async with second.admitting():
+                    pytest.fail('two admissions ran at once')
+        async with second.admitting():
+            pass
+
+        assert db_path.with_name('verify_cache.db.admitting').is_file()
+
+    @pytest.mark.asyncio
+    async def test_a_second_store_that_waits_enters_when_the_first_leaves(self, db_path):
+        first, second = _store(db_path), _store(db_path)
+        entered: list[str] = []
+
+        async def admit_second() -> None:
+            async with second.admitting():
+                entered.append('second')
+
+        async with first.admitting():
+            waiting = asyncio.create_task(admit_second())
+            await asyncio.sleep(0)
+            entered.append('first')
+        await waiting
+
+        assert entered == ['first', 'second']
+
+    @pytest.mark.asyncio
+    async def test_a_store_whose_directory_does_not_exist_yet_can_be_entered(self, tmp_path):
+        async with _store(tmp_path / 'data' / 'orchestrator' / 'verify_cache.db').admitting():
+            pass

@@ -73,7 +73,11 @@ class _Dispatcher:
 
     def restart(self) -> None:
         """A fresh access and store over the same file, as a new process has."""
-        self.access = units_access(self._tmp_path, clock=lambda: self.now, host=self._host)
+        self.access = self.another_access()
+
+    def another_access(self) -> dispatch.TestUnitsAccess:
+        """An access with a store of its own over the same file, as another process beside this one has."""
+        return units_access(self._tmp_path, clock=lambda: self.now, host=self._host)
 
     @property
     def store(self):
@@ -130,10 +134,10 @@ class _Dispatcher:
             record = sessions.record([await command.ended(timed_out=False)])
         await self.admit(record)
 
-    async def admit(self, record: TestUnitsRecord) -> None:
+    async def admit(self, record: TestUnitsRecord, access: dispatch.TestUnitsAccess | None = None) -> None:
         self.now += _MINUTE
         self._event += 1
-        await self.access.admit(record, evidence_event_id=self._event, run_id='r')
+        await (access or self.access).admit(record, evidence_event_id=self._event, run_id='r')
 
     def _prepared(self, config: VerifyCacheConfig, role: VerifyRole):
         return self.access.prepare_verify(
@@ -377,7 +381,9 @@ class TestAFailedCanary:
         assert [cited.run.test_unit for cited in recorded] == [rust_unit('beam::after')]
 
     @pytest.mark.asyncio
-    async def test_of_two_admissions_at_once_the_failure_leaves_none_of_the_others_recordings(self, dispatcher):
+    @pytest.mark.parametrize('processes', [1, 2])
+    async def test_of_two_admissions_at_once_the_failure_leaves_none_of_the_others_recordings(self, dispatcher, processes):
+        accesses = [dispatcher.access, dispatcher.access if processes == 1 else dispatcher.another_access()]
         records: list[TestUnitsRecord] = []
 
         async def fail() -> None:
@@ -385,7 +391,8 @@ class TestAFailedCanary:
 
         records.append(await dispatcher.ended(_recording(), before_it_ends=fail))
         for order in (records, records[::-1]):
-            await asyncio.gather(*(dispatcher.admit(record) for record in order))
+            await asyncio.gather(*(
+                dispatcher.admit(record, access) for record, access in zip(order, accesses, strict=True)))
             assert (await dispatcher.store.snapshot()).runs == ()
 
     @pytest.mark.defect('review:15453:2a411eaeff0f')
