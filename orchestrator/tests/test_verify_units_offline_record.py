@@ -8,8 +8,11 @@ units get the environment, the limits and the start directory a merge verify's d
 """
 from __future__ import annotations
 
+import contextlib
+import json
 import os
 import shlex
+import sqlite3
 import sys
 from collections.abc import Mapping
 from pathlib import Path
@@ -23,7 +26,7 @@ from _verify_units_fixture_dispatcher import FixtureDispatcher
 from shared.project_layout import runs_db
 
 from orchestrator.config import LaneCommand, VerifyCacheConfig
-from orchestrator.event_store import EventStore, EventType
+from orchestrator.event_store import EventType
 from orchestrator.offline_lane_records import Leg, Phase, RunRecord, RunRecordStore
 from orchestrator.offline_lane_runs import command_runner
 from orchestrator.verify_cache.audit_run import gate_path
@@ -38,6 +41,7 @@ _FAILS = 'scripts/fails.sh'
 _LANE = 'units-record-infra'
 _RECORDED_OFFLINE = VerifyCacheConfig(units_infra=TestUnitSwitch.AUTO, units_offline_recording=(INFRA,))
 _LANE_RUN_SECONDS = 600.0
+_CONFIG = 'dark-factory-orchestrator.yaml'
 _NOTHING: Mapping[str, str] = MappingProxyType({})
 
 
@@ -51,7 +55,7 @@ class _Project:
         self.checkout = self.dispatcher.checkout
         self.lane_tree = base / 'lane'
         git('worktree', 'add', '--detach', str(self.lane_tree), 'HEAD', cwd=self.checkout)
-        self._config = base / 'dark-factory-orchestrator.yaml'
+        self._config = base / _CONFIG
         self._config.write_text(yaml.dump({
             'project_root': str(self.lane_tree), 'verify_env': self.dispatcher.verify_env,
             'verify_cache': {'units_infra': 'auto', 'units_offline_recording': ['infra']},
@@ -79,8 +83,11 @@ class _Project:
         return detect
 
     def rows(self) -> list[dict]:
-        """What each recording's event says, oldest first, and its id."""
-        return EventStore(runs_db(self.checkout), run_id='reader').fetch_events_by_type(EventType.test_unit_recording)
+        """What each recording's event says, oldest first, and its id, whichever run wrote it."""
+        with contextlib.closing(sqlite3.connect(runs_db(self.checkout))) as conn:
+            found = conn.execute(
+                'SELECT id, data FROM events WHERE event_type = ? ORDER BY id', (EventType.test_unit_recording.value,))
+            return [{'id': event_id, 'data': json.loads(data)} for event_id, data in found]
 
     async def citing(self, *units: str) -> dict[str, list[int]]:
         """The events the live recordings of each of *units* cite."""
@@ -89,13 +96,15 @@ class _Project:
 
 
 @pytest.fixture
-def _one_path(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    """One PATH and one project root for the verify in this process and the command the lane starts."""
+def _started_alike(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """One PATH and one config file for the verify in this process and the command the lane starts: the config
+    lays its verify_env on both, and this suite's conftest names dark-factory's own."""
     monkeypatch.setenv('PATH', gate_path(os.environ['PATH']))
+    monkeypatch.setenv('ORCH_CONFIG_PATH', str(tmp_path / _CONFIG))
     monkeypatch.setenv('ORCH_PROJECT_ROOT', str(tmp_path / 'lane'))
 
 
-@pytest.mark.usefixtures('_one_path')
+@pytest.mark.usefixtures('_started_alike')
 async def test_row_29_a_verify_would_replay_what_only_the_offline_lane_recorded_and_traces_nothing(tmp_path: Path) -> None:
     project = _Project(tmp_path, _SCRIPTS)
 
@@ -123,7 +132,7 @@ async def test_row_29_a_verify_would_replay_what_only_the_offline_lane_recorded_
     assert (third['replayed'], third['no_verdict']) == (2, None), third
 
 
-@pytest.mark.usefixtures('_one_path')
+@pytest.mark.usefixtures('_started_alike')
 async def test_a_script_that_fails_is_not_recorded_and_is_no_failure_of_the_lanes_command(tmp_path: Path) -> None:
     project = _Project(tmp_path, (*_SCRIPTS, _FAILS), {_FAILS: 'echo "FAILED tests/t.py::test_a"\nexit 3\n'})
 

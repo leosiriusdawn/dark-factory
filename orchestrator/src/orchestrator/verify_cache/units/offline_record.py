@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import uuid
 from collections import Counter
 from collections.abc import Awaitable
 from dataclasses import dataclass
@@ -85,6 +86,11 @@ class _Ended:
     session: LegSession
 
 
+def new_run_id() -> str:
+    """The run id of one recording command, which its event and its recordings carry."""
+    return f'offline-record-{uuid.uuid4().hex[:12]}'
+
+
 def exit_status(outcome: RecordOutcome, *, lane_reads_no_verdict: bool) -> int:
     """What the command exits with for *outcome*: no verdict when there was nothing to do and the lane reads that."""
     if outcome is RecordOutcome.NOTHING_TO_DO:
@@ -97,6 +103,7 @@ async def record_offline(
     run_command: RunCommand = _run_cmd,
 ) -> RecordOutcome:
     """Record *what* into *access*'s registry, citing an event written to *events*."""
+    say(f'{what.unit_class.value} units of {what.tree}, recorded into {access.store.path}')
     unlisted = _not_to_record(what.unit_class, config)
     if unlisted is not None:
         return _said(RecordOutcome.NOTHING_TO_DO, unlisted)
@@ -177,7 +184,7 @@ def _why_failed(ran: _Ended, unit_class: TestUnitClass) -> str | None:
 
 def _say_what_ran(what: OfflineRecording, ran: _Ended) -> None:
     """The command's end and its units in numbers, and what went wrong with the cache in it."""
-    say(f'{what.unit_class.value} units of {what.tree}: exit {ran.exit_status}, output in {what.log_path}')
+    say(f'the command exited {ran.exit_status}, its output in {what.log_path}')
     report = ran.session.report
     if report is not None:
         decided = Counter(unit.decision for unit in report.units)
