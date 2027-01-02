@@ -150,6 +150,30 @@ class _Dispatcher:
         return host
 
 
+class _Overlapping:
+    """A verify of *dispatcher* whose one command leaves *left*, handed over at one point of another verify
+    and ended and admitted at a later one."""
+
+    def __init__(self, dispatcher: _Dispatcher, left: docs.SessionReport) -> None:
+        self._dispatcher, self._left = dispatcher, left
+        self._handed_over, self._may_end = asyncio.Event(), asyncio.Event()
+        self._running: asyncio.Task[TestUnitsRecord] | None = None
+
+    async def hand_over(self) -> None:
+        self._running = asyncio.create_task(
+            self._dispatcher.verify(self._left, before_it_ends=self._until_it_may_end))
+        await self._handed_over.wait()
+
+    async def end(self) -> None:
+        assert self._running is not None
+        self._may_end.set()
+        await self._running
+
+    async def _until_it_may_end(self) -> None:
+        self._handed_over.set()
+        await self._may_end.wait()
+
+
 @pytest.fixture
 def dispatcher(tmp_path: Path) -> _Dispatcher:
     return _Dispatcher(tmp_path)
@@ -277,6 +301,21 @@ class TestAFailedCanary:
             before_it_ends=lambda: dispatcher.verify(_CANARY_PASSED))
 
         assert (settled.no_verdict, settled.unbacked) == (NoVerdict.UNBACKED, (other_hosts.citation,))
+
+    @pytest.mark.asyncio
+    async def test_a_command_started_before_it_was_known_that_the_host_passed_again_brings_nothing(self, dispatcher):
+        passing = _Overlapping(dispatcher, _CANARY_PASSED)
+
+        async def fail_and_hand_over_the_next() -> None:
+            await dispatcher.verify(_CANARY_FAILED)
+            await passing.hand_over()
+
+        await dispatcher.verify(_CANARY_PASSED)
+        await dispatcher.verify(
+            report(), _recording(), before_its_last=fail_and_hand_over_the_next, before_it_ends=passing.end)
+
+        assert (await dispatcher.host()).canary_failing_since is None
+        assert (await dispatcher.store.snapshot()).runs == ()
 
     @pytest.mark.asyncio
     async def test_the_sessions_that_passed_it_since_the_failure_are_believed_whichever_ends_first(self, dispatcher):

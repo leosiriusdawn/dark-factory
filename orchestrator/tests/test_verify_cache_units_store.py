@@ -496,7 +496,7 @@ class TestHosts:
         await later.note_hosts(verify_record(reported(_PASSED, started_at=NOW + _HOUR)))
         passing = await _host(later)
         assert (passing.canary_passed_at, passing.canary_failing_since, passing.canary_failed_at) == (NOW + _HOUR, None, NOW)
-        assert passing.canary_recovered_at == NOW + _HOUR
+        assert passing.canary_recovered_at == NOW + 2 * _HOUR
 
     @pytest.mark.asyncio
     async def test_of_two_sessions_of_one_verify_the_failed_canary_counts(self, store):

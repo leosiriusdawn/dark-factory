@@ -179,6 +179,10 @@ class LegSession:
     def canary_failed(self) -> bool:
         return self.report is not None and self.report.canary is CanaryState.FAILED
 
+    @property
+    def canary_passed(self) -> bool:
+        return self.report is not None and self.report.canary is CanaryState.PASSED
+
     def event_fields(self) -> dict[str, Any]:
         return {
             'module': self.module, 'leg': self.leg.value, 'ending': self.use.value,
@@ -262,8 +266,7 @@ class TestUnitsRecord:
         """When each session was handed over whose canary passed."""
         return tuple(
             session.started_at for session in self.sessions
-            if session.started_at is not None and session.report is not None
-            and session.report.canary is CanaryState.PASSED
+            if session.started_at is not None and session.canary_passed
         )
 
     @property

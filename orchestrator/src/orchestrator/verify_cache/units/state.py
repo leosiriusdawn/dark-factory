@@ -30,7 +30,7 @@ from orchestrator.verify_cache.units.documents import (
     rust_unit_program,
 )
 from orchestrator.verify_cache.units.pins import Pin, PinSubject
-from orchestrator.verify_cache.units.verify_record import TestUnitsRecord
+from orchestrator.verify_cache.units.verify_record import LegSession, TestUnitsRecord
 
 #: How many tasks a class files a day, its summaries apart (A8.6 Storms).
 TASKS_A_DAY: Final = 10
@@ -150,9 +150,9 @@ class ClassRecord:
 @dataclass(frozen=True)
 class HostRecord:
     """The loop's record of one host: when its canary last passed, since when it fails, when it last
-    failed and the start of the first session that passed it since, how many verifies in a row could
-    not use the cache (R1), and when it last ran a verify that asked something of the cache, and a
-    merge verify that did."""
+    failed and when the first pass since was admitted, how many verifies in a row could not use the
+    cache (R1), and when it last ran a verify that asked something of the cache, and a merge verify
+    that did."""
 
     host: str
     canary_passed_at: datetime | None = None
@@ -508,25 +508,25 @@ def canary_due(host: HostRecord | None, now: datetime) -> bool:
     )
 
 
-def trusted(host: HostRecord | None, started_at: datetime) -> bool:
-    """Whether what a session of *host* handed over at *started_at* brought may be believed: its host
-    never failed its canary, or the session started no earlier than the first that passed it since
-    the last failure. One that started between the two may not: whether its canary is due was decided
-    when its verify was prepared, so it need not have run one. A failure is dated when its report was
-    admitted, and a pass when its session started."""
-    if host is None or host.canary_failed_at is None:
+def trusted(host: HostRecord, session: LegSession) -> bool:
+    """Whether what *session* of *host* brought may be believed. Once the host has failed its canary, it
+    may only when the session started after the last failure and passed its own, or started no earlier
+    than another session's pass was admitted. Until then that pass may still be to come, and the
+    session need not have run a canary: whether one is due was decided when its verify was prepared."""
+    started_at, failed_at, recovered_at = session.started_at, host.canary_failed_at, host.canary_recovered_at
+    if started_at is None:
+        return False
+    if failed_at is None or session.canary_passed and started_at > failed_at:
         return True
-    return host.canary_recovered_at is not None and started_at >= host.canary_recovered_at
+    return recovered_at is not None and started_at >= recovered_at
 
 
 def believed(verify: TestUnitsRecord, host: HostRecord | None) -> TestUnitsRecord:
     """*verify* with only its trusted sessions, *host* being its host's record (None: no row)."""
     if host is None:
         return verify
-    return dataclasses.replace(verify, sessions=tuple(
-        session for session in verify.sessions
-        if session.started_at is not None and trusted(host, session.started_at)
-    ))
+    return dataclasses.replace(
+        verify, sessions=tuple(session for session in verify.sessions if trusted(host, session)))
 
 
 def suspect_since(host: HostRecord, verify: TestUnitsRecord) -> datetime | None:
@@ -557,16 +557,18 @@ def canary_failed(host: HostRecord, now: datetime) -> HostMoved:
     ),))
 
 
-def canary_passed(host: HostRecord, started_at: datetime) -> HostRecord:
-    """*host* after its canary passed in a session handed over at *started_at*, unless that session
-    started no later than the last failure, when its pass says nothing."""
+def canary_passed(host: HostRecord, started_at: datetime, now: datetime) -> HostRecord:
+    """*host* after a report admitted *now* said that its canary passed in a session handed over at
+    *started_at*, unless that session started no later than the last failure, when its pass says
+    nothing. The canary ran somewhere between the two instants. So the pass is dated by the first, lest
+    it vouch for more than it saw, and the host's recovery by the second."""
     if host.canary_failed_at is not None and started_at <= host.canary_failed_at:
         return host
     passed_at = started_at if host.canary_passed_at is None else max(started_at, host.canary_passed_at)
     passed = dataclasses.replace(host, canary_passed_at=passed_at, canary_failing_since=None)
     if host.canary_failed_at is None:
         return passed
-    return dataclasses.replace(passed, canary_recovered_at=min(started_at, host.canary_recovered_at or started_at))
+    return dataclasses.replace(passed, canary_recovered_at=host.canary_recovered_at or now)
 
 
 def canaries_noted(host: HostRecord, verify: TestUnitsRecord, now: datetime) -> HostMoved:
@@ -574,7 +576,7 @@ def canaries_noted(host: HostRecord, verify: TestUnitsRecord, now: datetime) -> 
     moved = canary_failed(host, now) if verify.canary_failed else HostMoved(host)
     record = moved.record
     for started_at in verify.canary_passes:
-        record = canary_passed(record, started_at)
+        record = canary_passed(record, started_at, now)
     return HostMoved(record, moved.notices)
 
 

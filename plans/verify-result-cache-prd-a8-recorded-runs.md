@@ -465,14 +465,16 @@ the project builds and runs everything. A canary that has not ended after five m
 that ends with its canary still due could not use the cache: it says so among its faults and counts towards
 R1's three in a row, so a host on which the project always gives up before the canary ends is reported.
 
-The dispatcher learns of a failure from a report, while other sessions of that host run. It dates a failure when
-it admits the report, and a pass when the session started. Once a host has failed, a session counts only if it
-started no earlier than the first session that passed the canary after that failure. Starting after the failure is
-not enough: whether the canary is due is decided once per verify, so a later command of a verify prepared before
-the failure runs none. Now and then a sound session is thrown away. What such a session found is not filed
-either: where observing is broken, a divergence says nothing about the test. A session that started after the
-failed one may have passed and been admitted before it. That pass does not vouch for what came before the
-failure, so then everything the host ever recorded is evicted.
+The dispatcher learns of a failure or a pass from a report, while other sessions of that host run. It dates a
+failure when it admits the report, and a pass when the session started. Once a host has failed, a session counts
+only if it started after that failure and passed the canary itself, or if it started no earlier than the first
+pass since was admitted. Starting after the failure is not enough: whether the canary is due is decided once per
+verify, so a later command of a verify prepared before the failure runs none. Nor is starting after the session
+that passed: that one runs the canary at its first call, which may come much later, and the host may have been
+repaired only then. Now and then a sound session is thrown away. What such a session found is not filed either:
+where observing is broken, a divergence says nothing about the test. A session that started after the failed one
+may have passed and been admitted before it. That pass does not vouch for what came before the failure, so then
+everything the host ever recorded is evicted.
 
 This is weaker evidence than it looks. A missed input shows only when a test that would have replayed fails,
 and few fail: on verify-trial 16 Rust tests in seven days, all in task verifies. The spot check, which never

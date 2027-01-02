@@ -13,6 +13,8 @@ from _verify_cache_units_sessions import divergence, report, reported, verify_re
 from orchestrator.verify_cache.units import documents as docs
 from orchestrator.verify_cache.units import pins, state
 from orchestrator.verify_cache.units.state import Condition, NoticeKind
+from orchestrator.verify_cache.units.verify_record import LegSession, OffReason
+from orchestrator.verify_evidence import Leg
 
 RUST = docs.TestUnitClass.RUST
 INFRA = docs.TestUnitClass.INFRA
@@ -278,8 +280,14 @@ class TestStorms:
         assert sorted(_kinds(moved)) == [NoticeKind.STATE_CHANGED, NoticeKind.STORM]
 
 
-#: Its canary failed an hour ago, and has passed since in a session that started now.
-_RECOVERED = _host(canary_passed_at=NOW, canary_failed_at=NOW - HOUR, canary_recovered_at=NOW)
+#: Its canary failed an hour ago and has passed since, in a session that started half an hour ago and was admitted now.
+_RECOVERED = _host(canary_passed_at=NOW - HOUR / 2, canary_failed_at=NOW - HOUR, canary_recovered_at=NOW)
+_FAILING = _host(canary_failing_since=NOW - HOUR, canary_failed_at=NOW - HOUR)
+_NOT_DUE, _PASSED = docs.CanaryState.NOT_DUE, docs.CanaryState.PASSED
+
+
+def _started(at: datetime, canary: docs.CanaryState = _NOT_DUE) -> LegSession:
+    return reported(report(canary=canary), started_at=at)
 
 
 class TestTheCanaryOfAHost:
@@ -293,28 +301,39 @@ class TestTheCanaryOfAHost:
     def test_is_due_once_a_day_and_while_it_fails(self, host, due):
         assert state.canary_due(host, NOW) is due
 
-    @pytest.mark.parametrize(('host', 'started_at', 'trusted'), [
-        (None, NOW, True),
-        (_host(), NOW, True),
-        (_host(canary_failing_since=NOW - HOUR, canary_failed_at=NOW - HOUR), NOW, False),
-        (_RECOVERED, NOW - HOUR + SECOND, False),
-        (_RECOVERED, NOW, True),
-    ], ids=['no-row', 'never-failed', 'failing', 'started-before-the-pass-that-ended-the-failure', 'started-with-it'])
-    def test_trusts_only_a_session_that_started_no_earlier_than_the_pass_that_ended_its_last_failure(
-        self, host, started_at, trusted,
+    @pytest.mark.parametrize(('host', 'session', 'trusted'), [
+        (_host(), _started(NOW), True),
+        (_FAILING, _started(NOW), False),
+        (_FAILING, _started(NOW, _PASSED), True),
+        (_FAILING, _started(NOW - HOUR, _PASSED), False),
+        (_RECOVERED, _started(NOW - SECOND), False),
+        (_RECOVERED, _started(NOW), True),
+        (_RECOVERED, _started(NOW - SECOND, _PASSED), True),
+        (_RECOVERED, _started(NOW - HOUR, _PASSED), False),
+    ], ids=[
+        'never-failed', 'failing', 'passed-its-own-since', 'passed-its-own-no-later-than-the-failure',
+        'started-before-the-pass-was-admitted', 'started-once-it-was', 'passed-its-own-before-it-was',
+        'recovered-and-passed-its-own-no-later-than-the-failure',
+    ])
+    def test_after_its_failure_trusts_a_session_that_passed_its_own_or_started_once_a_pass_was_admitted(
+        self, host, session, trusted,
     ):
-        assert state.trusted(host, started_at) is trusted
+        assert state.trusted(host, session) is trusted
 
-    def test_a_later_daily_pass_leaves_a_session_trusted_that_started_before_it(self):
-        later = state.canary_passed(_RECOVERED, NOW + DAY)
+    def test_trusts_no_session_that_was_never_handed_over(self):
+        assert not state.trusted(_host(), LegSession.off('alpha', Leg.TEST, OffReason.FORCED_OFF))
+
+    def test_a_later_pass_leaves_a_session_trusted_that_started_before_it_was_admitted(self):
+        later = state.canary_passed(_RECOVERED, NOW + DAY, NOW + DAY + HOUR)
 
         assert later.canary_passed_at == NOW + DAY
-        assert state.trusted(later, NOW)
+        assert state.trusted(later, _started(NOW))
 
-    def test_of_the_passes_since_the_failure_the_earliest_started_ends_it(self):
-        two_passes = state.canary_passed(_RECOVERED, NOW - SECOND)
+    def test_a_pass_is_dated_by_its_sessions_start_and_the_hosts_recovery_by_its_admission(self):
+        passed = state.canary_passed(_FAILING, NOW - HOUR / 2, NOW)
 
-        assert state.trusted(two_passes, NOW - SECOND) and not state.trusted(two_passes, NOW - 2 * SECOND)
+        assert (passed.canary_passed_at, passed.canary_failing_since, passed.canary_recovered_at) == (
+            NOW - HOUR / 2, None, NOW)
 
     @pytest.mark.parametrize(('passed_at', 'failed', 'since'), [
         (None, [NOW], None),
@@ -334,8 +353,9 @@ class TestTheCanaryOfAHost:
     def test_a_failure_after_a_pass_ends_the_trust_of_every_session_known(self):
         failed = state.canary_failed(_RECOVERED, NOW + HOUR).record
 
-        assert not state.trusted(failed, NOW + 2 * HOUR)
-        assert not state.trusted(state.canary_passed(failed, NOW + 3 * HOUR), NOW + 2 * HOUR)
+        assert not state.trusted(failed, _started(NOW + 2 * HOUR))
+        assert not state.trusted(
+            state.canary_passed(failed, NOW + 2 * HOUR, NOW + 3 * HOUR), _started(NOW + 2 * HOUR))
 
 
 class TestRules:
