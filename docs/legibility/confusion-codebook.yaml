@@ -1867,6 +1867,35 @@ entries:
     manifested_phase: recon
     note: A recon-stage record (task 1276) cites billing/slow_lane.py, which the digest shows does not exist on main. The reference is to a nonexistent path, the pattern this entry describes. Phase is inferred from agent_class recon; the digest does not show where the task was filed.
     evidence_quote: billing/slow_lane.py does not exist on main 0df73f8ae; the lane is src/solar_challenge_platform/ci/billing_drift_lane.py
+  - date: '2027-01-01'
+    project: dark_factory
+    session: 0ac35a31-90df-4b90-8401-07118f904dea
+    origin_phase: unknown
+    manifested_phase: recon
+    invariant_violated: corroborate-before-acting
+    note: Task 1276's description names billing/slow_lane.py, which does not exist on main. The reconciliation record shows the premise was never checked against the tree, so the task carried a nonexistent path.
+    evidence_quote: billing/slow_lane.py does not exist on main 0df73f8ae; the lane is src/solar_challenge_platform/ci/billing_drift_lane.py.
+  - date: '2027-01-01'
+    project: dark_factory
+    session: fd3b9d83-1ca7-48f1-9062-1ed3a5d1d96c
+    origin_phase: unknown
+    manifested_phase: recon
+    note: Recon observed that a task spec names a symbol (_register_skip) that does not exist in the code, which is a task filed against a nonexistent symbol.
+    evidence_quote: that name appears in some task specs but does not exist in code
+  - date: '2027-01-01'
+    project: dark_factory
+    session: d29478f8-a7c6-4b17-9201-716b6238799e
+    origin_phase: recon
+    manifested_phase: recon
+    note: A recon-stage suggestion names a code path that does not exist in the repo (the real path is orchestrator/src/orchestrator/agents/roles.py). The premise was not checked against the tree before it was emitted.
+    evidence_quote: The path it gives, `dark-factory orchestrator/agents/roles.py`, does not exist in the dark-factory repo, though.
+  - date: '2027-01-01'
+    project: dark_factory
+    session: 68f49d47-0d28-4d4b-91a6-5d0b737b8632
+    origin_phase: architect
+    manifested_phase: recon
+    note: Pending tasks name a test file in metadata.files that does not exist on main, so the task premise was never verified against the tree at filing or dispatch.
+    evidence_quote: tests/unit/surface_forms_helper/test_surface_form.py does not exist on main, though several pending tasks (task 912 among them) name it in metadata.files.
   last_seen_runs:
   - census-dark_factory-20261024
   - census-dark_factory-20261210
@@ -4520,6 +4549,13 @@ entries:
     origin_phase: unknown
     manifested_phase: unknown
     note: Weak match. Four darkfactorypathscopeviolation guard trips (turns 261, 328, 339, 944). The digest does not show whether these were true or false positives, so this is a correlation only and not an adjudicated over-fire.
+  - date: '2027-01-01'
+    project: dark_factory
+    session: 6eb6e470-164e-4a9b-9a52-20f65c11a5b3
+    origin_phase: recon
+    manifested_phase: recon
+    note: The DarkFactoryPathScopeViolation guard at submit_task rejects a task because a path-like token in its prose belongs to another project's ownership map. The digest describes this as a rejection of a task that referenced billing/slow_lane.py, which is the prose-token over-firing mechanism the entry names.
+    evidence_quote: 'fused-memory submit_task runs a DarkFactoryPathScopeViolation guard over the task title/description/details: any path-like token attributable to another project''s ownership map is rejected before a ticket is written. On 2026-07-01 a task was rejected because it...'
 - id: oneoff-2026-07-02
   title: 'Implementer twice re-built the explicitly forbidden _xdist_resilience custom scheduler (task 1907) — model negative-instruction attractor; mitigate mechanically: lead descriptions '
   severity: low
@@ -4705,6 +4741,13 @@ entries:
     manifested_phase: recon
     note: 'Same family as the CLAUDE.md missing-repo-map entry: a path that omits the src/<pkg> layer of the package''s double-nested layout. The digest shows a suggested path that drops the src/ segment, and that path does not resolve. The digest does not show which document or agent produced the suggestion, so origin_phase is unknown.'
     evidence_quote: The path it gives, `dark-factory orchestrator/agents/roles.py`, does not exist in the dark-factory repo, though. The file is `orchestrator/src/orchestrator/agents/roles.py`, and that is how DF's own docs cite it
+  - date: '2027-01-01'
+    project: dark_factory
+    session: 0f38407c-0e8b-4208-a695-eb66a60181f4
+    origin_phase: unknown
+    manifested_phase: recon
+    note: 'The digest shows a wrong-first-path lookup caused by the <pkg>/src/<pkg> double-nesting: the suggested path omits the src/ segment and does not exist, while the real file sits under orchestrator/src/orchestrator/. The digest does not show the CLAUDE.md repo-map gap itself, and the origin of the wrong path is not visible, so origin_phase is unknown.'
+    evidence_quote: The path it gives, `dark-factory orchestrator/agents/roles.py`, does not exist in the dark-factory repo, though. The file is `orchestrator/src/orchestrator/agents/roles.py`, and that is how DF's own docs cite it (20 times under docs/).
   last_seen_runs:
   - census-dark_factory-20261024
 - id: oneoff-2026-07-08
@@ -4872,6 +4915,14 @@ entries:
     manifested_phase: unknown
     note: The agent records that an earlier deviation verdict is now false and appends a correction rather than reconciling the stale entry. Match is on a ledger record, not an analysis doc, so confidence is moderate.
     evidence_quote: 'The deviation I recorded on step 18 says a raise was authorized, which is no longer true, so I''m appending the correction:'
+  - date: '2027-01-01'
+    project: dark_factory
+    session: 2ff328bf-dac5-43a8-83a1-1c87b46668c5
+    origin_phase: recon
+    manifested_phase: recon
+    invariant_violated: one-fact-one-home
+    note: The agent appended an amendment to a memory completion record instead of rewriting the original, so the original's contradicted claim stays in place beside the correction.
+    evidence_quote: I added an amendment (`d1a47137`) to the 13156 completion record saying `probe_13156.rs` was not delivered. I didn't rewrite the long original.
 - id: entry-cand-20260721-1
   title: Deferred MCP tool called before ToolSearch discovery guesses params and fails validation
   severity: medium
@@ -11739,6 +11790,13 @@ entries:
     manifested_phase: unknown
     note: 'Same mechanism as the entry title: a Python import inside a task worktree fails with ModuleNotFoundError because the worktree''s interpreter lacks the dependency. The digest does not show the architect explore phase the title names, so both phases are left unknown.'
     evidence_quote: 'ModuleNotFoundError: No module named ''pydantic'''
+  - date: '2027-01-01'
+    project: dark_factory
+    session: 8555a73b-16eb-4a6e-9640-ed29ccdd3cf8
+    origin_phase: unknown
+    manifested_phase: recon
+    note: A fresh task worktree has no .venv, so a command run there fails with ModuleNotFoundError. The entry's title is architect-specific, but the digest shows the same mechanism in a recon session. Match is on mechanism, not on agent class.
+    evidence_quote: 'a fresh task worktree that has no .venv. Run there, the command exits 1 with "ModuleNotFoundError: No module named ''yaml''"'
   last_seen_runs:
   - census-dark_factory-20261017
   - census-dark_factory-20261024
@@ -32460,6 +32518,13 @@ entries:
     manifested_phase: unknown
     note: An ad-hoc probe script builds a VerifyRunnerConfig from a dict that omits the required git_remote field, so the agent guessed the model's shape. The failure is a pydantic ValidationError rather than the AttributeError/KeyError named in the title, but the guessed-shape mechanism is the same.
     evidence_quote: "1 validation error for VerifyRunnerConfig\ngit_remote\n  Field required [type=missing, input_value={'name': 'laptop', 'ssh_host': 'laptop.invalid'}, input_type=dict]"
+  - date: '2027-01-01'
+    project: dark_factory
+    session: 2cb966b6-6d1b-4bc5-a1b1-c1cc80c4b7b4
+    origin_phase: unknown
+    manifested_phase: unknown
+    note: An ad-hoc probe script guessed a structured model's constructor argument (agent_type) instead of the real field (agent_role) and failed with TypeError. This is the same guessed-model-shape mechanism as the entry, though the failure is a TypeError rather than the AttributeError/KeyError named in its title.
+    evidence_quote: 'TypeError: Escalation.__init__() got an unexpected keyword argument ''agent_type''. Did you mean ''agent_role''?'
   filing: filed
   sighting_fits:
   - session: f1154480-89f5-4ca7-9cbc-1fe4c2063152/subagents/agent-aa6b3cafe5cc96b68
@@ -32736,6 +32801,13 @@ entries:
     manifested_phase: verify
     note: The quoted diagnosis says the verify path loads the default config rather than the project's orchestrator.yaml, so bare pytest/ruff/pyright run and fail as command-not-found. This matches the fallback-profile mechanism in the entry title.
     evidence_quote: 'the harness fast-verify fails rc=127 with bare `pytest`/`ruff`/`pyright`: command not found, the root cause is the dark-factory verify path loading the DEFAULT OrchestratorConfig instead of know-live''s /home/leo/src/know-live/orchestrator.yaml'
+  - date: '2027-01-01'
+    project: dark_factory
+    session: 8d3849df-add0-4a7e-9a8d-c476981b29dc
+    origin_phase: verify
+    manifested_phase: recon
+    note: The verify fallback profile (verify.py, with config=None) emits bare pytest/ruff/pyright commands that are not on the daemon PATH, so every task on the __fallback__ profile fails as command-not-found. The digest shows this mechanism directly and ties it to the fallback profile.
+    evidence_quote: verify.py:1022-1024 emits bare pytest/ruff/pyright → "command not found" (tools only in the project .venv, not on daemon PATH). Hits EVERY task taking the __fallback__ profile (root-file / no-module-match diffs).
   filed_tickets:
   - ticket: null
     project_root: /home/leo/src/dark-factory
@@ -33936,6 +34008,76 @@ entries:
     evidence_quote: '## Not Found
 
       - (record 126) [does not exist] ...level retain-and-tag will NOT be built (it needs a node-property primitive that does not exist, and two same-named nodes is itself a recall/accuracy defect); the 2026-07-29 retain-and-tag ruling stays Mem0-only'
+  - date: '2027-01-01'
+    project: dark_factory
+    session: f1a9f0a9-ea0d-43a4-a1cd-3fd33b0693c8
+    origin_phase: unknown
+    manifested_phase: unknown
+    note: not_found fired on docstring and documentation prose quoted from source files (records 199, 453, 501), not on a failed command. The digest-side detector matched text, not a real failure.
+    evidence_quote: '(record 453) [does not exist] 15:    """Raised when a subprocess cannot start because its ``cwd`` does not exist.'
+  - date: '2027-01-01'
+    project: dark_factory
+    session: dd6b1618-b1e8-4259-9ef5-28777d0772cc
+    origin_phase: unknown
+    manifested_phase: unknown
+    note: The not_found signal fired on text quoted from documentation or source prose (records 79, 133, 239, 312), not on failed commands. Only record 44 (cat of a missing .task/plan.json) is an actual failed command.
+    evidence_quote: "(record 79) [does not exist] 244\t    An image is a commit or a digest; None means the thing does not exist."
+  - date: '2027-01-01'
+    project: dark_factory
+    session: 5201f4c6-90de-47c2-aeeb-6d06d80530c5
+    origin_phase: unknown
+    manifested_phase: unknown
+    note: All five not_found signals fire on the phrase 'does not exist' inside documentation or code-comment prose, not on failed commands. The digest shows zero tool_error counts and no failed command, so the signal is a false positive from quoted prose, which is the mechanism this entry names.
+    evidence_quote: '- (record 196) [does not exist] # wedged lane that does not exist. CancelledError derives from'
+  - date: '2027-01-01'
+    project: dark_factory
+    session: e45a7dd9-e466-41c8-93ea-374900892ec0
+    origin_phase: unknown
+    manifested_phase: recon
+    note: Both not_found signals fire on 'does not exist' text quoted from source comments and docstring prose, not on failed commands. Record 47 quotes a test comment about a hermetic absent-uv path, and record 99 quotes a script description that refuses a nonexistent path.
+    evidence_quote: scripts/tests/test_load_threshold_calibration.py sets `_ABSENT_UV_BIN = Path('/nonexistent/hermetic-uv/uv')` precisely to stay hermetic
+  - date: '2027-01-01'
+    project: dark_factory
+    session: 9e68ddee-45a0-4699-9157-67283ee098c0
+    origin_phase: unknown
+    manifested_phase: recon
+    note: 'The digest''s not_found signal fired on a ''does not exist'' phrase quoted inside report prose about git staging, not on a failed command. The session''s own signal_counts show not_found: 2 and no tool_error, so the only evidence is the quoted text.'
+    evidence_quote: '...task/plan.json` exits 1) and git''s core.hooksPath is `hooks`, a directory that does not exist in the worktree, so no pre-commit hook strips it either.'
+  - date: '2027-01-01'
+    project: dark_factory
+    session: f52796e8-1041-43f8-8b3c-271ebb8abf70
+    origin_phase: unknown
+    manifested_phase: recon
+    note: The not_found signal fired on 'does not exist' text quoted from a recon task record's conditional note, not from a failed command. The digest shows no actual failed lookup, so the signal is a false positive from quoted text.
+    evidence_quote: 'Do this only after task 159 has merged: project_pages.py does not exist on main before then.'
+  - date: '2027-01-01'
+    project: dark_factory
+    session: 8e6784e8-e606-4440-a9fb-73084760411e
+    origin_phase: unknown
+    manifested_phase: recon
+    note: The sole not_found signal fired on prose quoted from a test-file comment, not on a failed command. The quoted text is 'does not exist' rather than command-not-found wording, so the match is on the mechanism (not_found firing on quoted prose) rather than the exact phrasing. n_user_turns is 0 and no other signal counter fired.
+    evidence_quote: That includes an explicit path that does not exist, where the exec fails with ENOENT and no toolchain ever runs.
+  - date: '2027-01-01'
+    project: dark_factory
+    session: 394f68f3-6a45-45a8-9294-c757c6a7f1b1
+    origin_phase: unknown
+    manifested_phase: unknown
+    note: 'The not_found signal fired on a ''[does not exist]'' marker that sits inside quoted documentation prose (a recorded memory note about RED-commit ruff ordering), not on an actual failed command. This is the same mechanism the entry names: the signal fires on text quoted from documentation rather than a real failure. Phases are unknown because the evidence does not show which stage produced the quoted text.'
+    evidence_quote: '- (record 61) [does not exist] ...rder error in a RED test commit is expected when the test imports a module that does not exist yet: ruff classes the missing module as third-party.'
+  - date: '2027-01-01'
+    project: dark_factory
+    session: 388ad218-d920-46ea-9fc5-2247dd768dba
+    origin_phase: unknown
+    manifested_phase: recon
+    note: The not_found signal fired on a quoted memory/record body that describes a symbol's absence in prose. No command actually failed, so the digest's not_found detector fired on prose rather than a real failed lookup.
+    evidence_quote: '[does not exist] ...e entry for the branch.\nTask 183 was cancelled, and _build_grid_charge_context does not exist on main.'
+  - date: '2027-01-01'
+    project: dark_factory
+    session: 0f8b0bd6-ead1-443b-8d62-4d46ee4e4a37
+    origin_phase: unknown
+    manifested_phase: unknown
+    note: The not_found signal fired on a prose sentence describing a runs.db condition, not on an actual failed command, which is the mechanism this entry names. The match is on the signal-firing mechanism; the digest text is not literally command-not-found output.
+    evidence_quote: '[does not exist] violation or refused, 2 when the runs.db does not exist (it is never created).'
 - id: entry-cand-20261214-4
   title: Offline-lane pass detector files a missing-dependency import failure as an unconfirmable test verdict
   severity: low
@@ -54372,6 +54514,19 @@ candidates:
     origin_phase: unknown
     manifested_phase: recon
     evidence_quote: ntimeError(\"Could not determine home directory.\") for a ~user form whose user does not exist, e.g. a typo like \"~leoo/.local/bin/t3\". pydantic passes only ValueError and AssertionError from a validator through as a ValidationError, so this RuntimeError comes out of load_settings bare
+- id: cand-20270101-1
+  title: Git pathspec equality check passes vacuously when a scoped path does not yet exist at the ref
+  cause: '`git diff`/`git grep` scoped to a pathspec exits 0 when a path in the pathspec is absent at the ref, so a check built on it is green before and after a merge and cannot detect the change it is meant to guard. The stale-scope lint (shared/delivered_check_scope.py::stale_scope_paths) only flags REMOVED and SYS_MODULES_SHIM paths, leaving this case unflagged.'
+  area: verify
+  first_seen: '2027-01-01'
+  disposition: pending
+  sightings:
+  - date: '2027-01-01'
+    project: dark_factory
+    session: 41272a35-0d08-468b-ba26-f73a38a1dd59
+    origin_phase: unknown
+    manifested_phase: recon
+    evidence_quote: '`ep -E -e <pattern> main -- <paths>`, and it exits 0 when a path in the pathspec does not exist yet at the ref, so the check is green before and after the merge. dark-factory''s stale-scope lint (shared/delivered_check_scope.py::stale_scope_paths) flags only REMOVED and SYS_MODULES_SHIM paths, n'
 historical_backfill:
   run_id: census-dark_factory-20261024
   unmatched_task_ids:
