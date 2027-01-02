@@ -13983,7 +13983,7 @@ class SpeculativeMergeWorker:
         )
         await self._teardown_verify_task(
             claimed.lease, claimed.task, entry.item.request.task_id,
-            cancel=VerifyCancel.of(VerifyCancelCause.TIP_ADOPTED, entry),
+            cancel=VerifyCancel.of(VerifyCancelCause.TIP_ADOPTED, entry, claimed.lease),
         )
         if entry.verify_task is claimed.task:
             entry.verify_task = None
