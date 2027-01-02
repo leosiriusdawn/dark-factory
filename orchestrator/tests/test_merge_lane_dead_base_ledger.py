@@ -23,7 +23,7 @@ from orchestrator.merge_lane.dead_base_ledger import (
     VerdictVoided,
     VoidPoint,
 )
-from orchestrator.merge_lane.types import RemergeBase
+from orchestrator.merge_lane.pipeline_items import RemergeBase
 from orchestrator.merge_verify_facts import RemergeReason
 
 _HEAD = DeadBaseKiller(DeadBaseSite.HEAD_FAILED, '7')

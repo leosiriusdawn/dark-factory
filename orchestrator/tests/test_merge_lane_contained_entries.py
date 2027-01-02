@@ -28,16 +28,15 @@ from orchestrator.merge_lane.contained_entries import (
     entries_to_adopt,
     run_rests_on_main,
 )
-from orchestrator.merge_lane.types import (
+from orchestrator.merge_lane.pipeline_items import (
     ChainResult,
     DecidedItem,
     InflightEntry,
     InflightStatus,
     InflightVerifyResult,
-    MergeOutcome,
-    MergeRequest,
     RealMergeItem,
 )
+from orchestrator.merge_lane.types import MergeOutcome, MergeRequest
 from orchestrator.merge_lane.vouching_verdict import Vouch, VouchingVerdict
 
 _MAIN = 'c-main'

@@ -26,7 +26,8 @@ from orchestrator.branch_stack import StackBaseLedger
 from orchestrator.config import GitConfig, OrchestratorConfig
 from orchestrator.git_ops import GitOps
 from orchestrator.merge_lane.liveness import release_chain_build_lane
-from orchestrator.merge_lane.types import ChainResult, GroupMergeRequest
+from orchestrator.merge_lane.pipeline_items import ChainResult
+from orchestrator.merge_lane.types import GroupMergeRequest
 from orchestrator.merge_lane.worker import MergeRequest, build_chain
 
 pytestmark = pytest.mark.medium

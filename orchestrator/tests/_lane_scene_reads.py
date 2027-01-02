@@ -12,7 +12,7 @@ from pathlib import Path
 from _stacked_repo import git
 
 from orchestrator.merge_lane import MergeLane
-from orchestrator.merge_lane.types import AnchorPending
+from orchestrator.merge_lane.pipeline_items import AnchorPending
 
 
 async def landed_task_files(repo: Path) -> list[str]:

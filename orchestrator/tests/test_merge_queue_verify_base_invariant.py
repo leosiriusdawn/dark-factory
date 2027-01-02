@@ -55,10 +55,9 @@ from test_merge_queue_two_layer_integration import _make_merged_item
 from orchestrator.config import GitConfig, OrchestratorConfig
 from orchestrator.git_ops import GitOps, MergeResult
 from orchestrator.merge_lane.dead_base_ledger import DeadBaseKiller, DeadBaseSite
-from orchestrator.merge_lane.types import (
+from orchestrator.merge_lane.pipeline_items import (
     InflightStatus,
     RemergeBase,
-    RemergeReason,
     VerifyBaseDivergenceKind,
 )
 from orchestrator.merge_lane.worker import (
@@ -72,6 +71,7 @@ from orchestrator.merge_lane.worker import (
     SpeculativeItem,
     SpeculativeMergeWorker,
 )
+from orchestrator.merge_verify_facts import RemergeReason
 
 pytestmark = pytest.mark.medium
 

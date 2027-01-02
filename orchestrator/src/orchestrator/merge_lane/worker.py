@@ -241,6 +241,40 @@ from orchestrator.merge_lane.main_health_probe import (
 )
 from orchestrator.merge_lane.member_redrive import MemberRedriveOutcome, MemberRedriver
 from orchestrator.merge_lane.outcome_facts import ConflictBase, ConflictEvidence
+from orchestrator.merge_lane.pipeline_items import (
+    NO_DEEP_PLACEMENT,
+    AnchorPending,
+    CapPermit,
+    ChainPlan,
+    ChainResult,
+    Decided,
+    DecidedItem,
+    DeepPlacement,
+    HeldWorktree,
+    InflightEntry,
+    InflightEntrySlot,
+    InflightStatus,
+    InflightVerifyResult,
+    LandingCandidate,
+    MergedOk,
+    NoHost,
+    ParkedDispatch,
+    PendingGate,
+    RealMergeItem,
+    RemergeBase,
+    SoloVerifyResult,
+    SpecPermit,
+    SpeculativeItem,
+    VerifyBaseDivergence,
+    VerifyWorktreeHandle,
+    carry_cas_retries,
+    chain_links_vouch,
+    fell_to_main,
+    item_merge_wt,
+    landing_typecheck_coverage,
+    own_verify_passed,
+    rests_on_base,
+)
 from orchestrator.merge_lane.ports import (
     NULL_FINALIZED_SINK,
     NULL_UNAWAITED_LANDING_SINK,
@@ -319,56 +353,24 @@ from orchestrator.merge_lane.train_cancel import (
 )
 from orchestrator.merge_lane.typecheck_coverage import TypecheckCoverage
 from orchestrator.merge_lane.types import (
-    NO_DEEP_PLACEMENT,
-    AnchorPending,
-    CapPermit,
-    ChainPlan,
-    ChainResult,
-    Decided,
-    DecidedItem,
-    DeepPlacement,
     EscalationRecord,
     GroupMergeRequest,
-    HeldWorktree,
-    InflightEntry,
-    InflightEntrySlot,
     InFlightMergeRegistry,
-    InflightStatus,
-    InflightVerifyResult,
     ItemLifecycleState,
-    LandingCandidate,
     LaneTimingBudgets,
     MainHealthAutoHealRegistry,
     MergeBounceRegistry,
     MergeCancelRefusal,
     MergeCancelVerdict,
-    MergedOk,
     MergeLaneName,
     MergeOutcome,
     MergeRequest,
-    NoHost,
     OperatorMergeCancel,
     OutcomeKind,
-    ParkedDispatch,
-    PendingGate,
-    RealMergeItem,
     RelaneOutcome,
-    RemergeBase,
-    SoloVerifyResult,
-    SpecPermit,
-    SpeculativeItem,
     SubmitterLane,
     TrainCallbackFactory,
-    VerifyBaseDivergence,
-    VerifyWorktreeHandle,
-    carry_cas_retries,
-    chain_links_vouch,
-    fell_to_main,
-    item_merge_wt,
-    landing_typecheck_coverage,
-    own_verify_passed,
     package_default_lane_timing,
-    rests_on_base,
 )
 from orchestrator.merge_lane.verify_base_detector import (
     alarm_verify_base_divergence,
@@ -1943,7 +1945,7 @@ async def build_chain(
             :func:`~orchestrator.merge_lane.liveness.acquire_chain_build_lane`.
 
     Returns:
-        A :class:`~orchestrator.merge_lane.types.ChainResult`.  A non-empty result
+        A :class:`~orchestrator.merge_lane.pipeline_items.ChainResult`.  A non-empty result
         HOLDS its lane and the caller MUST release it via
         :func:`~orchestrator.merge_lane.liveness.release_chain_build_lane`; an
         empty result never holds one.
@@ -7744,7 +7746,7 @@ class SpeculativeMergeWorker:
             return None
         if not result.links:
             # A zero-link result NEVER holds a lane -- build_chain already
-            # released it on that path (merge_types.py "Lane ownership") -- so
+            # released it on that path (pipeline_items.py "Lane ownership") -- so
             # do NOT release here: that would return a FREE lane to the pool a
             # second time.
             return None
@@ -11439,7 +11441,7 @@ class SpeculativeMergeWorker:
                         # dispatch INV-3 judges only a speculative conflict by
                         # it, re-merging one whose base died; a screen bounce or
                         # drop-guard block depends on it too but is delivered
-                        # (types.py::rests_on_base, task 7250).
+                        # (pipeline_items.py::rests_on_base, task 7250).
                         _decided_item = DecidedItem(
                             request=req,
                             base_sha=base_for_merge, speculative=speculative,
@@ -14611,7 +14613,7 @@ class SpeculativeMergeWorker:
             # immediate_outcome entries (conflict/already_merged/blocked) with no
             # real verify task; deliver in submission order.
             if entry.passthrough_outcome is not None:
-                # InflightEntry's shadow invariant (merge_types.py __post_init__)
+                # InflightEntry's shadow invariant (pipeline_items.py __post_init__)
                 # guarantees a passthrough entry always wraps a DecidedItem (task ο).
                 assert isinstance(item, DecidedItem)
                 if not item.already_delivered and not req.result.done():
@@ -15334,7 +15336,7 @@ class SpeculativeMergeWorker:
         #
         # `entry.chain` is read HERE for the first time — γ wrote
         # the field (in `VerifyDispatcher.dispatch`) and left it write-only
-        # precisely for this consumer (`types.py::InflightEntry`).
+        # precisely for this consumer (`pipeline_items.py::InflightEntry`).
         last_landed, links_landed = await self._land_chain_prefix(
             entry, advanced_sha or merge_commit, candidate.chain_vouch,
             tip_coverage=candidate.typecheck_coverage,

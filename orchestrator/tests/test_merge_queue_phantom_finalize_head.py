@@ -41,17 +41,15 @@ from orchestrator.config import GitConfig, OrchestratorConfig
 from orchestrator.git_ops import GitOps, MergeResult
 from orchestrator.merge_lane import MergeLane
 from orchestrator.merge_lane.cas_cursor import CasCursor
-from orchestrator.merge_lane.types import (
+from orchestrator.merge_lane.pipeline_items import (
     DecidedItem,
     InflightEntry,
-    ItemLifecycleState,
     LandingCandidate,
-    MergeOutcome,
-    MergeRequest,
     PendingGate,
     RealMergeItem,
     VerifyWorktreeHandle,
 )
+from orchestrator.merge_lane.types import ItemLifecycleState, MergeOutcome, MergeRequest
 from orchestrator.verify_runner import HostLease
 
 pytestmark = pytest.mark.medium

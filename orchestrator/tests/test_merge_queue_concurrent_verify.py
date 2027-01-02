@@ -70,8 +70,8 @@ from shared.branch_names import QueuedBranch
 from orchestrator.config import GitConfig, OrchestratorConfig, VerifyRunnerConfig
 from orchestrator.event_store import EventType
 from orchestrator.git_ops import GitOps
+from orchestrator.merge_lane.pipeline_items import RemergeBase
 from orchestrator.merge_lane.remerge_base import RemergeClaim
-from orchestrator.merge_lane.types import RemergeBase, RemergeReason
 from orchestrator.merge_lane.verify_cancellation import VerifyCancel, VerifyCancelCause
 from orchestrator.merge_lane.worker import (
     MERGE_WORKER_SHUTDOWN_REASON,
@@ -81,6 +81,7 @@ from orchestrator.merge_lane.worker import (
     SpeculativeItem,
     SpeculativeMergeWorker,
 )
+from orchestrator.merge_verify_facts import RemergeReason
 from orchestrator.verify import VerifyResult
 from orchestrator.verify_runner import HostAllocator, HostLease
 

@@ -75,7 +75,7 @@ Cap invariants (all verified by integration tests):
 - Acquired at the single success-enqueue site in _merger_loop for non-speculative
   blocking-path items (trains continue before this site; speculative items are
   governed by _speculation_slot instead), stamped onto the item's
-  :attr:`~orchestrator.merge_lane.types.RealMergeItem.cap_permit`.
+  :attr:`~orchestrator.merge_lane.pipeline_items.RealMergeItem.cap_permit`.
 - Released ON-DRAIN in _verifier_loop, immediately after ``_verifier_queue.get()``
   returns a non-None item, before any branching or item reassignment.  This
   uniform placement covers all drain paths (normal verify, immediate_outcome,
@@ -1203,7 +1203,7 @@ async def acquire_chain_build_lane(
     Returns:
         ``(lane, warm)`` on success; ``(None, False)`` when no chain is
         possible this round.  ``build_chain`` maps ``(None, False)`` to an
-        empty :class:`~orchestrator.merge_lane.types.ChainResult`.
+        empty :class:`~orchestrator.merge_lane.pipeline_items.ChainResult`.
     """
     del config  # accepted for seam symmetry; lane choice is git_ops-resident
     try:

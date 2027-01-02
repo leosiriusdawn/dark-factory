@@ -30,7 +30,7 @@ from _spec_lane_scene import (
 from shared.git_async import run_git
 
 from orchestrator.merge_lane import MergeLane
-from orchestrator.merge_lane.types import VerifyWorktreeHandle
+from orchestrator.merge_lane.pipeline_items import VerifyWorktreeHandle
 from orchestrator.verify import VerifyResult
 
 pytestmark = pytest.mark.medium

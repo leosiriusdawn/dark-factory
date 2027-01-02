@@ -97,14 +97,11 @@ from orchestrator.merge_lane.intake import (
     register_and_enqueue_merge_request,
 )
 from orchestrator.merge_lane.outcome_facts import ConflictEvidence, MergeBlockCategory
+from orchestrator.merge_lane.pipeline_items import RemergeBase
 from orchestrator.merge_lane.ports import ProductionVerifier, VerifyPort
 from orchestrator.merge_lane.remerge_base import RemergeClaim
 from orchestrator.merge_lane.reverify_gate_decision import GateClearance
-from orchestrator.merge_lane.types import (
-    DiskGuardOutcome,
-    RemergeBase,
-    RemergeReason,
-)
+from orchestrator.merge_lane.types import DiskGuardOutcome
 from orchestrator.merge_lane.verify_dispatch import VerifyDispatcher
 from orchestrator.merge_lane.verify_failure_outcome import (
     TRANSIENT_INFRA_REASON_PREFIX,
@@ -132,6 +129,7 @@ from orchestrator.merge_lane.worker import (
     item_merge_wt,
 )
 from orchestrator.merge_pool_config import MergePoolConfig
+from orchestrator.merge_verify_facts import RemergeReason
 from orchestrator.task_priority import TaskPriority
 from orchestrator.verify import VerifyResult, cached_main_baseline_failing_ids
 from orchestrator.verify_categories import INFRA_TRANSIENT_CATEGORIES

@@ -31,8 +31,9 @@ from enum import StrEnum
 from pathlib import Path
 from typing import TYPE_CHECKING, Protocol, TypeVar
 
+from orchestrator.merge_lane.pipeline_items import Decided
 from orchestrator.merge_lane.reverify_gate_decision import DecidedGate
-from orchestrator.merge_lane.types import Decided, MergeLaneName, MergeOutcome, MergeRequest
+from orchestrator.merge_lane.types import MergeLaneName, MergeOutcome, MergeRequest
 from orchestrator.narrow_gate_class import GateMiss, MergeGateResolution, MissReason, is_docs_path
 from orchestrator.verify import narrow_merge_gate_decision
 from orchestrator.verify_runner import RunnerUnavailable

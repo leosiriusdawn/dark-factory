@@ -54,6 +54,16 @@ from orchestrator.merge_lane.liveness import (
 )
 from orchestrator.merge_lane.no_progress_abort import NoProgressAbort, emit_no_progress_abort
 from orchestrator.merge_lane.observation import ChainBuild, VerdictCapture, write_merge_observation
+from orchestrator.merge_lane.pipeline_items import (
+    ChainPlan,
+    ChainResult,
+    InflightEntrySlot,
+    InflightStatus,
+    InflightVerifyResult,
+    RealMergeItem,
+    VerifyBaseFacts,
+    VerifyWorktreeHandle,
+)
 from orchestrator.merge_lane.ports import ClockPort
 from orchestrator.merge_lane.shadow import (
     _alarm_warm_shadow_unparseable,
@@ -61,18 +71,7 @@ from orchestrator.merge_lane.shadow import (
 )
 from orchestrator.merge_lane.tested_tree import TestedTree
 from orchestrator.merge_lane.typecheck_coverage import TypecheckCoverage
-from orchestrator.merge_lane.types import (
-    ChainPlan,
-    ChainResult,
-    InflightEntrySlot,
-    InflightStatus,
-    InflightVerifyResult,
-    LaneTimingBudgets,
-    MergeOutcome,
-    RealMergeItem,
-    VerifyBaseFacts,
-    VerifyWorktreeHandle,
-)
+from orchestrator.merge_lane.types import LaneTimingBudgets, MergeOutcome
 from orchestrator.merge_lane.verify_cancellation import VerifyCancel, VerifyCancelCause
 from orchestrator.merge_lane.vouching_verdict import Vouch, VouchingVerdict
 from orchestrator.merge_pool_facts import with_chain_as_built
@@ -326,7 +325,7 @@ class InflightVerifyRun:
         chain = self._chain
         if chain is not None:
             assert chain.lane is not None, (
-                'a non-empty ChainResult always HOLDS a lane (merge_types.py, '
+                'a non-empty ChainResult always HOLDS a lane (pipeline_items.py, '
                 '"Lane ownership") — a None lane here means _build_planned_chain '
                 'returned an empty result it should have declined'
             )
@@ -459,7 +458,7 @@ class InflightVerifyRun:
         )
 
     async def _publish_verify_base(self) -> VerifyBaseFacts:
-        """The merge-skew attribution base: see merge_lane/types.py::VerifyBaseFacts."""
+        """The merge-skew attribution base: see merge_lane/pipeline_items.py::VerifyBaseFacts."""
         item = self._item
         verify_base = VerifyBaseFacts(
             main_sha=item.base_sha,

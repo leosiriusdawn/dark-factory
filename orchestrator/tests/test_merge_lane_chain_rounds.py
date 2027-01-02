@@ -41,7 +41,8 @@ from orchestrator.config import GitConfig, OrchestratorConfig
 from orchestrator.event_store import EventType
 from orchestrator.merge_lane.batch_rule import Candidate, Kind, RateCounts, Rates, RulePlan
 from orchestrator.merge_lane.chain_rounds import ChainEnd, ChainRounds
-from orchestrator.merge_lane.types import ChainPlan, ChainResult, MergeOutcome, MergeRequest
+from orchestrator.merge_lane.pipeline_items import ChainPlan, ChainResult
+from orchestrator.merge_lane.types import MergeOutcome, MergeRequest
 from orchestrator.merge_lane.verify_cancellation import VerifyCancelCause
 from orchestrator.merge_lane.vouching_verdict import VouchingVerdict
 from orchestrator.verify import merge_verify_command_budget_secs

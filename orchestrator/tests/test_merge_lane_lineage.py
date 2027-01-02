@@ -46,14 +46,14 @@ from orchestrator.merge_lane.lineage import (
     TipJudgement,
     Verdict,
 )
-from orchestrator.merge_lane.remerge_base import entry_bases, entry_successor_base
-from orchestrator.merge_lane.types import (
+from orchestrator.merge_lane.pipeline_items import (
     InflightEntry,
     InflightStatus,
     RealMergeItem,
     RemergeBase,
-    RemergeReason,
 )
+from orchestrator.merge_lane.remerge_base import entry_bases, entry_successor_base
+from orchestrator.merge_verify_facts import RemergeReason
 
 
 @pytest.fixture

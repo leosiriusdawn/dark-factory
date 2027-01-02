@@ -16,7 +16,7 @@ from typing import Any
 
 import pytest
 
-from orchestrator.merge_lane.types import ChainResult
+from orchestrator.merge_lane.pipeline_items import ChainResult
 from orchestrator.merge_pool_facts import (
     PICK_RECORD_CAP,
     WAITING_CAP,

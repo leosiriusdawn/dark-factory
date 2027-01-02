@@ -49,28 +49,15 @@ from orchestrator.merge_lane.inflight_verify import (
 )
 from orchestrator.merge_lane.known_red import MainRedRelease
 from orchestrator.merge_lane.known_red_arm import KnownRedHandles
-from orchestrator.merge_lane.ports import ClockPort, VerifyPort
-from orchestrator.merge_lane.post_merge_verify import (
-    placeholder_local_runner,
-    run_post_merge_verify,
-)
-from orchestrator.merge_lane.remerge_base import DispatchAnchor, RemergeClaim, entry_successor_base
-from orchestrator.merge_lane.reverify_gate_decision import DecidedGate
-from orchestrator.merge_lane.tested_tree import TestedTree, TreeMember, resolve_tested_tree
-from orchestrator.merge_lane.types import (
+from orchestrator.merge_lane.pipeline_items import (
     AnchorPending,
     ChainPlan,
     ChainResult,
     DecidedItem,
-    GroupMergeRequest,
     InflightEntry,
     InflightEntrySlot,
     InflightStatus,
     InflightVerifyResult,
-    ItemLifecycleState,
-    LaneTimingBudgets,
-    MergeOutcome,
-    MergeRequest,
     NoHost,
     ParkedDispatch,
     RealMergeItem,
@@ -80,6 +67,21 @@ from orchestrator.merge_lane.types import (
     VerifyWorktreeHandle,
     item_merge_wt,
     rests_on_base,
+)
+from orchestrator.merge_lane.ports import ClockPort, VerifyPort
+from orchestrator.merge_lane.post_merge_verify import (
+    placeholder_local_runner,
+    run_post_merge_verify,
+)
+from orchestrator.merge_lane.remerge_base import DispatchAnchor, RemergeClaim, entry_successor_base
+from orchestrator.merge_lane.reverify_gate_decision import DecidedGate
+from orchestrator.merge_lane.tested_tree import TestedTree, TreeMember, resolve_tested_tree
+from orchestrator.merge_lane.types import (
+    GroupMergeRequest,
+    ItemLifecycleState,
+    LaneTimingBudgets,
+    MergeOutcome,
+    MergeRequest,
 )
 from orchestrator.merge_pool_facts import with_chain_as_built
 from orchestrator.merge_verify_facts import (
@@ -466,7 +468,7 @@ class VerifyDispatcher:
     ) -> InflightEntry | ParkedDispatch:
         """Pass *item*'s outcome through, unless INV-3 finds the base it was decided on dead.
 
-        Only an item that rests on its base (``types.py::rests_on_base``) is
+        Only an item that rests on its base (``pipeline_items.py::rests_on_base``) is
         judged, and main is read only with a non-empty ledger.  A conflict
         decided on a dead base is re-merged instead of delivered (task 7250);
         as for a built item, a halt requeues it instead, and a provisional

@@ -15,14 +15,14 @@ from collections.abc import Iterable
 from pathlib import Path
 
 from orchestrator.merge_lane.dead_base_ledger import DeadBaseKiller, DeadBaseSite
-from orchestrator.merge_lane.remerge_base import entry_commit
-from orchestrator.merge_lane.types import (
+from orchestrator.merge_lane.pipeline_items import (
     CapPermit,
     InflightEntry,
     LandingCandidate,
     RealMergeItem,
     RemergeBase,
 )
+from orchestrator.merge_lane.remerge_base import entry_commit
 
 _GATE_KILL_SITES = frozenset({DeadBaseSite.GATE_REBASED, DeadBaseSite.GATE_REANCHOR})
 

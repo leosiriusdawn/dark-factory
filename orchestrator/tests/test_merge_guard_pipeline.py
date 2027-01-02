@@ -209,7 +209,7 @@ class TestMergedOkDecidedTypes:
     """Value-type tests for MergedOk / Decided (step-0 / step-2, task 1995)."""
 
     def test_merged_ok_exposes_merge_result_wt_and_branch_tip(self):
-        from orchestrator.merge_lane.types import MergedOk
+        from orchestrator.merge_lane.pipeline_items import MergedOk
 
         mr = MergeResult(success=True, conflicts=False, details='ok')
         ok = MergedOk(merge_result=mr, merge_wt=Path('/x'), branch_tip='abc123')
@@ -219,7 +219,7 @@ class TestMergedOkDecidedTypes:
         assert ok.branch_tip == 'abc123'
 
     def test_decided_exposes_outcome_and_defaults_merge_result_to_none(self):
-        from orchestrator.merge_lane.types import Decided
+        from orchestrator.merge_lane.pipeline_items import Decided
 
         d = Decided(outcome=MergeOutcome('conflict', conflict_details='x'))
 
@@ -228,7 +228,7 @@ class TestMergedOkDecidedTypes:
         assert d.merge_result is None
 
     def test_decided_carries_merge_result_when_explicitly_set(self):
-        from orchestrator.merge_lane.types import Decided
+        from orchestrator.merge_lane.pipeline_items import Decided
 
         mr = MergeResult(success=False, conflicts=True, details='c')
         d = Decided(outcome=MergeOutcome('blocked'), merge_result=mr)
@@ -240,8 +240,10 @@ class TestMergedOkDecidedTypes:
         and resolve to the SAME objects defined in merge_types.py (shim, not
         a parallel redefinition) — mirrors the existing MergeOutcome/
         SpeculativeItem re-export pattern."""
-        from orchestrator.merge_lane.types import Decided as Decided_via_types
-        from orchestrator.merge_lane.types import MergedOk as MergedOk_via_types
+        from orchestrator.merge_lane.pipeline_items import Decided as Decided_via_types
+        from orchestrator.merge_lane.pipeline_items import (
+            MergedOk as MergedOk_via_types,
+        )
         from orchestrator.merge_lane.worker import Decided as Decided_via_queue
         from orchestrator.merge_lane.worker import MergedOk as MergedOk_via_queue
 

@@ -29,6 +29,19 @@ from orchestrator.merge_lane.dead_base_ledger import (
     DeadBaseLedger,
     DeadBaseSite,
 )
+from orchestrator.merge_lane.pipeline_items import (
+    ChainPlan,
+    ChainResult,
+    DecidedItem,
+    InflightEntry,
+    InflightStatus,
+    InflightVerifyResult,
+    LandingCandidate,
+    PendingGate,
+    RealMergeItem,
+    RemergeBase,
+    SpecPermit,
+)
 from orchestrator.merge_lane.remerge_base import (
     DispatchAnchor,
     RemergeClaim,
@@ -42,23 +55,9 @@ from orchestrator.merge_lane.remerge_base import (
     tree_contains,
 )
 from orchestrator.merge_lane.speculation_controller import PermitLedger
-from orchestrator.merge_lane.types import (
-    ChainPlan,
-    ChainResult,
-    DecidedItem,
-    InflightEntry,
-    InflightStatus,
-    InflightVerifyResult,
-    LandingCandidate,
-    MergeOutcome,
-    MergeRequest,
-    PendingGate,
-    RealMergeItem,
-    RemergeBase,
-    RemergeReason,
-    SpecPermit,
-)
+from orchestrator.merge_lane.types import MergeOutcome, MergeRequest
 from orchestrator.merge_lane.vouching_verdict import Vouch, VouchingVerdict
+from orchestrator.merge_verify_facts import RemergeReason
 
 _MAIN = 'sha-main'
 

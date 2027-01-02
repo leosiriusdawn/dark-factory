@@ -37,17 +37,15 @@ from orchestrator.merge_lane.finalize_head_liveness import (
     assess_finalize_head,
     worktree_gone,
 )
-from orchestrator.merge_lane.types import (
+from orchestrator.merge_lane.pipeline_items import (
     DecidedItem,
-    EscalationRecord,
     InflightEntry,
     LandingCandidate,
-    MergeOutcome,
-    MergeRequest,
     PendingGate,
     RealMergeItem,
     VerifyWorktreeHandle,
 )
+from orchestrator.merge_lane.types import EscalationRecord, MergeOutcome, MergeRequest
 from orchestrator.verify_runner import HostLease
 
 pytestmark = pytest.mark.medium

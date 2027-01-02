@@ -50,6 +50,7 @@ from orchestrator.git_ops import GitOps
 from orchestrator.merge_lane import enqueue_merge_request
 from orchestrator.merge_lane.chain_screen import KEEP_CHAIN, ChainScreenDecision, TruncateChain
 from orchestrator.merge_lane.outcome_facts import MergeBlockCategory
+from orchestrator.merge_lane.pipeline_items import MergedOk
 from orchestrator.merge_lane.screen import (
     MERGE_SCREEN_FAILURE_CATEGORY,
     MERGE_SCREEN_REASON_PREFIX,
@@ -59,7 +60,7 @@ from orchestrator.merge_lane.screen import (
     ScreenDecision,
     ScreenSite,
 )
-from orchestrator.merge_lane.types import MergedOk, MergeOutcome, MergeRequest
+from orchestrator.merge_lane.types import MergeOutcome, MergeRequest
 from orchestrator.merge_lane.worker import (
     PRODUCTION_CLOCK,
     TRAIN_VERIFY_FAILED_REASON_PREFIX,

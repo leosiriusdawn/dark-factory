@@ -51,13 +51,13 @@ from orchestrator.event_store import EventStore
 from orchestrator.git_ops import GitOps, MergeResult
 from orchestrator.merge_lane.cas_cursor import CasCursor
 from orchestrator.merge_lane.host_health import RecoveryEvidence
-from orchestrator.merge_lane.ports import ClockPort
-from orchestrator.merge_lane.types import (
+from orchestrator.merge_lane.pipeline_items import (
     InflightStatus,
     LandingCandidate,
     PendingGate,
     RealMergeItem,
 )
+from orchestrator.merge_lane.ports import ClockPort
 from orchestrator.merge_lane.worker import (
     PRODUCTION_CLOCK,
     DecidedItem,

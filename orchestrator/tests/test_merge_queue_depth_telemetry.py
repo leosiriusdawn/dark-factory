@@ -39,10 +39,7 @@ from orchestrator.config import GitConfig, OrchestratorConfig
 from orchestrator.event_store import EventStore, EventType
 from orchestrator.git_ops import GitOps, MergeResult
 from orchestrator.merge_lane import MergeLane
-from orchestrator.merge_lane.types import (
-    InflightStatus,
-    InflightVerifyResult,
-)
+from orchestrator.merge_lane.pipeline_items import InflightStatus, InflightVerifyResult
 from orchestrator.merge_lane.worker import (
     PRODUCTION_VERIFIER,
     InflightEntry,

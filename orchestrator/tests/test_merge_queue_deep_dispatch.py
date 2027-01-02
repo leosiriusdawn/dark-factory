@@ -91,14 +91,14 @@ from orchestrator.git_ops import GitOps
 from orchestrator.merge_evidence_config import MergeEvidenceConfig
 from orchestrator.merge_lane import liveness as merge_liveness
 from orchestrator.merge_lane import worker as merge_queue
-from orchestrator.merge_lane.ports import ClockPort
-from orchestrator.merge_lane.types import (
+from orchestrator.merge_lane.pipeline_items import (
     NO_DEEP_PLACEMENT,
     ChainResult,
     InflightEntry,
-    MergeOutcome,
     RealMergeItem,
 )
+from orchestrator.merge_lane.ports import ClockPort
+from orchestrator.merge_lane.types import MergeOutcome
 from orchestrator.merge_lane.worker import PRODUCTION_CLOCK, MergeRequest, SpeculativeMergeWorker
 from orchestrator.merge_verify_facts import ChainDepthBasis, ChainDepthReason
 from orchestrator.verify_runner import HostLease
@@ -1239,7 +1239,7 @@ class TestRunInflightVerifyChainRedirect:
         out of it is no more attributable to this item than a tip PASS is: it
         defers.
         """
-        from orchestrator.merge_lane.types import InflightStatus
+        from orchestrator.merge_lane.pipeline_items import InflightStatus
         from orchestrator.warm_lane_pool import LaneState
 
         _git_ops, worker, item, chain, _head, facts = await self._fixture(git_repo)
@@ -1336,7 +1336,7 @@ class TestRunInflightVerifyChainRedirect:
         no seeding, no monkeypatched constants — and assert the whole walk:
         round 1 defers and suppresses, round 2 is un-chained and TERMINATES.
         """
-        from orchestrator.merge_lane.types import InflightStatus
+        from orchestrator.merge_lane.pipeline_items import InflightStatus
 
         _git_ops, worker, item, chain, _head, _facts = await self._fixture(git_repo)
 
@@ -1455,7 +1455,7 @@ class TestRunInflightVerifyChainRedirect:
         already-FREE lane.  Exactly one must reach the pool; a second real
         release would hand a free lane back twice.
         """
-        from orchestrator.merge_lane.types import InflightStatus
+        from orchestrator.merge_lane.pipeline_items import InflightStatus
         from orchestrator.warm_lane_pool import LaneState
 
         git_ops, worker, item, chain, _head, _facts = await self._fixture(git_repo)
@@ -1492,7 +1492,7 @@ class TestRunInflightVerifyChainRedirect:
         request terminally as ``blocked``, exactly as before γ.  Pairs with
         ``test_chain_none_is_byte_identical_to_todays_path`` on the pass path.
         """
-        from orchestrator.merge_lane.types import InflightStatus
+        from orchestrator.merge_lane.pipeline_items import InflightStatus
 
         git_ops, worker, item, chain, _head, _facts = await self._fixture(git_repo)
         await merge_liveness.release_chain_build_lane(
@@ -1716,7 +1716,7 @@ class TestDeepTipVerifyNeverAdopts:
         every link from the next chain (task 10617); an infra error says
         nothing about the links and leaves them chainable.
         """
-        from orchestrator.merge_lane.types import InflightStatus
+        from orchestrator.merge_lane.pipeline_items import InflightStatus
 
         _git_ops, worker, item, _chain, res, _store, queued = await self._fixture(
             git_repo, monkeypatch, passed=passed, raises=raises,
@@ -1825,7 +1825,7 @@ class TestDeepTipVerifyNeverAdopts:
         phantom head there wedges the whole queue behind an entry that will
         never complete.
         """
-        from orchestrator.merge_lane.types import InflightEntry
+        from orchestrator.merge_lane.pipeline_items import InflightEntry
 
         _git_ops, worker, item, chain, res, _store, _q = await self._fixture(
             git_repo, monkeypatch, passed=passed, raises=raises,

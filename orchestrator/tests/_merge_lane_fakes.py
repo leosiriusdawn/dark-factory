@@ -102,6 +102,12 @@ from orchestrator.merge_lane.culprit_scan import (
 from orchestrator.merge_lane.durable_state import LaneDurableState
 from orchestrator.merge_lane.gate_measurement import GateMeasurement, GateSettler, Measured
 from orchestrator.merge_lane.intake import enqueue_merge_request
+from orchestrator.merge_lane.pipeline_items import (
+    InflightEntry,
+    InflightVerifyResult,
+    RemergeBase,
+    SpeculativeItem,
+)
 from orchestrator.merge_lane.ports import ClockPort, VerifyPort
 from orchestrator.merge_lane.queue_store import MergeQueueStore, recover_pending_merges
 from orchestrator.merge_lane.remerge_base import RemergeClaim
@@ -109,20 +115,16 @@ from orchestrator.merge_lane.reverify_gate_decision import GateClearance
 from orchestrator.merge_lane.tip_relation import select_recovery_winner
 from orchestrator.merge_lane.types import (
     DiskGuardOutcome,
-    InflightEntry,
-    InflightVerifyResult,
     LaneTimingBudgets,
     MergeOutcome,
     MergeRequest,
     PostMergePyrightResult,
-    RemergeBase,
-    RemergeReason,
-    SpeculativeItem,
     package_default_lane_timing,
 )
 from orchestrator.merge_lane.verify_failure_outcome import MAIN_HEALTH_PROBE_PENDING_NOTE
 from orchestrator.merge_lane.worker import PRODUCTION_VERIFIER, SpeculativeMergeWorker
 from orchestrator.merge_test_schedule_config import MergeTestScheduleConfig
+from orchestrator.merge_verify_facts import RemergeReason
 from orchestrator.verify import VerifyResult
 from orchestrator.verify_cache import tree_objects
 from orchestrator.verify_cache.replay import CacheAccess

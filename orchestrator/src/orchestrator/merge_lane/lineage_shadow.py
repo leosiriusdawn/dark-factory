@@ -30,14 +30,14 @@ from orchestrator.merge_lane.lineage import (
     NotJudgedReason,
     verify_running,
 )
-from orchestrator.merge_lane.remerge_base import entry_commit, entry_successor_base
-from orchestrator.merge_lane.types import (
+from orchestrator.merge_lane.pipeline_items import (
     InflightEntry,
     RealMergeItem,
     RemergeBase,
-    RemergeReason,
     SpeculativeItem,
 )
+from orchestrator.merge_lane.remerge_base import entry_commit, entry_successor_base
+from orchestrator.merge_verify_facts import RemergeReason
 
 if TYPE_CHECKING:
     from orchestrator.merge_lane.batch_state import EntryVerdict

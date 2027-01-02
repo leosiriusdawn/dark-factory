@@ -10,10 +10,11 @@ from __future__ import annotations
 import enum
 from collections.abc import Sequence
 
+from orchestrator.merge_lane.pipeline_items import InflightEntry, InflightVerifyResult
 from orchestrator.merge_lane.remerge_base import entry_successor_base
 from orchestrator.merge_lane.suspension import resolved_with_shutdown
 from orchestrator.merge_lane.tested_tree import TestedTree
-from orchestrator.merge_lane.types import InflightEntry, InflightVerifyResult, MergeOutcome
+from orchestrator.merge_lane.types import MergeOutcome
 
 __all__ = [
     'LANDED_STATUSES',

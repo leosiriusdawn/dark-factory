@@ -199,6 +199,8 @@ ENTRIES: Entries = (
     *_held('lookahead_hold.py', 'LookaheadHold', ('_decisions',), LOOKAHEAD),
     *_held('observation.py', None, ('_CHECK_KIND_OF_LEG',), CONSTANT),
     *_held('observation.py', 'VerdictCapture', ('_delivered', '_request_id'), CALL),
+    *_held('pipeline_items.py', 'InflightEntry', ('lease', 'status', 'verdict_host'), IN_FLIGHT),
+    *_held('pipeline_items.py', 'VerifyWorktreeHandle', ('acquiring', 'merge_wt', 'spec_warm'), CALL),
     *_held('queries.py', 'QueryUnavailable', ('arguments', 'query', 'reason'), VALUE),
     *_held('queue_store.py', 'JournaledMergeQueue', ('_store',), WIRED),
     *_held('queue_store.py', 'MergeQueueStore', ('_path',), WIRED),
@@ -235,13 +237,11 @@ ENTRIES: Entries = (
     *_held('train_cancel.py', 'TrainMergeAbandoned', ('point',), VALUE),
     *_held('types.py', 'InFlightMergeRegistry', ('_observer',), WIRED),
     *_held('types.py', 'InFlightMergeRegistry', ('_slots',), IN_FLIGHT),
-    *_held('types.py', 'InflightEntry', ('lease', 'status', 'verdict_host'), IN_FLIGHT),
     *_held('types.py', '_InFlightEntry', ('released_waiter_ids',), IN_FLIGHT),
     *_held('types.py', 'MainHealthAutoHealRegistry', ('_attempts',), MAIN_HEALTH),
     *_held('types.py', 'MergeBounceRegistry', ('_bounces',), _lane_budget('conflict bounces', RestartTest(
         BUDGETS, 'TestConflictBouncesSurviveARestart::test_a_restarted_registry_counts_on_from_the_kept_bounces'))),
     *_held('types.py', 'TerminalOutcomeRecord', ('reason',), VALUE),
-    *_held('types.py', 'VerifyWorktreeHandle', ('acquiring', 'merge_wt', 'spec_warm'), CALL),
     *_held('types.py', 'MergeRequest', (
         'branch', 'enqueued_at', 'generation', 'lane', 'request_id', 'snapshot_tip', 'task_files', 'task_id', 'worktree'),
         JOURNAL),

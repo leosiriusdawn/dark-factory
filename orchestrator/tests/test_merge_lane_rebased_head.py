@@ -3,7 +3,7 @@
 A head whose gate re-verify became a dispatch is rebuilt as an item carrying
 its rebased commit, and the lane recognises work re-anchored on that commit
 (plans/merge-lane-policy-prd.md D3).  When such a head is re-merged, the
-replacement keeps the CAS retries its request spent (types.py::carry_cas_retries).
+replacement keeps the CAS retries its request spent (pipeline_items.py::carry_cas_retries).
 """
 
 from __future__ import annotations
@@ -20,24 +20,23 @@ from orchestrator.config import GitConfig, OrchestratorConfig
 from orchestrator.git_ops import MergeResult
 from orchestrator.merge_lane.cas_cursor import CasCursor
 from orchestrator.merge_lane.dead_base_ledger import DeadBaseKiller, DeadBaseSite
+from orchestrator.merge_lane.pipeline_items import (
+    CapPermit,
+    DecidedItem,
+    InflightEntry,
+    LandingCandidate,
+    RealMergeItem,
+    RemergeBase,
+    SpecPermit,
+    carry_cas_retries,
+)
 from orchestrator.merge_lane.rebased_head import (
     is_gate_reanchor,
     rebased_head_commits,
     rebased_head_item,
 )
-from orchestrator.merge_lane.types import (
-    CapPermit,
-    DecidedItem,
-    InflightEntry,
-    LandingCandidate,
-    MergeOutcome,
-    MergeRequest,
-    RealMergeItem,
-    RemergeBase,
-    RemergeReason,
-    SpecPermit,
-    carry_cas_retries,
-)
+from orchestrator.merge_lane.types import MergeOutcome, MergeRequest
+from orchestrator.merge_verify_facts import RemergeReason
 
 _MAIN = 'sha-main'
 _REBASED = 'sha-a-rebased'

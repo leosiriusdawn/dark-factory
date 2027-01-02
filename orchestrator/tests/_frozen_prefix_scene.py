@@ -19,7 +19,7 @@ from shared.branch_names import QueuedBranch
 
 from orchestrator.config import GitConfig, OrchestratorConfig
 from orchestrator.git_ops import GitOps, MergeResult
-from orchestrator.merge_lane.types import ParkedDispatch, VerifyBaseDivergence
+from orchestrator.merge_lane.pipeline_items import ParkedDispatch, VerifyBaseDivergence
 from orchestrator.merge_lane.worker import (
     DecidedItem,
     InflightEntry,

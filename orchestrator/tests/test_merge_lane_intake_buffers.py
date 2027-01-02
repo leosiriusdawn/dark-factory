@@ -45,10 +45,10 @@ from orchestrator.merge_lane.intake_buffers import (
     RelaneRefused,
 )
 from orchestrator.merge_lane.lane_assignment import LaneAssignment
+from orchestrator.merge_lane.pipeline_items import DecidedItem
 from orchestrator.merge_lane.pool_order import PoolEntry, PoolRanker, order_pool
 from orchestrator.merge_lane.queue_store import MergeQueueStore
 from orchestrator.merge_lane.types import (
-    DecidedItem,
     GroupMergeRequest,
     ItemLifecycleState,
     MergeLaneName,

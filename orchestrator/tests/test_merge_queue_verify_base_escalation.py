@@ -43,7 +43,10 @@ from _unlanded_commit import unlanded_commit
 from orchestrator.config import OrchestratorConfig
 from orchestrator.event_store import EventStore, EventType
 from orchestrator.git_ops import GitOps, MergeResult
-from orchestrator.merge_lane.types import InflightVerifyResult, VerifyBaseDivergenceKind
+from orchestrator.merge_lane.pipeline_items import (
+    InflightVerifyResult,
+    VerifyBaseDivergenceKind,
+)
 from orchestrator.merge_lane.worker import (
     InflightEntry,
     ItemLifecycleState,

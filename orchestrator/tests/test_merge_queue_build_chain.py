@@ -121,14 +121,14 @@ class TestChainResultContract:
         name from BOTH modules and asserts identity, so a move out of
         merge_types fails here.
         """
-        from orchestrator.merge_lane.types import ChainResult as MTChainResult
+        from orchestrator.merge_lane.pipeline_items import ChainResult as MTChainResult
         from orchestrator.merge_lane.worker import ChainResult as MQChainResult
 
         assert MQChainResult is MTChainResult
 
     def test_links_and_tip_are_the_only_required_fields(self):
         """ChainResult(links=[], tip='abc123') constructs with no other args."""
-        from orchestrator.merge_lane.types import ChainResult
+        from orchestrator.merge_lane.pipeline_items import ChainResult
 
         res = ChainResult(links=[], tip='abc123')
         assert res.links == []
@@ -136,7 +136,7 @@ class TestChainResultContract:
 
     def test_links_round_trip_task_id_sha_pairs(self):
         """links is a list[tuple[task_id, merge_commit]] in land order."""
-        from orchestrator.merge_lane.types import ChainResult
+        from orchestrator.merge_lane.pipeline_items import ChainResult
 
         pairs = [('101', 'sha1'), ('102', 'sha2')]
         res = ChainResult(links=list(pairs), tip='sha2')
@@ -144,7 +144,7 @@ class TestChainResultContract:
 
     def test_optional_field_defaults(self):
         """truncated_at/truncated_reason/lane default None; lane_warm defaults False."""
-        from orchestrator.merge_lane.types import ChainResult
+        from orchestrator.merge_lane.pipeline_items import ChainResult
 
         res = ChainResult(links=[], tip='abc123')
         assert res.truncated_at is None
@@ -155,7 +155,7 @@ class TestChainResultContract:
 
     def test_depth_is_link_count(self):
         """.depth == len(links) — the value γ will emit as chain_items."""
-        from orchestrator.merge_lane.types import ChainResult
+        from orchestrator.merge_lane.pipeline_items import ChainResult
 
         assert ChainResult(links=[], tip='x').depth == 0
         assert ChainResult(

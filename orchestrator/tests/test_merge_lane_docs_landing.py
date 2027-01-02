@@ -55,8 +55,9 @@ from orchestrator.merge_lane.docs_landing import (
     land_docs_request,
 )
 from orchestrator.merge_lane.inline_host import INLINE_HOST_POLL_SECS
+from orchestrator.merge_lane.pipeline_items import Decided
 from orchestrator.merge_lane.reverify_gate_decision import DecidedGate
-from orchestrator.merge_lane.types import Decided, MergeLaneName, MergeRequest
+from orchestrator.merge_lane.types import MergeLaneName, MergeRequest
 from orchestrator.narrow_gate_class import MergeGateResolution, MissReason
 from orchestrator.narrow_gate_config import NarrowMergeGateConfig
 from orchestrator.verify_runner import HostLease, RunnerUnavailable, VerifyRunner
