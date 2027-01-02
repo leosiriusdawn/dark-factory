@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol
@@ -23,12 +23,14 @@ from shared.task_runtime_state import (
 )
 from shared.task_statuses import TaskStatus
 
+from orchestrator.agent_attempt_state import EffectOutcome
 from orchestrator.agent_protocol import RequestRef
 from orchestrator.agent_recovery import AbandonOrder
 from orchestrator.agent_recovery_requests import (
     MALFORMED_REQUEST,
     MalformedRequest,
     abandon_order,
+    effect_outcomes,
     filled,
     request_ref,
 )
@@ -117,7 +119,7 @@ class HarnessOps(Protocol):
     async def clear_verify_host_quarantine(self, host: str) -> dict[str, Any]: ...
 
     async def recover_agent_attempt(
-        self, ref: RequestRef, *, operator: str, reason: str,
+        self, ref: RequestRef, *, operator: str, reason: str, effects: Mapping[str, EffectOutcome],
     ) -> dict[str, Any]: ...
 
     async def abandon_agent_attempt(self, ref: RequestRef, order: AbandonOrder) -> dict[str, Any]: ...
@@ -312,14 +314,16 @@ def register_ops_tools(
 
     @mcp.tool()
     async def recover_agent_attempt(
-        request_id: str, generation: int, operator: str, reason: str,
+        request_id: str, generation: int, operator: str, reason: str, effects: dict[str, str] | None = None,
     ) -> dict[str, Any]:
         """Try an unresolved remote agent attempt again now, ahead of its background recovery.
 
         The CLI ``orchestrator agent-host recover`` calls this while the
         orchestrator runs; ``agent-host status`` names the attempts.  A hold
         that was handed to an operator gets one more recovery window in
-        *operator*'s name.  The task stays fenced until the attempt ends.
+        *operator*'s name.  *effects* maps each open tool call to what it did,
+        ``applied`` or ``not_applied``; a hold for an unknown one needs it.
+        The task stays fenced until the attempt ends.
 
         Returns ``{request_id, generation, project_id, task_id, host, state,
         resolved, detail}``, or ``{error, code}`` when it was refused: an
@@ -329,9 +333,10 @@ def register_ops_tools(
             ref = request_ref(request_id, generation)
             filled('operator', operator)
             filled('reason', reason)
+            outcomes = effect_outcomes(effects or {})
         except MalformedRequest as malformed:
             return {'error': str(malformed), 'code': MALFORMED_REQUEST}
-        return await ops.recover_agent_attempt(ref, operator=operator, reason=reason)
+        return await ops.recover_agent_attempt(ref, operator=operator, reason=reason, effects=outcomes)
 
     @mcp.tool()
     async def abandon_agent_attempt(

@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import shlex
 from collections.abc import Awaitable, Callable
 from typing import Any, Final
 
@@ -190,12 +191,14 @@ def _hold_detail(record: AttemptRecord, detail: str) -> str:
     observed = 'no worker has answered' if answer is None else (
         f'at {answer.at.isoformat()} the worker said {answer.event.process}: {answer.event.detail}')
     attempt = f'--request {record.ref.request_id} --generation {record.ref.generation}'
+    unsettled = record.open_effects
     return '\n'.join((
         f'Project {record.identity.project_id}, task {record.identity.task_id}, role {record.identity.role}',
         f'Attempt {record.ref.request_id}, generation {record.ref.generation}, on host {record.host.name}',
         f'Held as {cause.reason}: {cause.detail}',
         f'Now: {detail}',
         f'Last observation: {observed}',
+        *(f'Open tool {effect.named}: {effect.outcome or "no answer yet"}' for effect in unsettled),
         f'Next action: {cause.next_action}',
         '',
         'The task stays fenced: nothing is launched for it and its checkout is kept until this attempt ends.',
@@ -203,6 +206,10 @@ def _hold_detail(record: AttemptRecord, detail: str) -> str:
         '',
         'Try again now:',
         f'  orchestrator agent-host recover {attempt}',
+        *(() if not unsettled else (
+            'Say what each open tool call did, which lets the stored result be published:',
+            f'  orchestrator agent-host recover {attempt} ' + ' '.join(
+                f'--effect {shlex.quote(effect.call.call_id)}=applied|not_applied' for effect in unsettled))),
         'Give the work up, with proof that the old worker cannot act any more:',
         f'  orchestrator agent-host abandon {attempt} --reason TEXT --loss TEXT '
         f'--terminated {{{"|".join(TerminationKind)}}} --evidence TEXT',

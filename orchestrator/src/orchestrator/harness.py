@@ -117,7 +117,7 @@ from orchestrator import (
 )
 from orchestrator import digest as digest_mod
 from orchestrator import verify as verify_mod
-from orchestrator.agent_attempt_state import LeaseRefused
+from orchestrator.agent_attempt_state import EffectOutcome, LeaseRefused
 from orchestrator.agent_cgroups import AgentCgroups, placement_kwargs
 from orchestrator.agent_charges import AttemptCharges
 from orchestrator.agent_dispatch import AgentDispatch
@@ -16453,9 +16453,11 @@ class Harness:
         """True iff a workflow slot is currently active for ``task_id``."""
         return task_id in self._workflow_cancel_events
 
-    async def recover_agent_attempt(self, ref: RequestRef, *, operator: str, reason: str) -> dict[str, Any]:
+    async def recover_agent_attempt(
+        self, ref: RequestRef, *, operator: str, reason: str, effects: Mapping[str, EffectOutcome],
+    ) -> dict[str, Any]:
         """Try *ref*'s remote attempt again now (escalation tool of the same name)."""
-        return await _attempt_answer(self.agent_recovery.recover(ref, operator=operator, reason=reason))
+        return await _attempt_answer(self.agent_recovery.recover(ref, operator=operator, reason=reason, effects=effects))
 
     async def abandon_agent_attempt(self, ref: RequestRef, order: AbandonOrder) -> dict[str, Any]:
         """End *ref*'s remote attempt as *order* says (escalation tool of the same name)."""
