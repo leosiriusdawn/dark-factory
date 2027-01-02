@@ -71,6 +71,7 @@ SCHEDULER_SCOPE = StateScope(
         'lock_key_index.py',
         'lock_table.py',
         'park_refusal.py',
+        'park_stacks.py',
         'passed_over.py',
         'pause_holds.py',
         'pin_journal.py',
