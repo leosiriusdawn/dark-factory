@@ -52,6 +52,7 @@ def _recording(event_unit: str = _UNIT) -> docs.SessionReport:
 
 _CANARY_PASSED = report(canary=_CANARY.PASSED)
 _CANARY_FAILED = report(canary=_CANARY.FAILED)
+_CANARY_DUE = report(canary=_CANARY.DUE)
 
 
 class _Dispatcher:
@@ -327,3 +328,13 @@ class TestAVerifyWithoutTheCache:
         await dispatcher.verify(report())
 
         assert (await dispatcher.host()).unusable_streak == 1
+
+    @pytest.mark.defect('review:15453:633b312c283c')
+    @pytest.mark.asyncio
+    async def test_whose_canary_no_call_ended_adds_to_the_streak_told_once(self, dispatcher):
+        for _ in range(4):
+            await dispatcher.verify(_CANARY_DUE)
+
+        told = [pending.notice.kind for pending in await dispatcher.store.pending_notices()]
+        assert told == [state.NoticeKind.CACHE_UNUSABLE]
+        assert (await dispatcher.host()).unusable_streak == 4

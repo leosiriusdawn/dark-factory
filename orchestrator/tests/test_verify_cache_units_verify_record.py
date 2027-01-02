@@ -79,6 +79,7 @@ class TestOneRecordPerVerify:
 
 _OFF_BY_RULE = (OffReason.NO_CLASS_ALLOWED, OffReason.FORCED_OFF, OffReason.KILL_SWITCH, OffReason.NO_ACCESS)
 _OFF_UNUSABLE = (OffReason.NO_CLIENT, OffReason.NOT_PREPARED, OffReason.KILL_SWITCH_UNREADABLE)
+_CANARY_DUE = report(canary=docs.CanaryState.DUE)
 
 
 class TestWhetherAVerifyUsedTheCache:
@@ -97,6 +98,9 @@ class TestWhetherAVerifyUsedTheCache:
         pytest.param(_record(_session(SessionUse.VOID)), CacheUse.USED, id='void'),
         pytest.param(_record(_session(faults=('one unit',))), CacheUse.USED, id='reported-with-a-fault'),
         pytest.param(_record(_session(report_=report(canary=docs.CanaryState.FAILED))), CacheUse.UNUSABLE, id='canary-failed'),
+        pytest.param(_record(_session(report_=_CANARY_DUE)), CacheUse.UNUSABLE, id='canary-never-ended'),
+        pytest.param(_record(_session(), _session(report_=_CANARY_DUE)), CacheUse.UNUSABLE,
+                     id='canary-never-ended-over-used'),
         pytest.param(_record(_session(report_=report(not_recorded={docs.NotRecordedReason.UNTRACED: 1}))),
                      CacheUse.UNUSABLE, id='untraced'),
         pytest.param(_record(_session(report_=report(not_recorded={docs.NotRecordedReason.LIVE: 1}))),
