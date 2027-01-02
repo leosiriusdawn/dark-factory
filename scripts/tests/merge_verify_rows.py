@@ -12,6 +12,13 @@ from datetime import datetime
 from typing import Any
 
 import _checkout as _checkout
+from orchestrator.merge_lane.lineage_shadow import (
+    CascadeDifference,
+    ShadowFinding,
+    ShadowRow,
+    ShadowSite,
+    merge_lineage_shadow_data,
+)
 from orchestrator.merge_lane.verify_cancellation import (
     VerifyCancel,
     VerifyCancelCause,
@@ -64,3 +71,13 @@ def lease(host: str, task: str, request: str, activity: str = 'verifying') -> Ro
 
 def heartbeat(at: datetime, leases: Sequence[Row]) -> Row:
     return _row(EventType.merge_heartbeat, at, None, {'depth': len(leases), 'occupancy': {'leases': list(leases)}})
+
+
+def cascade(task: str, request: str, at: datetime, *, running: bool, elapsed_secs: float | None) -> Row:
+    """The lineage shadow's row of a cascade that tore down *request*'s verify, which held none of the failed commits.
+
+    *elapsed_secs* runs from the entry's start to the cascade, None when it never started.
+    """
+    body = CascadeDifference('mr-head', ('dead' * 10,), request, task, running, elapsed_secs)
+    row = ShadowRow(ShadowSite.CASCADE, ShadowFinding.DIFFERENCE, at.timestamp(), body)
+    return _row(EventType.merge_lineage_shadow, at, None, merge_lineage_shadow_data(row))

@@ -118,7 +118,7 @@ LINEAGE_SECTIONS = (
     'lineage shadow rows by week',
     'base choices that differ from the lineage tip',
     'verify seconds run after a base died, by cause',
-    'non-dependent verify seconds the cascade cancelled',
+    'non-dependent verify seconds a cascade cancelled or threw away',
     'launches on a lineage-dead base',
     'not judged',
 )
@@ -1064,11 +1064,15 @@ class TestLineageShadowSections:
         ]
 
     def test_the_cascade_seconds_sum_the_running_non_dependents_per_week(self, tmp_path, capsys):
+        """t6 was not running and has no verify row; t9's start was not recorded."""
         _, report = self.lineage_report(tmp_path, capsys)
 
-        assert report['non-dependent verify seconds the cascade cancelled'] == [
-            '  2026-W50  120.5s, n 1',
-            '  2026-W51  30.0s, n 1',
+        assert report['non-dependent verify seconds a cascade cancelled or threw away'] == [
+            '  cancelled while running: 150.5s, n 2, on 2 days',
+            '    2026-W50  120.5s, n 1',
+            '    2026-W51  30.0s, n 1',
+            '  passed, then thrown away: 0.0s, n 0, on 0 days',
+            '  finished or not started, no passing verify found: 1',
             '  elapsed not recorded: 1',
         ]
 
@@ -1095,7 +1099,7 @@ class TestLineageShadowSections:
             'lineage shadow rows by week': ['  2026-W51', '    detector failed: 1'],
             'base choices that differ from the lineage tip': ['  none'],
             'verify seconds run after a base died, by cause': ['  none'],
-            'non-dependent verify seconds the cascade cancelled': ['  none'],
+            'non-dependent verify seconds a cascade cancelled or threw away': ['  none'],
             'launches on a lineage-dead base': ['  none'],
             'not judged': ['  none'],
         }

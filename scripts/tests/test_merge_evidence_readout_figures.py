@@ -12,7 +12,7 @@ from pathlib import Path
 
 import merge_evidence_readout as readout
 import pytest
-from merge_verify_rows import Row, cancelled, finalized, queued, verified
+from merge_verify_rows import Row, cancelled, cascade, finalized, queued, verified
 from orchestrator.known_red_wire import CoveredCheck, covered_checks_field
 from orchestrator.merge_lane.verify_cancellation import VerifyCancelCause
 
@@ -145,3 +145,70 @@ class TestWaiting:
 
         for title in (self.TO_FIRST_VERIFY, self.TO_LANDED):
             assert counted(out[title]) == ['  overall  n 0']
+
+
+class TestWhatACascadeCost:
+    TITLE = 'non-dependent verify seconds a cascade cancelled or threw away'
+    #: 2026-W53, the instant of the two rows reify's lane wrote.
+    SPECIMEN = datetime(2026, 12, 29, 20, 47, 35, tzinfo=UTC)
+
+    def test_a_verify_that_had_passed_counts_its_own_duration_not_the_time_to_the_cascade(self, report):
+        """Shaped on reify's two rows: each verify passed some time before the cascade that threw it away."""
+        out = report([
+            verified('t1', ['mr-1'], self.SPECIMEN - timedelta(seconds=3000), 1005.823),
+            verified('t2', ['mr-2'], self.SPECIMEN, 3745.835),
+            cascade('t1', 'mr-1', self.SPECIMEN, running=False, elapsed_secs=4549.7),
+            cascade('t2', 'mr-2', self.SPECIMEN, running=False, elapsed_secs=3746.3),
+        ], hi=self.SPECIMEN + timedelta(hours=1))
+
+        assert counted(out[self.TITLE]) == [
+            '  cancelled while running: 0.0s, n 0, on 0 days',
+            '  passed, then thrown away: 4751.7s, n 2, on 1 day',
+            '    2026-W53  4751.7s, n 2',
+        ]
+
+    def test_a_running_verify_counts_its_elapsed_seconds_apart_from_the_passed_ones_per_week(self, report):
+        """Two cancels on two days of 2026-W51 and one the week before; one passed verify beside them."""
+        day = 24 * 60
+        out = report([
+            cascade('t1', 'mr-1', at(-7 * day), running=True, elapsed_secs=10.0),
+            cascade('t2', 'mr-2', at(-day), running=True, elapsed_secs=100.5),
+            cascade('t3', 'mr-3', at(0), running=True, elapsed_secs=30.0),
+            verified('t4', ['mr-4'], at(-10), 60.0),
+            cascade('t4', 'mr-4', at(0), running=False, elapsed_secs=900.0),
+        ], lo=at(-8 * day))
+
+        assert counted(out[self.TITLE]) == [
+            '  cancelled while running: 140.5s, n 3, on 3 days',
+            '    2026-W50  10.0s, n 1',
+            '    2026-W51  130.5s, n 2',
+            '  passed, then thrown away: 60.0s, n 1, on 1 day',
+            '    2026-W51  60.0s, n 1',
+        ]
+
+    def test_a_pass_from_before_the_torn_down_entry_started_is_not_the_one_thrown_away(self, report):
+        out = report([
+            verified('t1', ['mr-1'], at(-30), 600.0),
+            cascade('t1', 'mr-1', at(0), running=False, elapsed_secs=20 * 60.0),
+        ])
+
+        assert counted(out[self.TITLE]) == [
+            '  cancelled while running: 0.0s, n 0, on 0 days',
+            '  passed, then thrown away: 0.0s, n 0, on 0 days',
+            '  finished or not started, no passing verify found: 1',
+        ]
+
+    def test_a_red_verify_one_that_never_started_and_an_unrecorded_start_are_counted_apart(self, report):
+        out = report([
+            verified('t1', ['mr-1'], at(-10), 300.0, passed=False),
+            cascade('t1', 'mr-1', at(0), running=False, elapsed_secs=900.0),
+            cascade('t2', 'mr-2', at(0), running=False, elapsed_secs=None),
+            cascade('t3', 'mr-3', at(0), running=True, elapsed_secs=None),
+        ])
+
+        assert counted(out[self.TITLE]) == [
+            '  cancelled while running: 0.0s, n 0, on 0 days',
+            '  passed, then thrown away: 0.0s, n 0, on 0 days',
+            '  finished or not started, no passing verify found: 2',
+            '  elapsed not recorded: 1',
+        ]
