@@ -63,7 +63,7 @@ DISPATCH_ROW_SETTLE_SECONDS = 1800
 
 
 class RootFailureLog:
-    """One tick's log of the roots it failed on.
+    """The log of the roots one sampler fails on; build one per sampler and keep it across ticks.
 
     A checkout with no run store is a standing state, not a fault to trace: it is one line, on the
     tick the root enters it. Every other failure is logged with its traceback every time.
