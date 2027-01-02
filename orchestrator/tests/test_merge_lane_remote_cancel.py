@@ -269,7 +269,8 @@ class TestAnAdoptedRemoteVerify:
         assert laptop.verifies == 1
         local_task = 'rc-follower' if head_host == 'laptop' else 'rc-head'
         assert [call.task_id for call in s.verifier.verify_calls] == [local_task]
-        assert s.cancel_causes('rc-head') == ['tip_adopted']
+        [cancelled] = s.rows(EventType.merge_verify_cancelled, 'rc-head')
+        assert (cancelled['cause'], cancelled['host']) == ('tip_adopted', head_host)
         assert s.rows(EventType.verdict_voided) == []
         assert s.rows(EventType.speculative_discard) == []
         assert s.main_and_its_first_parent() == [follower_out.merge_sha, head_out.merge_sha]
@@ -277,6 +278,33 @@ class TestAnAdoptedRemoteVerify:
             follower_out.merge_sha,
         ], 'the follower landed the commit it verified, stacked on the head it adopted'
         s.assert_laptop_never_benched()
+
+    async def test_the_cancelled_verify_is_measured_against_its_hosts_completed_ones(
+        self, git_repo: Path, git_config: GitConfig,
+    ) -> None:
+        head_entered, head_release = asyncio.Event(), asyncio.Event()
+        s = _scene(
+            git_repo, git_config, policy='prefer_local', laptop=_Laptop(git_repo, first_verify='passes'),
+            verifier=FakeVerifier(scripts={'rc-head': hangs_until(head_release, entered=head_entered)}),
+        )
+
+        async with running_lane(s.lane) as run:
+            try:
+                warm_up_out = await run.outcome(await s.submit('rc-warm-up'))
+                assert warm_up_out.status == 'done', warm_up_out
+                head = await s.submit('rc-head')
+                await run.reaches(head_entered, label='the head verifying on local', unresolved=[head])
+                follower = await s.submit('rc-follower')
+                outcomes: list[MergeOutcome] = [await run.outcome(req) for req in (head, follower)]
+            finally:
+                head_release.set()
+
+        assert [o.status for o in outcomes] == ['done', 'done'], outcomes
+        assert [row['runner'] for row in s.rows(EventType.merge_verify, 'rc-warm-up')] == ['local']
+        [cancelled] = s.rows(EventType.merge_verify_cancelled, 'rc-head')
+        assert (cancelled['cause'], cancelled['host']) == ('tip_adopted', 'local')
+        assert type(cancelled['fraction']) is float
+        assert cancelled['fraction'] > 0
 
 
 @pytest.mark.asyncio
