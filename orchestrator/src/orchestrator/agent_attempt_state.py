@@ -665,6 +665,11 @@ class Effect(ContractRecord):
     def is_open(self) -> bool:
         return self.outcome is None or self.outcome is EffectOutcome.UNKNOWN
 
+    @property
+    def named(self) -> str:
+        """Which call it is the receipt of, for a person."""
+        return f'call {self.call.call_id} to {self.call.server}/{self.call.tool}, begun {self.begun_at.isoformat()}'
+
 
 class Hold(ContractRecord):
     """Why an attempt is, or last was, held."""
@@ -803,6 +808,13 @@ class AttemptRecord(ContractRecord):
     def open_effects(self) -> tuple[Effect, ...]:
         """The forwarded calls nobody can yet say the outcome of."""
         return tuple(effect for effect in self.effects if effect.is_open)
+
+    def lost_effects(self, at: datetime, policy: LeasePolicy) -> tuple[Effect, ...]:
+        """The open effects whose outcome nobody will report by itself any more."""
+        too_old = at - timedelta(seconds=policy.tool_call_secs)
+        return tuple(
+            effect for effect in self.open_effects
+            if effect.outcome is EffectOutcome.UNKNOWN or effect.begun_at <= too_old)
 
     @property
     def unpublished_steps(self) -> tuple[PublicationStep, ...]:
