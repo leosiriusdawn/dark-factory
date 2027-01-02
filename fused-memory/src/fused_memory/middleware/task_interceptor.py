@@ -2616,18 +2616,9 @@ class TaskInterceptor:
                 name=f'host-half-successor-{task_id}',
             )
 
-        # 5d. Index the files a merged completion landed (PRD
-        # plans/fused-recall-relations-and-routes-prd.md C5), after the status
-        # write and outside _write_lock; a failure is only logged and is left
-        # for scripts/rebuild_task_landed_files.py.
+        # 5d. Index the files a merged completion landed.
         if status == 'done' and resolved_provenance is not None and interceptor_write_succeeded(result):
-            await self._run_shielded_post_write(
-                index_merged_completion(
-                    tm, project_root, int(task_id), resolved_provenance,
-                    tag=tag, git_runner=self._git_runner,
-                ),
-                name=f'landed-files-{task_id}',
-            )
+            await self._index_landed_files(tm, task_id, project_root, resolved_provenance, tag=tag)
 
         # 6. Targeted reconciliation for trigger statuses (fire-and-forget)
         if self._start_targeted_reconciliation(
@@ -2679,7 +2670,7 @@ class TaskInterceptor:
     async def _journal_closed_rider(
         self, rider: rider_carry.ClosedRider, *, host_id: str, project_root: str, agent_id: str | None,
     ) -> None:
-        """Journal a rider's done, which landed in its host's write, as a set_task_status of its own would be."""
+        """Journal and index a rider's done, which landed in its host's write, as a set_task_status of its own would be."""
         task_id, status = str(rider.rider_id), TaskStatus.DONE.value
         provenance = dict(rider.provenance)
         await self._log_write_op_row(
@@ -2693,7 +2684,25 @@ class TaskInterceptor:
             'new_status': status,
             'done_provenance': provenance,
         }))
+        await self._index_landed_files(
+            await self._ensure_taskmaster(), task_id, project_root, provenance, tag=None,
+        )
         self._start_targeted_reconciliation(task_id, status, project_root, task_before=rider.before)
+
+    async def _index_landed_files(
+        self, tm: TaskStore, task_id: str, project_root: str, provenance: Mapping[str, Any], *, tag: str | None,
+    ) -> None:
+        """Index the files a merged completion landed (PRD plans/fused-recall-relations-and-routes-prd.md C5).
+
+        It follows the status write, outside ``_write_lock``; a failure is only logged and is left
+        for scripts/rebuild_task_landed_files.py.
+        """
+        await self._run_shielded_post_write(
+            index_merged_completion(
+                tm, project_root, int(task_id), provenance, tag=tag, git_runner=self._git_runner,
+            ),
+            name=f'landed-files-{task_id}',
+        )
 
     async def _apply_restamp(
         self,

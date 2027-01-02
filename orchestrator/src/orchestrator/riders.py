@@ -126,10 +126,10 @@ class CarriedRidersUnreadable(ValueError):
 
 
 class RiderCarriesUnsettled(Exception):
-    """The store has not confirmed what the plan says of a host's carries, so the host may not merge yet.
+    """The store has not confirmed what the plan says of a host's carries, so the host may not merge or be marked done yet.
 
-    Its landing would close as done every rider the store holds stamped deliverable, one it will not
-    deliver included. Raised in the merge phase only, whose tail turns it into a requeue.
+    Its done write would close as done every rider the store holds stamped deliverable, one it will
+    not deliver included. The workflow turns it into a requeue.
     """
 
 

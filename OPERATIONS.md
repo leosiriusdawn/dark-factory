@@ -3657,10 +3657,11 @@ In the orchestrator log, `release_rider failed for`,
 
 **A host that waits for the store.** A failed release, stamp or lookup is tried
 again the next time the host settles its riders, and the host does not merge
-until the store has confirmed them. Once a host lands, a rider still stamped
+until the store has confirmed them. Once a host is done, a rider still stamped
 deliverable is closed as `done`, so a merge on an unconfirmed rider could close
-work nobody did. The merge phase sends such a host back to `pending` with requeue
-cause `rider_carries_unsettled`, and its next dispatch tries again. A failed
+work nobody did. The same holds when the workflow marks its host done without a
+merge, because the work is already on main. The workflow sends such a host back to
+`pending` with requeue cause `rider_carries_unsettled`, and its next dispatch tries again. A failed
 lookup holds only a host whose plan names a rider.
 
 The requeue counts toward `requeue_cap`, so a store that keeps refusing ends in a
@@ -3668,6 +3669,11 @@ blocked host with an escalation. The log lines above say which call is refused a
 for which rider. Mend that fault and the next dispatch goes on. When the refusal is
 about one rider, calling `release_rider` for it by hand also lets the host go on. It
 does not help against a lookup that fails.
+
+Do not land or stamp such a host by hand until its riders are settled: no workflow
+check runs on that route, so a rider still stamped deliverable is closed as `done`
+undelivered. First call `release_rider` for each rider the log lines name, or let a
+dispatch settle them.
 
 A stamp can still be missing when a host lands outside its own workflow, for
 example by a `done` stamped by hand. That costs a `not_deliverable` release: the

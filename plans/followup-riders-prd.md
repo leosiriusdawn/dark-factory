@@ -1080,8 +1080,9 @@ What the end of a carry does where §3 and §4 left it open or say otherwise. Fo
 
 **The workflow** (`workflow.py::TaskWorkflow._reconcile_rider_carry`)
 
-- It runs at six points. The review top, merge entry, a committed narrowing and the check that follows
-  that narrowing judge a pending rider step undone. The plan boundary, before riders are offered, and the
+- It runs at every point where a plan, a merge or a done write settles what a rider has come to. The review
+  top, merge entry, a committed narrowing, the check that follows that narrowing, a `ready_to_merge` enqueue
+  and the two done writes below judge a pending rider step undone. The plan boundary, before riders are offered, and the
   end of a review replan treat it as still to come: the rider's deliverability stamp is withdrawn and the
   rider stays.
 - The plan boundary is not in §4.5's list. Without it, a rider the sweep or an operator released while its
@@ -1094,6 +1095,14 @@ What the end of a carry does where §3 and §4 left it open or say otherwise. Fo
   counted toward `requeue_cap`. Without the hold, a release that failed was only logged, and the host's
   landing closed as `done` a rider an earlier review had stamped and the host never delivered. Decision 10
   still stands for the close: no rider fails its host there, and the hold only delays a host.
+- Two done writes reach the store without a merge of their own, and wait for the same confirmation: an
+  accepted `already_done` report (`_handle_already_done_report`) and an already-merged recovery
+  (`_finalise_recovery_done`). Outside the merge phase `TaskWorkflow._drive` makes the requeue.
+- An `already_done` report vouches for the host's own work, not for a rider's. When the host's branch still
+  holds a patch that is not on main, no rider is stamped deliverable, so the close releases each as
+  `not_deliverable`. A rider whose own patch had landed is then held again: repeated work, not lost work.
+- A `done` written outside the workflow (a landing by hand, a harness reconciler) passes none of this and
+  closes on the stamps the store holds. `OPERATIONS.md` says how to settle such a host first.
 - A failed lookup holds only a host whose plan names an accepted rider. Most hosts carry nothing, and a
   fault in `find_tasks_by_metadata` must not stop every merge of the fleet.
 - When one of two carried riders that share an added file is released, the file now stays and moves to the

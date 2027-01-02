@@ -2668,7 +2668,7 @@ class TaskWorkflow:
             if isinstance(resolved, WorkflowOutcome):
                 return resolved
             verdict = resolved.value
-        except WorkflowCancelled:
+        except (WorkflowCancelled, RiderCarriesUnsettled):
             raise
         except Exception as exc:
             logger.exception(
@@ -3540,6 +3540,9 @@ class TaskWorkflow:
             # mistakes a merge success for a fall-through to PLAN.
             return await self._merge_and_finalise(branch_name)
 
+        except RiderCarriesUnsettled as unsettled:
+            return await self._requeue_until_carries_settle(unsettled)
+
         except WorkflowCancelled:
             # W9-θ: a small handful of call sites inside this try block
             # (the merge-retry loop's explicit cancel re-check, and
@@ -4319,12 +4322,7 @@ class TaskWorkflow:
                     reviewed = await self._reviewed_tip()
                     continue
                 except RiderCarriesUnsettled as unsettled:
-                    return await self._exit_requeued(
-                        str(unsettled),
-                        detail='Once this task lands, a rider still stamped deliverable is closed as done; '
-                               'the next dispatch settles the carries again',
-                        api_error_status=None, requeue_cause=RequeueCause.RIDER_CARRIES_UNSETTLED,
-                    )
+                    return await self._requeue_until_carries_settle(unsettled)
                 break
             if _merge_result in _BRANCH_FINAL_MERGE_OUTCOMES:
                 await self._flush_deferred_suggestions(reviewed)
@@ -6370,6 +6368,14 @@ class TaskWorkflow:
         )
         return WorkflowOutcome.REQUEUED
 
+    async def _requeue_until_carries_settle(self, unsettled: RiderCarriesUnsettled) -> WorkflowOutcome:
+        return await self._exit_requeued(
+            str(unsettled),
+            detail='Once this task is done, a rider still stamped deliverable is closed as done; '
+                   'the next dispatch settles the carries again',
+            api_error_status=None, requeue_cause=RequeueCause.RIDER_CARRIES_UNSETTLED,
+        )
+
     async def _repend_for_requeue(self) -> WorkflowOutcome | None:
         """Write ``pending`` so a REQUEUED exit is TRUTHFUL, returning a terminal
         override outcome when the row turns out to be terminal, else ``None``.
@@ -6916,17 +6922,18 @@ class TaskWorkflow:
         self.plan = stamped.to_json()
         await self._mirror_plan_text_fp(host.text_fp_after, stamped.lifecycle.created_at)
 
-    async def _require_settled_carries(self) -> None:
-        """Reconcile the host's carries before it merges; raises :class:`RiderCarriesUnsettled` unless the store confirms them."""
-        if not await self._reconcile_rider_carry(execute_is_over=True):
+    async def _require_settled_carries(self, *, branch_lands: bool = True) -> None:
+        """Reconcile the host's carries before it merges or is marked done; raises :class:`RiderCarriesUnsettled` unless the store confirms them."""
+        if not await self._reconcile_rider_carry(execute_is_over=True, branch_lands=branch_lands):
             raise RiderCarriesUnsettled('the task store has not confirmed the rider carries of this task')
 
-    async def _reconcile_rider_carry(self, *, execute_is_over: bool) -> bool:
+    async def _reconcile_rider_carry(self, *, execute_is_over: bool, branch_lands: bool = True) -> bool:
         """Bring this host's carries in line with its plan (plans/followup-riders-prd.md §4.5).
 
         Glue only: ``orchestrator/src/orchestrator/plan_riders.py::judge_carries`` says what each
         carry has come to. *execute_is_over* is whether no plan step will run any more, so a pending
-        rider step is undone rather than waiting.
+        rider step is undone rather than waiting. With *branch_lands* False the host closes on work
+        that is not this branch's, so no rider is stamped deliverable and that close releases each.
 
         A rider that will not land is released first and leaves plan.json second, once the store has
         confirmed it, so the plan names every rider the store may still hold stamped deliverable. A
@@ -6934,21 +6941,23 @@ class TaskWorkflow:
         out. It runs whatever ``riders.enabled`` says, because the carries there are must still end.
 
         Total: a failure is logged. The answer is whether the store confirmed every release and every
-        stamp, which only the merge phase waits for (:meth:`_require_settled_carries`); a lookup that
-        failed leaves only a host whose plan names a rider unconfirmed. A task whose id is not an
+        stamp, which only a merge or a done write waits for (:meth:`_require_settled_carries`); a lookup
+        that failed leaves only a host whose plan names a rider unconfirmed. A task whose id is not an
         integer, as every eval cell's is, can carry nothing and asks the store nothing.
         """
         if self.artifacts is None or not self.task_id.isdecimal():
             return True
         try:
-            return await self._settle_carries(int(self.task_id), execute_is_over=execute_is_over)
+            return await self._settle_carries(
+                int(self.task_id), execute_is_over=execute_is_over, branch_lands=branch_lands,
+            )
         except WorkflowCancelled:
             raise
         except Exception:
             logger.warning('Task %s: its rider carries were not reconciled', self.task_id, exc_info=True)
             return False
 
-    async def _settle_carries(self, host_id: int, *, execute_is_over: bool) -> bool:
+    async def _settle_carries(self, host_id: int, *, execute_is_over: bool, branch_lands: bool) -> bool:
         assert self.artifacts is not None
         carried = await self._ask_store_about_carries(
             carried_riders, 'find_tasks_by_metadata', key=RIDER_OF_METADATA_KEY, value=host_id, include_rows=True,
@@ -6965,7 +6974,8 @@ class TaskWorkflow:
         stamps = [
             await self._ask_store_about_carries(
                 stamp_result, 'stamp_rider_deliverability',
-                host_id=host_id, rider_id=rider_id, deliverable=rider_id in judgement.deliverable,
+                host_id=host_id, rider_id=rider_id,
+                deliverable=branch_lands and rider_id in judgement.deliverable,
             )
             for rider_id in (*judgement.deliverable, *judgement.waiting)
         ]
@@ -10064,7 +10074,11 @@ class TaskWorkflow:
         ``report_task_already_done``.
 
         On success: set task status to ``done`` with provenance pointing
-        at the architect-named commit, return ``DONE``.
+        at the architect-named commit, return ``DONE``. The host's rider
+        carries are settled first, because that write closes every rider
+        stamped deliverable; :class:`RiderCarriesUnsettled` leaves when the
+        store does not confirm them. The report vouches for the task's own
+        work, so a rider counts as landed only when the whole branch has.
         On an attribution failure: hold the task blocked behind one
         ``provenance_unattributed`` L1 (:meth:`_hold_unattributed_already_done`)
         — whether the commit is this task's work is a human's call — unless
@@ -10171,6 +10185,7 @@ class TaskWorkflow:
             'setting status done with provenance',
             self.task_id, commit[:12],
         )
+        await self._require_settled_carries(branch_lands=await self._branch_patches_all_on_main())
         await self._reconcile_metadata_files_for_done()
         try:
             await self.scheduler.mark_done(
@@ -10476,6 +10491,7 @@ class TaskWorkflow:
             self.task_id, tip[:12],
         )
 
+        await self._require_settled_carries()
         req = await submit_verified_green_merge_request(
             task_id=self.task_id,
             branch=QueuedBranch.parse(
@@ -14897,8 +14913,9 @@ class TaskWorkflow:
 
         After the commit the host's rider carries are reconciled, so a rider
         whose files the narrowing dropped is released even when the exit
-        report the narrowing agent left then ends the submission. Whether the
-        store confirmed that is the caller's to require, before it re-checks.
+        report the narrowing agent left then blocks the submission. Whether
+        the store confirmed that is required later: by the caller before it
+        re-checks, and by the ``already_done`` handler before its done write.
 
         A narrowing never takes a lock (``_narrowing_rejection``), so the
         scope reconcile cannot be refused.
@@ -19481,6 +19498,10 @@ class TaskWorkflow:
         "no recovery — proceed with the phase", so the withholding needs no
         new state machine.
 
+        **Rider carries**: the done write closes every rider stamped
+        deliverable, so the store must first confirm the host's carries.
+        :class:`RiderCarriesUnsettled` leaves before any of those side effects.
+
         The helper resolves ``main_sha`` itself, which is why the journal arm
         (where no main SHA is in scope) needs no plumbing and both bases stay
         uniform.
@@ -19496,6 +19517,7 @@ class TaskWorkflow:
             site=f'workflow-recovery-{basis}',
         ) is not None:
             return None
+        await self._require_settled_carries()
         self._merge_recovery_basis = basis
         await self._reconcile_metadata_files_for_done(override_files=files)
         try:

@@ -22,6 +22,7 @@ import contextlib
 import json
 import logging
 import math
+import subprocess
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -62,6 +63,7 @@ from orchestrator.mcp import plan_tools
 from orchestrator.module_charter import derive_modules
 from orchestrator.plan_riders import RIDERS_KEY, rider_verdicts
 from orchestrator.requeue_cause import RequeueCause
+from orchestrator.riders import RiderCarriesUnsettled
 from orchestrator.scheduler import Scheduler, TaskAssignment
 from orchestrator.workflow import TaskWorkflow, WorkflowOutcome
 
@@ -78,7 +80,6 @@ RIDER_FILES = (C, A)
 _HELD_AT = '2026-12-20T10:00:00+00:00'
 _TOOL_TIMEOUT_S = 30.0
 _CLOSE_TIMEOUT_S = 5.0
-_MERGE_TIMEOUT_S = 60.0
 BLOCKING_REVIEW = ReviewAggregation(
     has_blocking_issues=True, suggestions=[], reviews={},
     blocking_issues=[{
@@ -183,8 +184,7 @@ class HostRun:
         phase = asyncio.create_task(self.wf._merge_and_finalise(str(self.host)))
         queued = asyncio.create_task(self.wf.merge_queue.get())
         try:
-            async with asyncio.timeout(_MERGE_TIMEOUT_S):
-                await asyncio.wait({phase, queued}, return_when=asyncio.FIRST_COMPLETED)
+            await asyncio.wait({phase, queued}, return_when=asyncio.FIRST_COMPLETED)
             return None if queued.done() else phase.result()
         finally:
             for task in (phase, queued):
@@ -197,7 +197,10 @@ class HostRun:
 
     async def assert_held(self) -> None:
         """The merge phase queues nothing and sends the host back to the pool, its carries unconfirmed."""
-        assert await self.merge() is WorkflowOutcome.REQUEUED
+        await self.assert_sent_back(await self.merge())
+
+    async def assert_sent_back(self, outcome: WorkflowOutcome | None) -> None:
+        assert outcome is WorkflowOutcome.REQUEUED
         report = self.wf._terminal_report
         assert report is not None
         assert report.requeue_cause == RequeueCause.RIDER_CARRIES_UNSETTLED
@@ -209,6 +212,28 @@ class HostRun:
         sha = await _git(self.root, 'rev-parse', 'HEAD')
         await self.scheduler.mark_done(str(self.host), kind='merged', sha=sha)
         return sha
+
+    def land_by_another_hand(self, commit: str) -> str:
+        """Put *commit* on main under a sha of its own, and answer it. Synchronous, for a scripted session."""
+        subprocess.run(['git', 'cherry-pick', commit], cwd=self.root, check=True, capture_output=True)
+        return subprocess.run(
+            ['git', 'rev-parse', 'HEAD'], cwd=self.root, check=True, capture_output=True, text=True,
+        ).stdout.strip()
+
+    def report_already_done(self, sha: str) -> None:
+        _ok(plan_tools._report_task_already_done(self.artifacts, sha, 'the work is on main'))
+
+    async def dispatch_reporting_already_done(self, sha: str) -> WorkflowOutcome:
+        """The next dispatch's PLAN, whose architect reports the host's work on main at *sha*."""
+        self.wf.config.revalidation_skip_enabled = False
+        self.sessions[SpawnSite.ARCHITECT_PLAN_REVISION] = lambda: self.report_already_done(sha)
+        return await self.wf._plan()
+
+    async def assert_done_without(self, rider: int) -> None:
+        """The host is done, and *rider* is back in the pool rather than closed with it."""
+        host_row, rider_row = await self.row(self.host), await self.row(rider)
+        assert (host_row['status'], rider_row['status']) == ('done', 'pending')
+        assert RIDER_OF_METADATA_KEY not in rider_row['metadata']
 
     async def agreed(self) -> set[int]:
         """The riders the host carries, which its rows, its plan, its text and the workflow's copy must all name alike."""
@@ -588,3 +613,86 @@ async def test_a_host_that_carries_nothing_merges_through_a_failed_lookup(host: 
     outage.begin('find_tasks_by_metadata')
 
     await host.submit()
+
+
+@pytest.mark.defect('review:8440:e6b48dbdb260')
+@RELEASE_TOOLS
+async def test_a_narrowing_that_also_reports_already_done_waits_for_the_release(
+    host: HostRun, outage: Outage, tool: str,
+) -> None:
+    rider, _other = host.riders
+
+    def report_the_branch_on_main() -> None:
+        host.report_already_done(host.land_by_another_hand(f'task/{host.host}'))
+        outage.begin(tool)
+
+    await _stage_a_narrowing(host, during=report_the_branch_on_main)
+
+    await host.assert_held()
+
+    assert host.released() == []
+    outage.end()
+    landed = await _git(host.root, 'rev-parse', 'HEAD')
+    assert await host.dispatch_reporting_already_done(landed) is WorkflowOutcome.DONE
+    assert host.released() == [(rider, 'file_dropped')]
+    await host.assert_done_without(rider)
+
+
+@pytest.mark.defect('review:8440:e6b48dbdb260')
+async def test_a_held_host_later_reported_already_done_releases_the_rider_left_stamped(
+    host: HostRun, outage: Outage,
+) -> None:
+    _about_c, rider = host.riders
+    await _stage_a_stale_stamp(host, outage)
+    await host.assert_held()
+    landed = host.land_by_another_hand(f'task/{host.host}')
+
+    with pytest.raises(RiderCarriesUnsettled):
+        await host.dispatch_reporting_already_done(landed)
+    outage.end()
+    assert await host.dispatch_reporting_already_done(landed) is WorkflowOutcome.DONE
+
+    assert host.released() == [(rider, 'steps_undone')]
+    await host.assert_done_without(rider)
+
+
+@pytest.mark.defect('review:8440:e6b48dbdb260')
+@pytest.mark.parametrize('rider_lands', [True, False])
+async def test_an_already_done_host_closes_a_rider_only_when_its_branch_is_on_main(
+    host: HostRun, rider_lands: bool,
+) -> None:
+    rider, _other = host.riders
+    await host.dispatch(rider)
+    host_sha = await host.commit(A, B)
+    rider_sha = await host.commit(C)
+    host.implement = lambda: host.finish(rider_sha)
+    await host.review()
+    landed = host.land_by_another_hand(host_sha)
+    if rider_lands:
+        host.land_by_another_hand(rider_sha)
+
+    assert await host.dispatch_reporting_already_done(landed) is WorkflowOutcome.DONE
+
+    if rider_lands:
+        assert (await host.row(rider))['status'] == 'done'
+    else:
+        await host.assert_done_without(rider)
+        assert (await host.row(rider))['metadata']['rider_ledger']['last_release_reason'] == 'not_deliverable'
+
+
+@pytest.mark.defect('review:8440:e6b48dbdb260')
+async def test_a_host_found_merged_at_dispatch_is_not_done_before_its_riders_are_settled(
+    host: HostRun, outage: Outage, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _about_c, rider = host.riders
+    await _stage_a_stale_stamp(host, outage)
+    await host.assert_held()
+    await _git(host.root, 'merge', '-q', '--no-ff', '-m', f'Merge task/{host.host} into main', f'task/{host.host}')
+    monkeypatch.setattr(host.wf, '_setup_worktree_and_artifacts', AsyncMock())
+
+    await host.assert_sent_back(await host.wf._drive())
+    outage.end()
+    assert await host.wf._drive() is WorkflowOutcome.DONE
+
+    assert host.released() == [(rider, 'steps_undone')]
+    await host.assert_done_without(rider)

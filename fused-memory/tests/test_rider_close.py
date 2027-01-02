@@ -79,6 +79,14 @@ async def test_row_8h_a_merged_host_closes_its_deliverable_rider(world: RiderWor
     } in await world.events(EventType.task_status_changed)
 
 
+async def test_a_landing_indexes_its_rider_as_it_does_its_host(world: RiderWorld) -> None:
+    host, _rider = await _deliverable(world, 'Tidy a')
+
+    await world.land(host, world.commit_on_main())
+
+    assert await world.stack.backend.unindexed_merged_completions(world.root) == []
+
+
 async def test_row_11_a_host_found_on_main_closes_its_rider_as_merged(world: RiderWorld) -> None:
     host, rider = await _deliverable(world, 'Tidy a')
     commit = world.commit_on_main()
