@@ -29,7 +29,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from datetime import datetime
 from pathlib import Path
-from typing import TYPE_CHECKING, Final
+from typing import Final
 
 from df_child_trace import NotTracing, StraceTemplate, Tracer, strace_template
 from df_child_trace_writes import UNIT_TRACE_CALLS
@@ -45,9 +45,6 @@ from orchestrator.verify_cache.units.documents import (
     load_policy,
     load_session,
 )
-
-if TYPE_CHECKING:
-    from orchestrator.verify_cache.units.canary import CanaryRun
 
 CONF_VERSION: Final = b'df-verify-units-conf/1\n'
 
@@ -70,6 +67,14 @@ _FLAG_BYTES: Final = {flag: said for said, flag in _FLAGS.items()}
 
 class PolicyRefused(ValueError):
     """The policy file did not load; the text is the loader's."""
+
+
+@dataclass(frozen=True)
+class CanaryRun:
+    """What came of the canary prepare was given: PASSED, or FAILED and *why*."""
+
+    state: CanaryState
+    why: str | None = None
 
 
 @dataclass(frozen=True)

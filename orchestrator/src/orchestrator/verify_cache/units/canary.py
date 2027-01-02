@@ -32,6 +32,7 @@ from df_child_trace import NotTracing, Tracer, probe_tracer
 from orchestrator.verify_cache.instants import utc_now
 from orchestrator.verify_cache.units import client_setup, collector, decide, journal
 from orchestrator.verify_cache.units import session as session_report
+from orchestrator.verify_cache.units.client_setup import CanaryRun
 from orchestrator.verify_cache.units.documents import (
     POLICY_SCHEMA,
     SESSION_VARIABLE,
@@ -65,14 +66,6 @@ _SCRIPT: Final = f'cat {_VISIBLE} > /dev/null\ntest "$(stat -c %s {_HIDDEN})" = 
 #: Linux's CLOCK_REALTIME_COARSE, which Python's time module does not name: the clock a unit's start,
 #: and a file's change, are taken from.
 _CLOCK_REALTIME_COARSE: Final = 5
-
-
-@dataclass(frozen=True)
-class CanaryRun:
-    """What came of a canary: PASSED, or FAILED and *why*."""
-
-    state: CanaryState
-    why: str | None = None
 
 
 @dataclass(frozen=True)

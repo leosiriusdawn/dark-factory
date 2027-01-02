@@ -22,7 +22,7 @@ from df_child_trace_writes import UNIT_TRACE_CALLS
 
 from orchestrator.verify_cache.units import client_setup, journal
 from orchestrator.verify_cache.units import documents as docs
-from orchestrator.verify_cache.units.canary import CanaryRun
+from orchestrator.verify_cache.units.client_setup import CanaryRun
 
 NOW = datetime(2026, 12, 25, 19, 0, tzinfo=UTC)
 POLICY = '''schema = "df.verify-policy/1"

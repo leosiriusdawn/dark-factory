@@ -20,7 +20,6 @@ from typing import NoReturn
 
 import pytest
 from orchestrator.verify_cache.units import (
-    canary,
     client_setup,
     collector,
     decide,
@@ -721,9 +720,9 @@ class TestHandOver:
             'schema': docs.PROGRAMS_SCHEMA, 'class': 'rust', 'launch': {'files': [], 'facts': {}}, 'programs': []}))
         ran: list[tuple[Path, Path]] = []
 
-        def failing(directory: Path, its_shim: Path) -> canary.CanaryRun:
+        def failing(directory: Path, its_shim: Path) -> client_setup.CanaryRun:
             ran.append((directory, its_shim))
-            return canary.CanaryRun(docs.CanaryState.FAILED, 'broken here')
+            return client_setup.CanaryRun(docs.CanaryState.FAILED, 'broken here')
 
         df_verify_units.main(
             [call, '--session', str(session_dir), '--policy', str(policy), '--shim', str(shim),

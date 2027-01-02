@@ -123,12 +123,12 @@ def spawn_collector(session_dir: Path) -> None:
     client_setup.spawn_collector(session_dir, entry=ENTRY)
 
 
-def run_canary(directory: Path, shim: Path) -> canary.CanaryRun:
+def run_canary(directory: Path, shim: Path) -> client_setup.CanaryRun:
     """The canary run in *directory* through the client built beside *shim*, which a session's first
     call finds built already."""
     built = build(shim.parent)
     if isinstance(built, NotCompiled):
-        return canary.CanaryRun(CanaryState.FAILED, built.reason)
+        return client_setup.CanaryRun(CanaryState.FAILED, built.reason)
     return canary.run_canary(directory, built.path, canary.Seams(shim=shim))
 
 
@@ -143,7 +143,7 @@ class Seams:
     probe: Callable[[Path], Tracer | NotTracing] = probe_tracer
     spawn_collector: Callable[[Path], None] = spawn_collector
     top_level: Callable[[Path], Path] = client_setup.git_top_level
-    canary: Callable[[Path, Path], canary.CanaryRun] = run_canary
+    canary: Callable[[Path, Path], client_setup.CanaryRun] = run_canary
     collector: collector.Seams = collector.REAL_SEAMS
     report: session_report.Seams = session_report.REAL_SEAMS
     execv: Callable[[str, list[str]], NoReturn] = os.execv

@@ -29,7 +29,7 @@ from shared.safe_io import atomic_write_text
 
 from orchestrator.verify_cache.units import client_setup, collector, decide, journal
 from orchestrator.verify_cache.units.build_recording import record_build
-from orchestrator.verify_cache.units.canary import CanaryRun
+from orchestrator.verify_cache.units.client_setup import CanaryRun
 from orchestrator.verify_cache.units.content_identity import ElfError
 from orchestrator.verify_cache.units.documents import (
     BuildAnswer,

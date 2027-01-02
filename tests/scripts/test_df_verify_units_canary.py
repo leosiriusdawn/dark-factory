@@ -14,7 +14,14 @@ from datetime import timedelta
 from pathlib import Path
 
 import pytest
-from orchestrator.verify_cache.units import canary, collector, decide, journal, observations
+from orchestrator.verify_cache.units import (
+    canary,
+    client_setup,
+    collector,
+    decide,
+    journal,
+    observations,
+)
 from orchestrator.verify_cache.units import documents as docs
 from verify_units_scene import (
     Built,
@@ -75,7 +82,7 @@ def test_it_passes_on_this_host_and_leaves_nothing_outside_its_directory(
 
     ran = canary.run_canary(directory, built.client, _seams(built))
 
-    assert ran == canary.CanaryRun(PASSED, None)
+    assert ran == client_setup.CanaryRun(PASSED, None)
     assert dict(os.environ) == before
     assert list(callers_session.iterdir()) == list(callers_temp.iterdir()) == []
     assert _processes_naming(directory) == []
@@ -142,7 +149,7 @@ def test_a_tracer_still_writing_when_the_client_is_back_finishes_its_trace(
     ran = canary.run_canary(directory, built.client, dataclasses.replace(_seams(built), probe=lambda _shim: lagging))
 
     assert lagged.exists()
-    assert ran == canary.CanaryRun(PASSED, None)
+    assert ran == client_setup.CanaryRun(PASSED, None)
     assert _processes_naming(directory) == []
 
 
