@@ -3,11 +3,13 @@
 
 Reads a window of an orchestrator runs.db: the merge_observation,
 merge_batch_state, merge_scan, merge_verify_cancelled and merge_lineage_shadow
-rows, each through the decoder its writer owns, and the queue rows
-scripts/merge_lane_throughput.py reads. It also reads the known-red book's
-rows (plans/rotating-merge-test-schedule-prd.md §6.12 row 3): merge_verify's
-over_known_red, merge_main_red_release and merge_schedule_leak, decoded here
-into typed records. It prints the figures PRD section 9 names, the known-red
+rows, each through the decoder its writer owns, and the lane's verifies as
+scripts/_merge_verify_runs.py reads them. A landing's queue and verify rows are
+read from WAIT_LOOKBACK before the window, so that one early in the window
+finds them; every other figure reads the window alone. It also reads the
+known-red book's rows (plans/rotating-merge-test-schedule-prd.md §6.12 row 3):
+merge_verify's over_known_red, merge_main_red_release and merge_schedule_leak,
+decoded here into typed records. It prints the figures PRD section 9 names, the known-red
 figures, then the lineage shadow's (task 13293), which price option C of
 plans/merge-lane-verify-base-class-2026-12-08.md for gate task 11058; each
 lineage section opens with its counting rule. A section with no rows of its
@@ -32,7 +34,7 @@ import sys
 from collections import Counter, defaultdict
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from contextlib import closing
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, time, timedelta
 from functools import cached_property
 from pathlib import Path
@@ -40,6 +42,7 @@ from typing import Any, Generic, TypeVar
 
 import _checkout as _checkout
 import merge_lane_throughput as mlt
+from _merge_verify_runs import VerifyRun, first_queued, read_verify_runs
 from _report_stats import WINDOW_GRAMMAR, parse_instant, parse_window
 from merge_lane_throughput import _series
 from orchestrator.event_store import EventType
@@ -72,6 +75,8 @@ from shared.project_layout import runs_db
 from shared.runs_read.events import MalformedEventRow
 
 EXIT_FAULT = 2
+#: How long before the window a request that landed in it may have been queued and first verified.
+WAIT_LOOKBACK = timedelta(days=7)
 SECTION_PREFIX = '-- '
 INDENT = '  '
 
@@ -147,7 +152,11 @@ def read_leak_event_row(data: object) -> LeakEventRow:
 
 @dataclass(frozen=True)
 class EvidenceRows:
-    """Every row the readout reads, decoded; ``skipped`` counts the undecodable rows per event type."""
+    """Every row the readout reads, decoded; ``skipped`` counts the undecodable rows per event type.
+
+    ``first_queued`` and ``runs_since_lookback`` reach WAIT_LOOKBACK before the
+    window; every other field holds the window's rows alone.
+    """
 
     window: tuple[datetime, datetime]
     observations: tuple[Stamped[MergeObservationRecord], ...] = ()
@@ -156,14 +165,20 @@ class EvidenceRows:
     cancels: tuple[Stamped[VerifyCancelRecord], ...] = ()
     lineage: tuple[Stamped[ShadowRow], ...] = ()
     heartbeats: tuple[Event, ...] = ()
-    queued: tuple[Event, ...] = ()
-    dequeued: tuple[Event, ...] = ()
     verifies: tuple[Event, ...] = ()
     finalized: tuple[Event, ...] = ()
     over_known_red: tuple[Stamped[OverKnownRed], ...] = ()
     releases: tuple[Stamped[ReleaseRow], ...] = ()
     leaks: tuple[Stamped[LeakEventRow], ...] = ()
+    first_queued: Mapping[str, datetime] = field(default_factory=dict)
+    runs_since_lookback: tuple[VerifyRun, ...] = ()
     skipped: Mapping[str, int] | None = None
+
+    @cached_property
+    def runs(self) -> tuple[VerifyRun, ...]:
+        """The verifies that ended inside the window."""
+        lo, hi = self.window
+        return tuple(run for run in self.runs_since_lookback if lo <= run.ended_at < hi)
 
     def changes_of(self, *changes: RowChange) -> list[Stamped[ChangeRow]]:
         return [row for row in self.changes if row.record.change in changes]
@@ -221,8 +236,8 @@ def _decoded(
 def load_rows(conn: sqlite3.Connection, window: tuple[datetime, datetime]) -> EvidenceRows:
     lo, hi = window
 
-    def load(event_type: EventType) -> list[Event]:
-        return mlt.load_events(conn, event_type.value, lo, hi)
+    def load(event_type: EventType, since: datetime = lo) -> list[Event]:
+        return mlt.load_events(conn, event_type.value, since, hi)
 
     observations, skipped_observations = _decoded(load(EventType.merge_observation), read_merge_observation)
     changes, skipped_changes = _decoded(load(EventType.merge_batch_state), read_change_row)
@@ -235,15 +250,20 @@ def load_rows(conn: sqlite3.Connection, window: tuple[datetime, datetime]) -> Ev
     )
     releases, skipped_releases = _decoded(load(EventType.merge_main_red_release), read_release_row)
     leaks, skipped_leaks = _decoded(load(EventType.merge_schedule_leak), read_leak_event_row)
+    heartbeats = tuple(load(EventType.merge_heartbeat))
+    lookback = lo - WAIT_LOOKBACK
+    queued = load(EventType.merge_queued, lookback)
     return EvidenceRows(
         window=window,
         observations=observations, changes=changes, scans=scans, cancels=cancels, lineage=lineage,
-        heartbeats=tuple(load(EventType.merge_heartbeat)),
-        queued=tuple(load(EventType.merge_queued)),
-        dequeued=tuple(load(EventType.merge_dequeued)),
-        verifies=verifies,
+        heartbeats=heartbeats, verifies=verifies,
         finalized=tuple(load(EventType.merge_finalized)),
         over_known_red=over_known_red, releases=releases, leaks=leaks,
+        first_queued=first_queued(queued),
+        runs_since_lookback=read_verify_runs(
+            load(EventType.merge_verify, lookback), load(EventType.merge_verify_cancelled, lookback),
+            queued=queued, heartbeats=heartbeats,
+        ),
         skipped={
             EventType.merge_verify.value: skipped_over,
             EventType.merge_main_red_release.value: skipped_releases,
@@ -264,6 +284,18 @@ def load_rows(conn: sqlite3.Connection, window: tuple[datetime, datetime]) -> Ev
 
 def no_rows(kind: str) -> list[str]:
     return [f'{INDENT}no {kind} rows yet']
+
+
+def counted_section(rule: str, figures: Callable[[EvidenceRows], list[str]]) -> Callable[[EvidenceRows], list[str]]:
+    """A section printing *rule*, how its figures are counted, and then *figures*."""
+    def lines(rows: EvidenceRows) -> list[str]:
+        return [f'{INDENT}counting: {rule}', *figures(rows)]
+    return lines
+
+
+def counted_apart(label: str, count: int) -> list[str]:
+    """The line of *count* rows a figure leaves out, and nothing when it leaves out none."""
+    return [f'{INDENT}{label}: {count}'] if count else []
 
 
 def figures(series: Mapping[str, Any], unit: str) -> str:
@@ -666,16 +698,82 @@ def queue_depth_by_day(rows: EvidenceRows) -> list[str]:
     ]
 
 
-def queue_wait_by_day(rows: EvidenceRows) -> list[str]:
-    """merge_lane_throughput's queue wait of the landings, per UTC day of the landing, in minutes."""
+@dataclass(frozen=True)
+class LandingWait:
+    """A landing, and its request's minutes from its first queue row; each None where a row it needs was not found."""
+
+    landed_at: datetime
+    to_first_verify: float | None
+    to_landed: float | None
+
+
+RULE_TO_FIRST_VERIFY = (
+    "per landing, keyed by request id, batch followers included: minutes from the request's first merge_queued row "
+    'to the start of the first verify that names it, completed or cancelled, where a verify starts its recorded '
+    f'duration before its row; queue and verify rows are read from {WAIT_LOOKBACK.days} days before the window; '
+    "a cancelled batch's row names only its owner, so a follower's first verify may be dated late"
+)
+RULE_TO_LANDED = (
+    "per landing, keyed by request id, batch followers included: minutes from the request's first merge_queued row, "
+    f'read from {WAIT_LOOKBACK.days} days before the window, to the landing'
+)
+
+
+def first_verify_starts(runs: Iterable[VerifyRun]) -> dict[str, datetime]:
+    starts: dict[str, datetime] = {}
+    for run in runs:
+        for request_id in run.request_ids:
+            starts[request_id] = min(run.started_at, starts.get(request_id, run.started_at))
+    return starts
+
+
+def minutes_between(start: datetime | None, end: datetime | None) -> float | None:
+    return None if start is None or end is None else (end - start).total_seconds() / 60
+
+
+def landing_waits(rows: EvidenceRows) -> list[LandingWait]:
+    verify_starts = first_verify_starts(rows.runs_since_lookback)
+    waits = []
+    for event in rows.finalized:
+        landed_at, data = parse_instant(event['timestamp']), event['data']
+        if landed_at is not None and data.get('state') == 'done':
+            queued_at = rows.first_queued.get(data.get('request_id'))
+            waits.append(LandingWait(
+                landed_at,
+                to_first_verify=minutes_between(queued_at, verify_starts.get(data.get('request_id'))),
+                to_landed=minutes_between(queued_at, landed_at),
+            ))
+    return waits
+
+
+def minutes_by_day(waits: Sequence[tuple[datetime, float]]) -> list[str]:
+    """The (landing, minutes) pairs per UTC day of the landing, oldest day first, then over the whole window."""
+    days: dict[date, list[float]] = defaultdict(list)
+    for landed_at, minutes in waits:
+        days[landed_at.date()].append(minutes)
+    lines = [f'{INDENT}{day.isoformat()}  {figures(_series(of_day), "min")}' for day, of_day in sorted(days.items())]
+    return [*lines, f'{INDENT}overall  {figures(_series([minutes for _at, minutes in waits]), "min")}']
+
+
+def queued_to_first_verify(rows: EvidenceRows) -> list[str]:
     if not rows.finalized:
         return no_rows('merge_finalized')
-    lines = []
-    for day, finalized in per_day(rows.finalized):
-        lo = datetime.combine(day, time(), UTC)
-        lead = mlt.compute_lead_time(rows.queued, rows.dequeued, rows.verifies, finalized, lo, lo + timedelta(days=1))
-        lines.append(f'{INDENT}{day.isoformat()}  {figures(lead["wait"], "min")}')
-    return lines
+    waits = landing_waits(rows)
+    unqueued = sum(1 for wait in waits if wait.to_landed is None)
+    found = [(wait.landed_at, wait.to_first_verify) for wait in waits if wait.to_first_verify is not None]
+    return [
+        *minutes_by_day(found),
+        *counted_apart('no verify that names them', len(waits) - unqueued - len(found)),
+        *counted_apart('no merge_queued row', unqueued),
+    ]
+
+
+def queued_to_landed(rows: EvidenceRows) -> list[str]:
+    if not rows.finalized:
+        return no_rows('merge_finalized')
+    waits = landing_waits(rows)
+    found = [(wait.landed_at, wait.to_landed) for wait in waits if wait.to_landed is not None]
+    return [*minutes_by_day(found), *counted_apart('no merge_queued row', len(waits) - len(found))]
 
 
 # ---------------------------------------------------------------------------
@@ -781,11 +879,11 @@ def shadow_bodies(rows: EvidenceRows, kind: type[BodyT], site: ShadowSite | None
 
 def lineage_section(rule: str, figures: Callable[[EvidenceRows], list[str]]) -> Callable[[EvidenceRows], list[str]]:
     """A section printing *rule*, then *figures*: ``no ... rows yet`` with no shadow row, ``none`` when it found none."""
-    def lines(rows: EvidenceRows) -> list[str]:
+    def shadow_figures(rows: EvidenceRows) -> list[str]:
         if not rows.lineage:
-            return [f'{INDENT}counting: {rule}', *no_rows(LINEAGE_KIND)]
-        return [f'{INDENT}counting: {rule}', *(figures(rows) or [f'{INDENT}none'])]
-    return lines
+            return no_rows(LINEAGE_KIND)
+        return figures(rows) or [f'{INDENT}none']
+    return counted_section(rule, shadow_figures)
 
 
 def rows_by_week(rows: EvidenceRows) -> list[str]:
@@ -902,7 +1000,8 @@ SECTIONS = (
     Section('verify time torn down behind a red batch, by batch size', torn_down),
     Section('builds cut short', builds_cut_short),
     Section('queue depth by day', queue_depth_by_day),
-    Section('queue wait by day', queue_wait_by_day),
+    Section('queued to first verify, by day of landing', counted_section(RULE_TO_FIRST_VERIFY, queued_to_first_verify)),
+    Section('queued to landed, by day of landing', counted_section(RULE_TO_LANDED, queued_to_landed)),
     Section('verifies that passed over a known red', passed_over_known_red),
     Section('known-red releases, by source and by release count', known_red_releases),
     Section('leaks by class', leaks_by_class),
