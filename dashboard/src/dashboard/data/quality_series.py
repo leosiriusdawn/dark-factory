@@ -74,7 +74,8 @@ from dashboard.data.datum import (
     unknown_datum,
     validate_datum,
 )
-from dashboard.data.quality_sampler import QUALITY_SAMPLE_INTERVAL_SECONDS, describe_unreadable
+from dashboard.data.quality_root_tick import describe_unreadable
+from dashboard.data.quality_sampler import QUALITY_SAMPLE_INTERVAL_SECONDS
 from dashboard.data.quality_store import (
     QualitySample,
     SampleState,

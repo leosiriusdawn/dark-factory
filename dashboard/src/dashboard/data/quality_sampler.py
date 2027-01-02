@@ -24,7 +24,6 @@ from shared.runs_read.query import open_runs_db
 from dashboard.data.quality_root_tick import (
     RootFailureLog,
     describe_root_failure,
-    describe_unreadable,
     git_checkouts,
     run_in_root_threads,
     store_root,
@@ -44,7 +43,6 @@ __all__ = [
     'QUALITY_REV_LIST_TIMEOUT_SECONDS',
     'QUALITY_SAMPLE_INTERVAL_SECONDS',
     'collect_quality',
-    'describe_unreadable',
 ]
 
 logger = logging.getLogger(__name__)

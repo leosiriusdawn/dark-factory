@@ -76,7 +76,7 @@ async def run_in_root_threads(
 
 
 def describe_unreadable(exc: TaskDbUnreadable) -> str:
-    """From its fields: the message's remedy is written for tasks.db, not runs.db."""
+    """The refusal on one line: its type, path and reason, without the message's remedy prose."""
     return f'{type(exc).__name__}: {exc.path}: {exc.reason.value}'
 
 
