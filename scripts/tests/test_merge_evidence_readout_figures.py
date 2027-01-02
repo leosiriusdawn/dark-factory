@@ -20,6 +20,7 @@ from merge_verify_rows import (
     observed,
     plan_of,
     queued,
+    sent_alone,
     verified,
 )
 from orchestrator.known_red_wire import CoveredCheck, covered_checks_field
@@ -310,3 +311,72 @@ class TestAvailableAndTaken:
         assert code == 2
         assert str(config) in captured.err
         assert captured.out == ''
+
+
+def red_batch(minute: float, requests: list[str], commit: str) -> list[Row]:
+    """A batch whose verify ran a minute and failed at *minute*: its verify row and its observation."""
+    return [
+        verified(f'task-of-{requests[0]}', requests, at(minute), 60.0, passed=False, merge_sha=commit),
+        observed(requests, at(minute), merge_commit=commit, red=True),
+    ]
+
+
+class TestFollowUpVerifies:
+    TITLE = 'follow-up verifies of red batches that took the fallback'
+
+    def test_each_member_verified_alone_after_the_red_is_a_follow_up(self, report):
+        out = report([
+            *red_batch(0, ['mr-1', 'mr-2'], 'red-1'),
+            sent_alone(['mr-1', 'mr-2'], at(0), red_commit='red-1'),
+            verified('t1', ['mr-1'], at(20), 600.0, merge_sha='alone-1'),
+            verified('t2', ['mr-2'], at(40), 900.5, passed=False, merge_sha='alone-2'),
+        ])
+
+        assert counted(out[self.TITLE]) == [
+            '  1 of 1 red batches took the fallback: 2 follow-up verifies, 1500.5s',
+            '    2026-12-20T12:00Z  unscannable  members 2  follow-ups 2  1500.5s',
+        ]
+
+    def test_a_verify_two_red_batches_could_claim_counts_once_under_the_earlier(self, report):
+        """mr-2 is in both batches, so the second batch's own red verify follows up the first."""
+        out = report([
+            *red_batch(0, ['mr-1', 'mr-2'], 'red-1'),
+            sent_alone(['mr-1', 'mr-2'], at(0), red_commit='red-1'),
+            *red_batch(10, ['mr-2', 'mr-3'], 'red-2'),
+            sent_alone(['mr-2', 'mr-3'], at(10), red_commit='red-2'),
+            verified('t2', ['mr-2'], at(20), 100.0, merge_sha='alone-2'),
+            verified('t3', ['mr-3'], at(30), 200.0, merge_sha='alone-3'),
+        ])
+
+        assert counted(out[self.TITLE]) == [
+            '  2 of 2 red batches took the fallback: 3 follow-up verifies, 360.0s',
+            '    2026-12-20T12:00Z  unscannable  members 2  follow-ups 2  160.0s',
+            '    2026-12-20T12:10Z  unscannable  members 2  follow-ups 1  200.0s',
+        ]
+
+    def test_other_requests_earlier_verifies_cancels_and_the_red_verify_itself_are_no_follow_ups(self, report):
+        """The red batch's verify row is stamped a minute after its observation."""
+        out = report([
+            queued('t1', 'mr-1', at(-60)),
+            verified('t1', ['mr-1'], at(-5), 600.0, merge_sha='before'),
+            observed(['mr-1', 'mr-2'], at(0), merge_commit='red-1', red=True),
+            verified('t1', ['mr-1', 'mr-2'], at(1), 60.0, passed=False, merge_sha='red-1'),
+            sent_alone(['mr-1', 'mr-2'], at(1), red_commit='red-1'),
+            verified('t9', ['mr-9'], at(10), 600.0, merge_sha='other'),
+            cancelled('t1', at(20), 300.0, VerifyCancelCause.CASCADE),
+        ])
+
+        assert counted(out[self.TITLE]) == [
+            '  1 of 1 red batches took the fallback: 0 follow-up verifies, 0.0s',
+            '    2026-12-20T12:00Z  unscannable  members 2  follow-ups 0  0.0s',
+        ]
+
+    def test_a_red_batch_a_scan_took_is_not_counted_on_the_fallback(self, report):
+        out = report([
+            *red_batch(0, ['mr-1', 'mr-2'], 'red-1'), verified('t1', ['mr-1'], at(20), 600.0, merge_sha='alone-1'),
+        ])
+
+        assert counted(out[self.TITLE]) == ['  0 of 1 red batches took the fallback: 0 follow-up verifies, 0.0s']
+
+    def test_with_no_red_batch_there_is_no_row_to_count(self, report):
+        assert counted(report([])[self.TITLE]) == ['  no red merge_observation rows yet']

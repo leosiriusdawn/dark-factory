@@ -13,6 +13,7 @@ from typing import Any
 
 import _checkout as _checkout
 from orchestrator.merge_lane.batch_rule import Candidate, Kind, RateCounts, Rates, RulePlan
+from orchestrator.merge_lane.batch_state import AloneReason, RowChange, read_change_row
 from orchestrator.merge_lane.lineage_shadow import (
     CascadeDifference,
     ShadowFinding,
@@ -110,16 +111,32 @@ def tree_of(requests: Sequence[str], merge_commit: str) -> TestedTree:
     ))
 
 
+def observation_id_of(merge_commit: str) -> str:
+    return f'obs-{merge_commit}'
+
+
+def sent_alone(
+    requests: Sequence[str], at: datetime, *, red_commit: str, reason: AloneReason = AloneReason.UNSCANNABLE,
+) -> Row:
+    """The merge_batch_state row that sends the red batch of *red_commit* to verify its members alone."""
+    data = {
+        'change': RowChange.ALONE.value, 'request_ids': list(requests), 'red_set': observation_id_of(red_commit),
+        'reason': reason.value, 'scanning': False,
+    }
+    assert read_change_row(data).change is RowChange.ALONE
+    return _row(EventType.merge_batch_state, at, None, data)
+
+
 def observed(
     requests: Sequence[str], at: datetime, *, merge_commit: str, red: bool = False, plan: RulePlan | None = None,
 ) -> Row:
-    """The merge_observation of a batch verified at *merge_commit*; its observation id is ``obs-<merge_commit>``."""
+    """The merge_observation of a batch verified at *merge_commit*."""
     failing = FailingChecks((Check(CheckKind.TEST, None, 'tests/test_a.py::test_a'),), complete=True, blocker=None)
     facts = VerdictFacts(
         Evidence.RED if red else Evidence.PASS, None, failing if red else None, duration_secs=60.0, host='local',
     )
     return _row(EventType.merge_observation, at, f'task-of-{requests[0]}', merge_observation_data(
-        observation_id=f'obs-{merge_commit}', request_id=requests[0], merge_commit=merge_commit,
+        observation_id=observation_id_of(merge_commit), request_id=requests[0], merge_commit=merge_commit,
         tree=tree_of(requests, merge_commit), facts=facts, rule_plan=plan,
         chain_build=ChainBuild(reserved=len(requests), built=len(requests), truncated_reason=None),
     ))
