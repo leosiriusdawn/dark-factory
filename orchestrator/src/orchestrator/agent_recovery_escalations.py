@@ -192,6 +192,7 @@ def _hold_detail(record: AttemptRecord, detail: str) -> str:
         f'at {answer.at.isoformat()} the worker said {answer.event.process}: {answer.event.detail}')
     attempt = f'--request {record.ref.request_id} --generation {record.ref.generation}'
     unsettled = record.open_effects
+    told = ''.join(f' --effect {shlex.quote(effect.call.call_id)}=OUTCOME' for effect in unsettled)
     return '\n'.join((
         f'Project {record.identity.project_id}, task {record.identity.task_id}, role {record.identity.role}',
         f'Attempt {record.ref.request_id}, generation {record.ref.generation}, on host {record.host.name}',
@@ -207,11 +208,11 @@ def _hold_detail(record: AttemptRecord, detail: str) -> str:
         'Try again now:',
         f'  orchestrator agent-host recover {attempt}',
         *(() if not unsettled else (
-            'Say what each open tool call did, which lets the stored result be published:',
-            f'  orchestrator agent-host recover {attempt} ' + ' '.join(
-                f'--effect {shlex.quote(effect.call.call_id)}=applied|not_applied' for effect in unsettled))),
+            'Say what each open tool call did, with applied or not_applied for its OUTCOME, here and below. '
+            'This lets the stored result be published:',
+            f'  orchestrator agent-host recover {attempt}{told}')),
         'Give the work up, with proof that the old worker cannot act any more:',
-        f'  orchestrator agent-host abandon {attempt} --reason TEXT --loss TEXT '
+        f'  orchestrator agent-host abandon {attempt}{told} --reason TEXT --loss TEXT '
         f'--terminated {{{"|".join(TerminationKind)}}} --evidence TEXT',
     ))
 

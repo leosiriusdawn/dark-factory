@@ -15,6 +15,7 @@ from shared.task_statuses import TaskStatus
 from orchestrator.agent_attempt_state import AttemptRecord, AttemptState, Effect, EffectOutcome
 from orchestrator.agent_host_health import HostHealth
 from orchestrator.agent_recovery_ports import Ruling
+from orchestrator.agent_recovery_requests import MalformedRequest, effect_outcomes
 
 pytestmark = [pytest.mark.asyncio, pytest.mark.medium]
 
@@ -68,8 +69,13 @@ class TestHandingAHoldOver:
         for name, outcome in (('call-1', 'unknown'), ("it's", 'no answer yet')):
             assert f'call {name} to {EFFECT.server}/{EFFECT.tool}, begun {NOW.isoformat()}: {outcome}' in detail
         assert 'call-2' not in detail
-        command = f'orchestrator agent-host recover --request {record.ref.request_id} --generation 2'
-        assert f"""{command} --effect call-1=applied|not_applied --effect 'it'"'"'s'=applied|not_applied""" in detail
+        attempt = f'--request {record.ref.request_id} --generation 2'
+        said = """--effect call-1=OUTCOME --effect 'it'"'"'s'=OUTCOME"""
+        assert f'  orchestrator agent-host recover {attempt} {said}\n' in detail
+        assert f'  orchestrator agent-host abandon {attempt} {said} --reason' in detail
+        assert 'applied or not_applied' in detail
+        with pytest.raises(MalformedRequest):
+            effect_outcomes({'call-1': 'OUTCOME'})
         assert '--effect' not in without
         assert 'tool call' not in without
 
