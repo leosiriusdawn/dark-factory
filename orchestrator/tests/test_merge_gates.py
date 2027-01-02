@@ -16,14 +16,16 @@ mirroring task α's test_merge_types.py:
 from __future__ import annotations
 
 import logging
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from _merge_gate_drives import gate_reporter, gate_settler
+from _merge_lane_fakes import EquivalenceCheckCall, FakeVerifier, PyrightCheckCall
 
+from orchestrator.config import ModuleConfig
 from orchestrator.index_lock_liveness import GitProcess, GitProcessScan
 from orchestrator.merge_lane.gate_measurement import Measured
-from orchestrator.merge_lane.gates import PostMergePyrightResult
+from orchestrator.merge_lane.types import PostMergePyrightResult
 
 pytestmark = pytest.mark.medium
 
@@ -121,32 +123,25 @@ class TestFinalizeRecordsQueueVerifiedTip:
             'precondition: the tip must not already be registered'
         )
 
-        clean_pyright = PostMergePyrightResult()
-        with (
-            patch(
-                'orchestrator.merge_lane.gates._check_post_merge_equivalence',
-                AsyncMock(return_value=Measured([])),
-            ),
-            patch(
-                'orchestrator.merge_lane.gates._check_post_merge_pyright',
-                AsyncMock(return_value=Measured(clean_pyright)),
-            ),
-        ):
-            outcome = await _finalize_advanced_merge(
-                git_ops, req, None,
-                reporter=gate_reporter(),
-                gates_unmeasured=(),
-                merge_commit_fallback='fallback-sha',
-                base_sha='base-sha',
-                started_monotonic=0.0,
-                cas_retries={},
-                timeouts={},
-                enospc_retries={},
-                merged_branch_tip='trusted-tip',
-                advanced_sha=landed,
-            )
+        verifier = FakeVerifier()
+        outcome = await _finalize_advanced_merge(
+            git_ops, req, None,
+            reporter=gate_reporter(),
+            verifier=verifier,
+            gates_unmeasured=(),
+            merge_commit_fallback='fallback-sha',
+            base_sha='base-sha',
+            started_monotonic=0.0,
+            cas_retries={},
+            timeouts={},
+            enospc_retries={},
+            merged_branch_tip='trusted-tip',
+            advanced_sha=landed,
+        )
 
         assert outcome.status == 'done', f'expected done, got {outcome!r}'
+        assert [call.advanced_sha for call in verifier.equivalence_calls] == [landed]
+        assert [call.advanced_sha for call in verifier.pyright_calls] == [landed]
         assert main_tip_is_queue_verified(tmp_path, landed), (
             'a clean landing must record its advanced SHA as queue-verified, '
             'otherwise every subsequent rebase-under-drift re-verifies forever'
@@ -179,32 +174,26 @@ class TestFinalizeRecordsQueueVerifiedTip:
         req.module_configs = []
 
         landed = 'deadbeefcafe0002'
-        broken_pyright = PostMergePyrightResult(failing_subprojects=['pkg'], detail='boom')
-        with (
-            patch(
-                'orchestrator.merge_lane.gates._check_post_merge_equivalence',
-                AsyncMock(return_value=Measured([])),
-            ),
-            patch(
-                'orchestrator.merge_lane.gates._check_post_merge_pyright',
-                AsyncMock(return_value=Measured(broken_pyright)),
-            ),
-        ):
-            outcome = await _finalize_advanced_merge(
-                git_ops, req, None,
-                reporter=gate_reporter(),
-                gates_unmeasured=(),
-                merge_commit_fallback='fallback-sha',
-                base_sha='base-sha',
-                started_monotonic=0.0,
-                cas_retries={},
-                timeouts={},
-                enospc_retries={},
-                merged_branch_tip='trusted-tip',
-                advanced_sha=landed,
-            )
+        verifier = FakeVerifier(post_merge_pyright=Measured(
+            PostMergePyrightResult(failing_subprojects=['pkg'], detail='boom'),
+        ))
+        outcome = await _finalize_advanced_merge(
+            git_ops, req, None,
+            reporter=gate_reporter(),
+            verifier=verifier,
+            gates_unmeasured=(),
+            merge_commit_fallback='fallback-sha',
+            base_sha='base-sha',
+            started_monotonic=0.0,
+            cas_retries={},
+            timeouts={},
+            enospc_retries={},
+            merged_branch_tip='trusted-tip',
+            advanced_sha=landed,
+        )
 
         assert outcome.status != 'done', f'expected a blocked outcome, got {outcome!r}'
+        assert [call.advanced_sha for call in verifier.pyright_calls] == [landed]
         assert not main_tip_is_queue_verified(tmp_path, landed), (
             'a tip whose post-advance gates failed must NOT be recorded as '
             'queue-verified'
@@ -264,8 +253,10 @@ def test_gate_and_context_construct() -> None:
     git_ops = MagicMock()
     req = MagicMock()
     settler = gate_settler()
+    verifier = FakeVerifier()
     ctx = _PostAdvanceContext(
         git_ops=git_ops,
+        verifier=verifier,
         req=req,
         event_store=None,
         settler=settler,
@@ -279,6 +270,7 @@ def test_gate_and_context_construct() -> None:
         log_label='',
     )
     assert ctx.git_ops is git_ops
+    assert ctx.verifier is verifier
     assert ctx.req is req
     assert ctx.event_store is None
     assert ctx.settler is settler
@@ -319,6 +311,7 @@ class TestGateFunctions:
         req.module_configs = []
         defaults: dict = dict(
             git_ops=MagicMock(),
+            verifier=FakeVerifier(),
             req=req,
             event_store=None,
             settler=gate_settler(),
@@ -337,14 +330,20 @@ class TestGateFunctions:
     async def test_run_equivalence_gate_ok_when_clean(self) -> None:
         from orchestrator.merge_lane.gates import _run_equivalence_gate
 
-        ctx = self._make_ctx()
-        with patch(
-            'orchestrator.merge_lane.gates._check_post_merge_equivalence',
-            AsyncMock(return_value=Measured([])),
-        ):
-            verdict = await _run_equivalence_gate(ctx)
+        verifier = FakeVerifier()
+        ctx = self._make_ctx(verifier=verifier, allow_worktree_head_fallback=False)
+        verdict = await _run_equivalence_gate(ctx)
 
         assert verdict.passed is True
+        assert verifier.equivalence_calls == [EquivalenceCheckCall(
+            task_id=ctx.req.task_id,
+            task_worktree=ctx.req.worktree,
+            advanced_sha=ctx.advanced_sha,
+            main_sha=ctx.base_sha,
+            merged_tip=ctx.resolved_merged_tip,
+            allow_worktree_head_fallback=False,
+        )]
+        assert verifier.pyright_calls == []
 
     async def test_run_equivalence_gate_blocks_when_diverged(self) -> None:
         from orchestrator.merge_lane.gates import (
@@ -352,14 +351,12 @@ class TestGateFunctions:
             _run_equivalence_gate,
         )
 
-        ctx = self._make_ctx()
-        with patch(
-            'orchestrator.merge_lane.gates._check_post_merge_equivalence',
-            AsyncMock(return_value=Measured(['x.py'])),
-        ):
-            verdict = await _run_equivalence_gate(ctx)
+        verifier = FakeVerifier(post_merge_equivalence=Measured(['x.py']))
+        ctx = self._make_ctx(verifier=verifier)
+        verdict = await _run_equivalence_gate(ctx)
 
         assert verdict.passed is False
+        assert len(verifier.equivalence_calls) == 1
         assert verdict.merge_sha == ctx.advanced_sha
         assert verdict.emit_subtype == 'post_merge_equivalence_failed'
         assert verdict.reason is not None
@@ -394,16 +391,14 @@ class TestGateFunctions:
 
         advanced_sha = 'a1b2c3d4e5f60718293a4b5c6d7e8f90'
         merged_tip = 'f0e1d2c3b4a5968778695a4b3c2d1e0f'
+        verifier = FakeVerifier(post_merge_equivalence=Measured(['pkg/sub/mod.py']))
         ctx = self._make_ctx(
-            advanced_sha=advanced_sha, resolved_merged_tip=merged_tip,
+            verifier=verifier, advanced_sha=advanced_sha, resolved_merged_tip=merged_tip,
         )
-        with patch(
-            'orchestrator.merge_lane.gates._check_post_merge_equivalence',
-            AsyncMock(return_value=Measured(['pkg/sub/mod.py'])),
-        ):
-            verdict = await _run_equivalence_gate(ctx)
+        verdict = await _run_equivalence_gate(ctx)
 
         assert verdict.passed is False
+        assert len(verifier.equivalence_calls) == 1
         assert verdict.reason is not None
         reason = verdict.reason
 
@@ -424,15 +419,17 @@ class TestGateFunctions:
     async def test_run_pyright_gate_ok_when_clean(self) -> None:
         from orchestrator.merge_lane.gates import _run_pyright_gate
 
-        ctx = self._make_ctx()
-        clean = PostMergePyrightResult()
-        with patch(
-            'orchestrator.merge_lane.gates._check_post_merge_pyright',
-            AsyncMock(return_value=Measured(clean)),
-        ):
-            verdict = await _run_pyright_gate(ctx)
+        verifier = FakeVerifier()
+        module = ModuleConfig(prefix='pkg')
+        ctx = self._make_ctx(verifier=verifier)
+        ctx.req.module_configs = [module]
+        verdict = await _run_pyright_gate(ctx)
 
         assert verdict.passed is True
+        assert verifier.pyright_calls == [PyrightCheckCall(
+            task_id=ctx.req.task_id, advanced_sha=ctx.advanced_sha, module_configs=(module,),
+        )]
+        assert verifier.equivalence_calls == []
 
     async def test_run_pyright_gate_blocks_when_broken(self) -> None:
         from orchestrator.merge_lane.gates import (
@@ -440,15 +437,14 @@ class TestGateFunctions:
             _run_pyright_gate,
         )
 
-        ctx = self._make_ctx()
-        broken = PostMergePyrightResult(failing_subprojects=['pkg'], detail='boom')
-        with patch(
-            'orchestrator.merge_lane.gates._check_post_merge_pyright',
-            AsyncMock(return_value=Measured(broken)),
-        ):
-            verdict = await _run_pyright_gate(ctx)
+        verifier = FakeVerifier(post_merge_pyright=Measured(
+            PostMergePyrightResult(failing_subprojects=['pkg'], detail='boom'),
+        ))
+        ctx = self._make_ctx(verifier=verifier)
+        verdict = await _run_pyright_gate(ctx)
 
         assert verdict.passed is False
+        assert len(verifier.pyright_calls) == 1
         assert verdict.merge_sha == ctx.advanced_sha
         assert verdict.emit_subtype == 'post_merge_pyright_broken'
         assert verdict.reason is not None
@@ -485,6 +481,7 @@ class TestFinalizeDrivesRegistry:
             req=req,
             event_store=None,
             reporter=gate_reporter(),
+            verifier=FakeVerifier(),
             gates_unmeasured=(),
             merge_commit_fallback='fallback-sha',
             base_sha='base-sha',
@@ -496,6 +493,14 @@ class TestFinalizeDrivesRegistry:
         )
         defaults.update(overrides)
         return defaults
+
+    @staticmethod
+    def _checked(verifier: FakeVerifier) -> tuple[list[str], list[str]]:
+        """The commits the equivalence check and the type check were asked about."""
+        return (
+            [call.advanced_sha for call in verifier.equivalence_calls],
+            [call.advanced_sha for call in verifier.pyright_calls],
+        )
 
     async def test_finalize_runs_registered_gate(self, monkeypatch) -> None:
         """Headline signal: a gate appended to POST_ADVANCE_GATES runs during
@@ -509,42 +514,24 @@ class TestFinalizeDrivesRegistry:
             [*merge_gates.POST_ADVANCE_GATES, Gate('noop-probe', spy_run)],
         )
 
-        clean_pyright = PostMergePyrightResult()
         args = self._make_finalize_args()
-        with (
-            patch(
-                'orchestrator.merge_lane.gates._check_post_merge_equivalence',
-                AsyncMock(return_value=Measured([])),
-            ),
-            patch(
-                'orchestrator.merge_lane.gates._check_post_merge_pyright',
-                AsyncMock(return_value=Measured(clean_pyright)),
-            ),
-        ):
-            outcome = await _finalize_advanced_merge(**args)
+        outcome = await _finalize_advanced_merge(**args)
 
         spy_run.assert_awaited_once()
+        landed = args['advanced_sha']
+        assert self._checked(args['verifier']) == ([landed], [landed])
         assert outcome.status == 'done'
         args['git_ops'].push_main.assert_awaited_once()
 
     async def test_finalize_logs_gate_names_per_landing(self, caplog) -> None:
         from orchestrator.merge_lane.gates import _finalize_advanced_merge
 
-        clean_pyright = PostMergePyrightResult()
         args = self._make_finalize_args()
-        with (
-            patch(
-                'orchestrator.merge_lane.gates._check_post_merge_equivalence',
-                AsyncMock(return_value=Measured([])),
-            ),
-            patch(
-                'orchestrator.merge_lane.gates._check_post_merge_pyright',
-                AsyncMock(return_value=Measured(clean_pyright)),
-            ),
-            caplog.at_level(logging.INFO, logger='orchestrator.merge_lane'),
-        ):
+        with caplog.at_level(logging.INFO, logger='orchestrator.merge_lane'):
             await _finalize_advanced_merge(**args)
 
+        landed = args['advanced_sha']
+        assert self._checked(args['verifier']) == ([landed], [landed])
         matching = [
             r for r in caplog.records
             if 'post-advance gates run:' in r.getMessage()
@@ -562,16 +549,13 @@ class TestFinalizeDrivesRegistry:
             _finalize_advanced_merge,
         )
 
-        args = self._make_finalize_args()
-        with (
-            patch(
-                'orchestrator.merge_lane.gates._check_post_merge_equivalence',
-                AsyncMock(return_value=Measured(['f.py'])),
-            ),
-            caplog.at_level(logging.INFO, logger='orchestrator.merge_lane'),
-        ):
+        args = self._make_finalize_args(
+            verifier=FakeVerifier(post_merge_equivalence=Measured(['f.py'])),
+        )
+        with caplog.at_level(logging.INFO, logger='orchestrator.merge_lane'):
             outcome = await _finalize_advanced_merge(**args)
 
+        assert self._checked(args['verifier']) == ([args['advanced_sha']], [])
         assert outcome.status == 'blocked'
         assert outcome.reason.startswith(POST_MERGE_EQUIVALENCE_FAILED_REASON_PREFIX)
         assert outcome.merge_sha == args['advanced_sha']
@@ -599,21 +583,14 @@ class TestFinalizeDrivesRegistry:
             _finalize_advanced_merge,
         )
 
-        broken_pyright = PostMergePyrightResult(failing_subprojects=['pkg'], detail='pyright-detail')
-        args = self._make_finalize_args()
-        with (
-            patch(
-                'orchestrator.merge_lane.gates._check_post_merge_equivalence',
-                AsyncMock(return_value=Measured([])),
-            ),
-            patch(
-                'orchestrator.merge_lane.gates._check_post_merge_pyright',
-                AsyncMock(return_value=Measured(broken_pyright)),
-            ),
-            caplog.at_level(logging.INFO, logger='orchestrator.merge_lane'),
-        ):
+        args = self._make_finalize_args(verifier=FakeVerifier(post_merge_pyright=Measured(
+            PostMergePyrightResult(failing_subprojects=['pkg'], detail='pyright-detail'),
+        )))
+        with caplog.at_level(logging.INFO, logger='orchestrator.merge_lane'):
             outcome = await _finalize_advanced_merge(**args)
 
+        landed = args['advanced_sha']
+        assert self._checked(args['verifier']) == ([landed], [landed])
         assert outcome.status == 'blocked'
         assert outcome.reason.startswith(POST_MERGE_PYRIGHT_BROKEN_REASON_PREFIX)
         assert outcome.merge_sha == args['advanced_sha']
@@ -637,20 +614,11 @@ class TestFinalizeDrivesRegistry:
         advanced_sha contract pinned above (populated case)."""
         from orchestrator.merge_lane.gates import _finalize_advanced_merge
 
-        clean_pyright = PostMergePyrightResult()
         args = self._make_finalize_args(advanced_sha=None)
-        with (
-            patch(
-                'orchestrator.merge_lane.gates._check_post_merge_equivalence',
-                AsyncMock(return_value=Measured([])),
-            ),
-            patch(
-                'orchestrator.merge_lane.gates._check_post_merge_pyright',
-                AsyncMock(return_value=Measured(clean_pyright)),
-            ),
-        ):
-            outcome = await _finalize_advanced_merge(**args)
+        outcome = await _finalize_advanced_merge(**args)
 
+        landed = args['merge_commit_fallback']
+        assert self._checked(args['verifier']) == ([landed], [landed])
         assert outcome.status == 'done'
         assert outcome.merge_sha == args['merge_commit_fallback']
 

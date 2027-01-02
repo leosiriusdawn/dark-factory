@@ -345,7 +345,7 @@ async def test_a_landing_is_vouched_only_by_a_gated_commit_that_contains_it(
 ) -> None:
     scene = _scene(tmp_path)
     base = await scene_git(scene.repo, 'rev-parse', 'main')
-    landed_req = await _request(scene, 'landed', traced=True)
+    landed_req = await _request(scene, 'landed', traced=False)
     sibling = (await _request(scene, 'sibling', traced=False)).branch
     await scene_git(scene.repo, 'merge', '--no-ff', '-m', 'Merge task/landed', 'task/landed')
     landed = await scene_git(scene.repo, 'rev-parse', 'main')
@@ -360,9 +360,11 @@ async def test_a_landing_is_vouched_only_by_a_gated_commit_that_contains_it(
         gate_commit=gate_commit, gate_tree=await tree_objects.tree_of(scene.repo, tree_source),
     )
 
+    verifier = FakeVerifier()
     outcome = await _finalize_advanced_merge(
         scene.git_ops, landed_req, scene.store,
         reporter=gate_reporter(scene.store),
+        verifier=verifier,
         gates_unmeasured=(),
         merge_commit_fallback=landed, base_sha=base, started_monotonic=None,
         cas_retries={}, timeouts={}, enospc_retries={},
@@ -371,4 +373,7 @@ async def test_a_landing_is_vouched_only_by_a_gated_commit_that_contains_it(
 
     assert outcome.status == 'done', outcome
     assert scene.decision('landed') == expected
-    assert scene.checks() == ([] if expected == 'skipped_vouched' else ['landed'])
+    assert [call.task_id for call in verifier.equivalence_calls] == ['landed']
+    assert [call.task_id for call in verifier.pyright_calls] == (
+        [] if expected == 'skipped_vouched' else ['landed']
+    )

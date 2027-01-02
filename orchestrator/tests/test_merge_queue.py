@@ -13755,28 +13755,27 @@ class TestFinalizeAdvancedMerge:
         git_ops = self._make_git_ops()
         req = self._make_req()
         cas_retries, timeouts, enospc_retries = self._primed_dicts(req.task_id)
-        pyright_clean = PostMergePyrightResult()
+        verifier = FakeVerifier()
 
-        with (
-            patch('orchestrator.merge_lane.gates._check_post_merge_equivalence', AsyncMock(return_value=Measured([]))),
-            patch('orchestrator.merge_lane.gates._check_post_merge_pyright', AsyncMock(return_value=Measured(pyright_clean))),
-        ):
-            outcome = await _finalize_advanced_merge(
-                git_ops, req, None,
-                reporter=gate_reporter(),
-                gates_unmeasured=(),
-                merge_commit_fallback='fallback-sha',
-                base_sha='base-sha',
-                started_monotonic=0.0,
-                cas_retries=cas_retries,
-                timeouts=timeouts,
-                enospc_retries=enospc_retries,
-                advanced_sha=self.ADVANCED_SHA,
-            )
+        outcome = await _finalize_advanced_merge(
+            git_ops, req, None,
+            reporter=gate_reporter(),
+            verifier=verifier,
+            gates_unmeasured=(),
+            merge_commit_fallback='fallback-sha',
+            base_sha='base-sha',
+            started_monotonic=0.0,
+            cas_retries=cas_retries,
+            timeouts=timeouts,
+            enospc_retries=enospc_retries,
+            advanced_sha=self.ADVANCED_SHA,
+        )
 
         assert outcome.status == 'done'
         assert outcome.merge_sha == self.ADVANCED_SHA
         assert outcome.push_status == 'pushed'
+        assert [call.advanced_sha for call in verifier.equivalence_calls] == [self.ADVANCED_SHA]
+        assert [call.advanced_sha for call in verifier.pyright_calls] == [self.ADVANCED_SHA]
         git_ops.push_main.assert_awaited_once()
         assert req.task_id not in cas_retries
         assert req.task_id not in timeouts
@@ -13791,28 +13790,28 @@ class TestFinalizeAdvancedMerge:
         req = self._make_req()
         cas_retries, timeouts, enospc_retries = self._primed_dicts(req.task_id)
 
-        with (
-            patch('orchestrator.merge_lane.gates._check_post_merge_equivalence', AsyncMock(return_value=Measured(['file.py']))),
-            patch('orchestrator.merge_lane.gates._check_post_merge_pyright', AsyncMock()) as mock_pyright,
-        ):
-            outcome = await _finalize_advanced_merge(
-                git_ops, req, None,
-                reporter=gate_reporter(),
-                gates_unmeasured=(),
-                merge_commit_fallback='fallback-sha',
-                base_sha='base-sha',
-                started_monotonic=0.0,
-                cas_retries=cas_retries,
-                timeouts=timeouts,
-                enospc_retries=enospc_retries,
-            )
+        verifier = FakeVerifier(post_merge_equivalence=Measured(['file.py']))
+
+        outcome = await _finalize_advanced_merge(
+            git_ops, req, None,
+            reporter=gate_reporter(),
+            verifier=verifier,
+            gates_unmeasured=(),
+            merge_commit_fallback='fallback-sha',
+            base_sha='base-sha',
+            started_monotonic=0.0,
+            cas_retries=cas_retries,
+            timeouts=timeouts,
+            enospc_retries=enospc_retries,
+        )
 
         assert outcome.status == 'blocked'
         assert outcome.reason.startswith(POST_MERGE_EQUIVALENCE_FAILED_REASON_PREFIX), (
             f'unexpected reason: {outcome.reason!r}'
         )
         git_ops.push_main.assert_not_awaited()
-        mock_pyright.assert_not_awaited()
+        assert len(verifier.equivalence_calls) == 1
+        assert verifier.pyright_calls == []
         git_ops.cleanup_merge_worktree.assert_not_awaited()
 
     async def test_pyright_broken_blocks_no_push(self) -> None:
@@ -13823,29 +13822,29 @@ class TestFinalizeAdvancedMerge:
         git_ops = self._make_git_ops()
         req = self._make_req()
         cas_retries, timeouts, enospc_retries = self._primed_dicts(req.task_id)
-        pyright_broken = PostMergePyrightResult(failing_subprojects=['mypackage'], detail='type error detail')
+        verifier = FakeVerifier(post_merge_pyright=Measured(
+            PostMergePyrightResult(failing_subprojects=['mypackage'], detail='type error detail'),
+        ))
 
-        with (
-            patch('orchestrator.merge_lane.gates._check_post_merge_equivalence', AsyncMock(return_value=Measured([]))),
-            patch('orchestrator.merge_lane.gates._check_post_merge_pyright', AsyncMock(return_value=Measured(pyright_broken))),
-        ):
-            outcome = await _finalize_advanced_merge(
-                git_ops, req, None,
-                reporter=gate_reporter(),
-                gates_unmeasured=(),
-                merge_commit_fallback='fallback-sha',
-                base_sha='base-sha',
-                started_monotonic=0.0,
-                cas_retries=cas_retries,
-                timeouts=timeouts,
-                enospc_retries=enospc_retries,
-            )
+        outcome = await _finalize_advanced_merge(
+            git_ops, req, None,
+            reporter=gate_reporter(),
+            verifier=verifier,
+            gates_unmeasured=(),
+            merge_commit_fallback='fallback-sha',
+            base_sha='base-sha',
+            started_monotonic=0.0,
+            cas_retries=cas_retries,
+            timeouts=timeouts,
+            enospc_retries=enospc_retries,
+        )
 
         assert outcome.status == 'blocked'
         assert outcome.reason.startswith(POST_MERGE_PYRIGHT_BROKEN_REASON_PREFIX), (
             f'unexpected reason: {outcome.reason!r}'
         )
         assert 'mypackage' in outcome.reason
+        assert len(verifier.pyright_calls) == 1
         git_ops.push_main.assert_not_awaited()
         git_ops.cleanup_merge_worktree.assert_not_awaited()
 
@@ -13856,26 +13855,25 @@ class TestFinalizeAdvancedMerge:
         git_ops = self._make_git_ops()
         req = self._make_req()
         cas_retries, timeouts, enospc_retries = self._primed_dicts(req.task_id)
-        pyright_clean = PostMergePyrightResult()
+        verifier = FakeVerifier()
 
-        with (
-            patch('orchestrator.merge_lane.gates._check_post_merge_equivalence', AsyncMock(return_value=Measured([]))),
-            patch('orchestrator.merge_lane.gates._check_post_merge_pyright', AsyncMock(return_value=Measured(pyright_clean))),
-        ):
-            outcome = await _finalize_advanced_merge(
-                git_ops, req, None,
-                reporter=gate_reporter(),
-                gates_unmeasured=(),
-                merge_commit_fallback='the-fallback-sha',
-                base_sha='base-sha',
-                started_monotonic=0.0,
-                cas_retries=cas_retries,
-                timeouts=timeouts,
-                enospc_retries=enospc_retries,
-            )
+        outcome = await _finalize_advanced_merge(
+            git_ops, req, None,
+            reporter=gate_reporter(),
+            verifier=verifier,
+            gates_unmeasured=(),
+            merge_commit_fallback='the-fallback-sha',
+            base_sha='base-sha',
+            started_monotonic=0.0,
+            cas_retries=cas_retries,
+            timeouts=timeouts,
+            enospc_retries=enospc_retries,
+        )
 
         assert outcome.status == 'done'
         assert outcome.merge_sha == 'the-fallback-sha'
+        assert [call.advanced_sha for call in verifier.equivalence_calls] == ['the-fallback-sha']
+        assert [call.advanced_sha for call in verifier.pyright_calls] == ['the-fallback-sha']
 
     # step-9 RED — merged_tip forwarding and blocked-but-landed observability
     # -----------------------------------------------------------------------
@@ -13883,14 +13881,11 @@ class TestFinalizeAdvancedMerge:
     # wires merged_tip + merge_sha into _finalize_advanced_merge.
 
     async def test_merged_tip_forwarded_to_equivalence_check(self) -> None:
-        """merged_tip=SECONDP (from ADVANCED^2) is forwarded to _check_post_merge_equivalence.
+        """The equivalence check is asked with merged_tip=SECONDP, the second parent of ADVANCED.
 
         _finalize_advanced_merge must:
         (1) resolve the second parent of advanced_sha from its parent list,
-        (2) pass it as merged_tip= kwarg to _check_post_merge_equivalence.
-
-        RED until step-10: _finalize_advanced_merge currently calls
-        _check_post_merge_equivalence without merged_tip.
+        (2) pass it as merged_tip= to the verifier's equivalence check.
         """
         from orchestrator.merge_lane.worker import _finalize_advanced_merge
 
@@ -13903,9 +13898,7 @@ class TestFinalizeAdvancedMerge:
         req.snapshot_tip = SNAP
 
         cas_retries, timeouts, enospc_retries = self._primed_dicts(req.task_id)
-        pyright_clean = PostMergePyrightResult()
-
-        equiv_mock = AsyncMock(return_value=Measured([]))
+        verifier = FakeVerifier()
 
         def _run_side_effect(cmd, cwd=None, **kw):
             if cmd == ['git', 'rev-list', '--parents', '-n', '1', ADVANCED]:
@@ -13913,14 +13906,14 @@ class TestFinalizeAdvancedMerge:
             # Should not be called for anything else in this unit test
             raise AssertionError(f'Unexpected _run call: {cmd!r}')
 
-        with (
-            patch('orchestrator.merge_lane.gates._check_post_merge_equivalence', equiv_mock),
-            patch('orchestrator.merge_lane.gates._check_post_merge_pyright', AsyncMock(return_value=Measured(pyright_clean))),
-            patch('orchestrator.merge_lane.gates.run_in_worktree_triple', AsyncMock(side_effect=_run_side_effect)),
+        with patch(
+            'orchestrator.merge_lane.gates.run_in_worktree_triple',
+            AsyncMock(side_effect=_run_side_effect),
         ):
             outcome = await _finalize_advanced_merge(
                 git_ops, req, None,
                 reporter=gate_reporter(),
+                verifier=verifier,
                 gates_unmeasured=(),
                 merge_commit_fallback='fallback-sha',
                 base_sha='base-sha',
@@ -13934,17 +13927,13 @@ class TestFinalizeAdvancedMerge:
         assert outcome.status == 'done', f'expected done; got {outcome.status!r}'
 
         # The key assertion: merged_tip must be the resolved second parent
-        call_kwargs = equiv_mock.call_args
-        assert call_kwargs is not None, '_check_post_merge_equivalence was not called'
-        assert call_kwargs.kwargs.get('merged_tip') == SECONDP, (
-            f'merged_tip not forwarded to _check_post_merge_equivalence; '
-            f'got merged_tip={call_kwargs.kwargs.get("merged_tip")!r}, expected {SECONDP!r}'
-        )
+        assert verifier.equivalence_calls, 'the equivalence check was not asked'
+        assert verifier.equivalence_calls[-1].merged_tip == SECONDP
 
     async def test_blocked_equiv_outcome_carries_advanced_sha(self) -> None:
         """blocked outcome from equivalence failure must include merge_sha=advanced_sha.
 
-        When _check_post_merge_equivalence returns a non-empty list the merge
+        When the equivalence check finds diverging paths the merge
         was already landed on main (advanced_sha IS the merge commit); the
         MergeOutcome must carry that SHA so reconciliation knows the landing.
 
@@ -13960,21 +13949,21 @@ class TestFinalizeAdvancedMerge:
         req.snapshot_tip = None  # fallback path: snapshot_tip absent
 
         cas_retries, timeouts, enospc_retries = self._primed_dicts(req.task_id)
+        verifier = FakeVerifier(post_merge_equivalence=Measured(['f.py']))
 
         def _run_side_effect(cmd, cwd=None, **kw):
             if cmd == ['git', 'rev-list', '--parents', '-n', '1', ADVANCED]:
                 return (0, f'{ADVANCED} firstparent01\n', '')  # one parent → fallback
             raise AssertionError(f'Unexpected _run call: {cmd!r}')
 
-        with (
-            patch('orchestrator.merge_lane.gates._check_post_merge_equivalence',
-                  AsyncMock(return_value=Measured(['f.py']))),
-            patch('orchestrator.merge_lane.gates._check_post_merge_pyright', AsyncMock()),
-            patch('orchestrator.merge_lane.gates.run_in_worktree_triple', AsyncMock(side_effect=_run_side_effect)),
+        with patch(
+            'orchestrator.merge_lane.gates.run_in_worktree_triple',
+            AsyncMock(side_effect=_run_side_effect),
         ):
             outcome = await _finalize_advanced_merge(
                 git_ops, req, None,
                 reporter=gate_reporter(),
+                verifier=verifier,
                 gates_unmeasured=(),
                 merge_commit_fallback='fallback-sha',
                 base_sha='base-sha',
@@ -13986,6 +13975,7 @@ class TestFinalizeAdvancedMerge:
             )
 
         assert outcome.status == 'blocked', f'expected blocked; got {outcome.status!r}'
+        assert [call.advanced_sha for call in verifier.equivalence_calls] == [ADVANCED]
         assert outcome.reason.startswith(POST_MERGE_EQUIVALENCE_FAILED_REASON_PREFIX), (
             f'unexpected reason: {outcome.reason!r}'
         )
@@ -14013,23 +14003,23 @@ class TestFinalizeAdvancedMerge:
         req.snapshot_tip = None
 
         cas_retries, timeouts, enospc_retries = self._primed_dicts(req.task_id)
-        pyright_broken = PostMergePyrightResult(failing_subprojects=['pkg'], detail='type error')
+        verifier = FakeVerifier(post_merge_pyright=Measured(
+            PostMergePyrightResult(failing_subprojects=['pkg'], detail='type error'),
+        ))
 
         def _run_side_effect(cmd, cwd=None, **kw):
             if cmd == ['git', 'rev-list', '--parents', '-n', '1', ADVANCED]:
                 return (0, f'{ADVANCED} firstparent01\n', '')  # one parent → fallback
             raise AssertionError(f'Unexpected _run call: {cmd!r}')
 
-        with (
-            patch('orchestrator.merge_lane.gates._check_post_merge_equivalence',
-                  AsyncMock(return_value=Measured([]))),
-            patch('orchestrator.merge_lane.gates._check_post_merge_pyright',
-                  AsyncMock(return_value=Measured(pyright_broken))),
-            patch('orchestrator.merge_lane.gates.run_in_worktree_triple', AsyncMock(side_effect=_run_side_effect)),
+        with patch(
+            'orchestrator.merge_lane.gates.run_in_worktree_triple',
+            AsyncMock(side_effect=_run_side_effect),
         ):
             outcome = await _finalize_advanced_merge(
                 git_ops, req, None,
                 reporter=gate_reporter(),
+                verifier=verifier,
                 gates_unmeasured=(),
                 merge_commit_fallback='fallback-sha',
                 base_sha='base-sha',
@@ -14041,6 +14031,7 @@ class TestFinalizeAdvancedMerge:
             )
 
         assert outcome.status == 'blocked', f'expected blocked; got {outcome.status!r}'
+        assert [call.advanced_sha for call in verifier.pyright_calls] == [ADVANCED]
         assert outcome.reason.startswith(POST_MERGE_PYRIGHT_BROKEN_REASON_PREFIX), (
             f'unexpected reason: {outcome.reason!r}'
         )
