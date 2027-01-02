@@ -249,7 +249,8 @@ only. Since task 5040 (§7.9) it lives in `merge_lane/post_merge_verify.py::run_
 `merge_lane/verify_failure_outcome.py::verify_hit_enospc`; `_ensure_verify_disk_space` is still
 `merge_lane/worker.py::_ensure_verify_disk_space`, handed to the verify as its disk guard. This
 module never imports the worker: where a gate needs a worker function the worker injects it — the re-verify through `_reverify_rebased_tree`'s `run_post_merge_verify`
-parameter.
+parameter, and the post-advance equivalence and type checks through the lane's `VerifyPort`, handed to
+`_finalize_advanced_merge` as `verifier` (task 5484).
 
 | Symbol | Location | Description |
 |--------|----------|-------------|
@@ -259,7 +260,7 @@ parameter.
 | `POST_MERGE_PYRIGHT_BROKEN_REASON_PREFIX` | merge_lane/gates.py | Reason prefix: post-merge unscoped type-check found a cross-PR union break |
 | `DropGuardResult` | merge_lane/gates.py | Structured return value from `_check_plan_targets_in_tree` |
 | `PlanFilesTouchedResult` | merge_lane/gates.py | Structured return value from `_check_plan_files_touched_in_branch`; `touched_set_error` set means the branch history was unreadable, so every declared entry is listed unmeasured (task 3918) |
-| `PostMergePyrightResult` | merge_lane/gates.py | Structured return value from `_check_post_merge_pyright` / `_run_unscoped_typechecks` |
+| `PostMergePyrightResult` | merge_lane/types.py | Structured return value from `_check_post_merge_pyright` / `_run_unscoped_typechecks` |
 | `_OVERLAP_GIT_ERROR_SENTINEL` | merge_lane/gates.py | Fail-CLOSED sentinel returned by `_rebase_delta_touched_overlap` on a git error |
 | `_check_plan_targets_in_tree()` | merge_lane/gates.py | Drop-guard: files on task HEAD but dropped from the merge commit; a git read that fails leaves it `Unmeasurable`, never an empty result (task 9139) |
 | `files_dropped_by_merge()` | merge_lane/gates.py | The drop-guard's settled finding, as `classify_and_merge` reads it: no files when the guard could not measure (task 9139) |
@@ -287,7 +288,7 @@ parameter.
 | `_resolve_second_parent()` | merge_lane/gates.py | Second parent of a `--no-ff` merge commit, `Measured(None)` for a one-parent commit, `Unmeasurable` when its parents cannot be read |
 | `landed_branch_tip()` | merge_lane/gates.py | That second parent settled for a landing, for equivalence-gate tip resolution and the deep-chain walk's landed row (task 9139) |
 | `_commit_is_linear()` | merge_lane/gates.py | Whether a commit has ≤1 parent (task-1928 worktree-HEAD-fallback fail-safe gate); unmeasured keeps the worktree-HEAD comparison |
-| `_finalize_advanced_merge()` | merge_lane/gates.py | Post-advance success block: runs the equivalence + pyright gates, returns `MergeOutcome`; settles their measurements through *reporter* and starts the closing row's `gates_unmeasured` from the list the merge carried in |
+| `_finalize_advanced_merge()` | merge_lane/gates.py | Post-advance success block: runs the equivalence + pyright gates, each asking the lane's `VerifyPort` for its check (task 5484), returns `MergeOutcome`; settles their measurements through *reporter* and starts the closing row's `gates_unmeasured` from the list the merge carried in |
 | `GateSettler` | merge_lane/gate_measurement.py | One merge's settle: hands each gate measurement to the lane's `GateUnmeasuredReporter`, which records a failed one as a `merge_gate_unmeasured` row and returns the policy's disposition, and remembers which gates failed (task 9139) |
 | `gates_unmeasured` | `merge_attempt` payload key | The gates that could not measure this merge, each once in first-failure order, on the row that closes the merge; absent when every gate measured. `MergedOk` and `RealMergeItem` carry the drop-guard's part from the merge to that row. `main_health_red` rows do not carry it (task 9139) |
 | `_map_advance_failure()` | merge_lane/gates.py | `advance_main` failure-result → `MergeOutcome` mapping shared by both workers |

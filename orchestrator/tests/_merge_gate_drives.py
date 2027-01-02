@@ -25,7 +25,9 @@ from orchestrator.merge_lane.gates import (
     _finalize_advanced_merge,
     files_dropped_by_merge,
 )
+from orchestrator.merge_lane.ports import VerifyPort
 from orchestrator.merge_lane.types import MergeOutcome, MergeRequest
+from orchestrator.merge_lane.worker import PRODUCTION_VERIFIER
 
 TASK_ID = '9139'
 TASK_BRANCH = f'task/{TASK_ID}'
@@ -197,15 +199,17 @@ async def finalize_landing(
     req: MergeRequest,
     landing: Landing,
     *,
+    verifier: VerifyPort = PRODUCTION_VERIFIER,
     event_store: EventStore | None = None,
     gates_unmeasured: Sequence[GateId] = (),
     started_monotonic: float | None = None,
     **options: Any,
 ) -> MergeOutcome:
-    """Finalize *landing* as the lane does once main has advanced onto it."""
+    """Finalize *landing* as the lane does once main has advanced onto it, by default asking the real checks."""
     return await _finalize_advanced_merge(
         git_ops, req, event_store,
         reporter=gate_reporter(event_store),
+        verifier=verifier,
         gates_unmeasured=gates_unmeasured,
         merge_commit_fallback=landing.landed,
         advanced_sha=landing.landed,

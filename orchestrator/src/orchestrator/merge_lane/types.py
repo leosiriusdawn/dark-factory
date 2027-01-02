@@ -2,9 +2,10 @@
 
 The request / outcome / item / entry dataclasses and the registries that
 own them, plus the value types that cross the lane's ports
-(``DiskGuardOutcome``, ``EscalationRecord``): each of those wraps exactly
-what the collaborator behind a port produces or consumes today, frozen so a
-value handed across a port is never mutated by the other side.
+(``DiskGuardOutcome``, ``PostMergePyrightResult``, ``EscalationRecord``): each
+of those wraps exactly what the collaborator behind a port produces or
+consumes today, frozen so neither side of a port reassigns a field of a value
+handed across it.
 """
 
 from __future__ import annotations
@@ -2895,6 +2896,42 @@ class DiskGuardOutcome:
     """
 
     reason: str | None
+
+
+@dataclass(frozen=True)
+class PostMergePyrightResult:
+    """Structured return value from
+    ``orchestrator/src/orchestrator/merge_lane/gates.py::_check_post_merge_pyright``.
+
+    Attributes:
+        failing_subprojects: Prefixes of subprojects whose unscoped
+            type-check command exited non-zero (genuine type failure, not
+            a timeout or infra error).  Empty list means clean.
+        timed_out_subprojects: Prefixes of subprojects whose unscoped
+            type-check command timed out.  A subproject can appear in both
+            this list and ``failing_subprojects`` when ``block_on_timeout=True``
+            (pre-advance gate), or only here when ``block_on_timeout=False``
+            (post-advance check).  Empty list means no timeouts.
+        detail: Bounded human-readable detail from the first failing
+            subproject's output, for inclusion in the escalation reason.
+        checked_tree: The tree of the worktree the check ran in, or None
+            when git could not name it.
+    """
+
+    failing_subprojects: list[str] = field(default_factory=list)
+    timed_out_subprojects: list[str] = field(default_factory=list)
+    detail: str = ''
+    checked_tree: str | None = None
+
+    @property
+    def broken(self) -> bool:
+        """True when at least one subproject's type-check genuinely failed."""
+        return bool(self.failing_subprojects)
+
+    @property
+    def timed_out(self) -> bool:
+        """True when at least one subproject's type-check timed out."""
+        return bool(self.timed_out_subprojects)
 
 
 @dataclasses.dataclass(frozen=True)

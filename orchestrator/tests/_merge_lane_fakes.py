@@ -4,7 +4,8 @@ Injected in place of the production adapters through
 ``MergeLane(..., verifier=FakeVerifier(...), clock=FakeClock(...))``.
 ``FakeVerifier`` scripts the verify outcome per task id or in call order,
 or hands a call to a delegate that does real work at verify time, and
-records each scoped verify as a ``ScopedVerifyCall``;
+records each scoped verify as a ``ScopedVerifyCall`` and each post-advance
+check as an ``EquivalenceCheckCall`` or ``PyrightCheckCall``;
 ``FakeRemoteRunner`` is a remote verify host handed to the lane through
 ``remote_runners=``; ``FakeClock`` is a
 hand-advanced clock whose ``sleep`` advances it and waits at most
@@ -99,8 +100,7 @@ from orchestrator.merge_lane.culprit_scan import (
     live_checks,
 )
 from orchestrator.merge_lane.durable_state import LaneDurableState
-from orchestrator.merge_lane.gate_measurement import GateMeasurement, Measured
-from orchestrator.merge_lane.gates import PostMergePyrightResult
+from orchestrator.merge_lane.gate_measurement import GateMeasurement, GateSettler, Measured
 from orchestrator.merge_lane.intake import enqueue_merge_request
 from orchestrator.merge_lane.ports import ClockPort, VerifyPort
 from orchestrator.merge_lane.queue_store import MergeQueueStore, recover_pending_merges
@@ -114,6 +114,7 @@ from orchestrator.merge_lane.types import (
     LaneTimingBudgets,
     MergeOutcome,
     MergeRequest,
+    PostMergePyrightResult,
     RemergeBase,
     RemergeReason,
     SpeculativeItem,
@@ -310,6 +311,27 @@ class ScopedVerifyCall:
     task_files: tuple[str, ...] | None = None
 
 
+@dataclasses.dataclass(frozen=True)
+class EquivalenceCheckCall:
+    """What one ``FakeVerifier.check_post_merge_equivalence`` call was handed."""
+
+    task_id: str | None
+    task_worktree: Path
+    advanced_sha: str
+    main_sha: str
+    merged_tip: str | None
+    allow_worktree_head_fallback: bool
+
+
+@dataclasses.dataclass(frozen=True)
+class PyrightCheckCall:
+    """What one ``FakeVerifier.check_post_merge_pyright`` call was handed."""
+
+    task_id: str | None
+    advanced_sha: str
+    module_configs: tuple[Any, ...]
+
+
 def passes(summary: str = 'fake verify passed') -> VerifyScript:
     return VerifyScript(result=VerifyResult(
         passed=True, test_output='', lint_output='', type_output='', summary=summary,
@@ -367,25 +389,28 @@ class FakeVerifier:
     is how a test waits for a scripted hang to be genuinely under way before
     it probes the lane -- per CALL, so a test that drives two verifies can
     wait for the SECOND one instead of being let through early by the first.
-    Its post-verify methods report clean, the disk guard reports
-    *disk_reason* (``None``, the default, being "proceed"), and dry-run
-    investigations are recorded in ``investigations`` rather than run.
+    The two post-advance checks answer *post_merge_equivalence* and
+    *post_merge_pyright*, each clean by default, and record every call in
+    ``equivalence_calls`` and ``pyright_calls``. The other post-verify methods
+    report clean, the disk guard reports *disk_reason* (``None``, the default,
+    being "proceed"), and dry-run investigations are recorded in
+    ``investigations`` rather than run.
 
     Script a per-CALL sequence with ``sequence=``; a subclass that must vary
     the selection further overrides ``next_script``. A legacy subclass that
     overrides ``run_scoped`` itself must still call ``_note_entry``.
 
-    WHAT INJECTING IT DOES AND DOES NOT STUB of the post-merge gate chain.
-    Measured by counting ``verifier.<method>`` call sites under
-    ``orchestrator/src/orchestrator/``, because the answer is narrower than
-    the port's method list suggests:
+    WHAT INJECTING IT STUBS of the post-merge gate chain:
 
-    * ``check_post_merge_pyright`` and ``check_post_merge_equivalence`` have
-      ZERO lane call sites.
-      ``orchestrator/src/orchestrator/merge_lane/gates.py::_run_pyright_gate``
-      and ``::_run_equivalence_gate`` call ``::_check_post_merge_pyright`` and
-      ``::_check_post_merge_equivalence`` directly, so both gates run
-      PRODUCTION code under an injected verifier.
+    * ``check_post_merge_equivalence`` and ``check_post_merge_pyright`` ARE
+      injected: ``orchestrator/src/orchestrator/merge_lane/gates.py::_finalize_advanced_merge``
+      asks the lane's verifier for the equivalence check on every landing, then
+      for the type check unless the equivalence check blocked the landing or a
+      passed verify already covers it
+      (``orchestrator/src/orchestrator/merge_lane/typecheck_coverage.py::post_landing_typecheck``).
+      This fake answers clean unless scripted, so a clean outcome alone does
+      not show a check was asked for: assert on its record. A test that needs
+      the real checks replaces single legs of ``PRODUCTION_VERIFIER`` instead.
     * ``run_unscoped_typechecks`` IS injected
       (``run_unscoped=verifier.run_unscoped_typechecks`` in the lane's
       ``worker.py``, ``drift.py`` and ``shadow.py``). Production
@@ -414,8 +439,18 @@ class FakeVerifier:
         sequence: Iterable[VerifyScript] = (),
         disk_reason: str | None = None,
         verify_cache: CacheAccess | None = None,
+        post_merge_equivalence: GateMeasurement[list[str]] | None = None,
+        post_merge_pyright: GateMeasurement[PostMergePyrightResult] | None = None,
     ) -> None:
         self.verify_cache = verify_cache
+        self.post_merge_equivalence: GateMeasurement[list[str]] = (
+            Measured([]) if post_merge_equivalence is None else post_merge_equivalence
+        )
+        self.post_merge_pyright: GateMeasurement[PostMergePyrightResult] = (
+            Measured(PostMergePyrightResult()) if post_merge_pyright is None else post_merge_pyright
+        )
+        self.equivalence_calls: list[EquivalenceCheckCall] = []
+        self.pyright_calls: list[PyrightCheckCall] = []
         self.default = passes() if default is None else default
         self.scripts: dict[str | None, VerifyScript] = dict(scripts or {})
         self._ordered = collections.deque(sequence)
@@ -497,16 +532,40 @@ class FakeVerifier:
         return PostMergePyrightResult()
 
     async def check_post_merge_pyright(
-        self, advanced_sha: str, git_ops: Any, config: Any, module_configs: list[Any],
-        **options: Any,
+        self,
+        advanced_sha: str,
+        git_ops: Any,
+        config: Any,
+        module_configs: list[Any],
+        *,
+        task_id: str | None = None,
     ) -> GateMeasurement[PostMergePyrightResult]:
-        return Measured(PostMergePyrightResult())
+        self.pyright_calls.append(PyrightCheckCall(
+            task_id=task_id, advanced_sha=advanced_sha, module_configs=tuple(module_configs),
+        ))
+        return self.post_merge_pyright
 
     async def check_post_merge_equivalence(
-        self, task_worktree: Path, advanced_sha: str, git_ops: Any, main_sha: str,
-        **options: Any,
+        self,
+        task_worktree: Path,
+        advanced_sha: str,
+        git_ops: Any,
+        main_sha: str,
+        *,
+        settler: GateSettler,
+        task_id: str | None = None,
+        merged_tip: str | None = None,
+        allow_worktree_head_fallback: bool = True,
     ) -> GateMeasurement[list[str]]:
-        return Measured([])
+        self.equivalence_calls.append(EquivalenceCheckCall(
+            task_id=task_id,
+            task_worktree=task_worktree,
+            advanced_sha=advanced_sha,
+            main_sha=main_sha,
+            merged_tip=merged_tip,
+            allow_worktree_head_fallback=allow_worktree_head_fallback,
+        ))
+        return self.post_merge_equivalence
 
     async def ensure_disk_space(
         self,

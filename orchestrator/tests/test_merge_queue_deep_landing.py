@@ -114,6 +114,7 @@ from _merge_lane_census import (
     queued_request_ids,
 )
 from _merge_lane_fakes import (
+    EquivalenceCheckCall,
     FakeVerifier,
     VerifyScript,
     fails,
@@ -860,9 +861,10 @@ async def _prefix_scene_upto_finalize(
     db_path = tmp_path / db_name
     store = EventStore(db_path, 'run-delta-walk')
     queue: asyncio.Queue = asyncio.Queue()
+    verifier = FakeVerifier(default=_tip_verdict(tip_green))
     worker = _make_worker(
         git_ops, event_store=store, queue=queue,
-        verifier=FakeVerifier(default=_tip_verdict(tip_green)),
+        verifier=verifier,
         merge_evidence=config.merge_evidence,
     )
 
@@ -905,14 +907,8 @@ async def _prefix_scene_upto_finalize(
     # the releases attributable to the EXIT — which is the thing δ adds a
     # fourth branch to.
     lane_releases = _spy_chain_lane_release(monkeypatch)
-    # BOTH post-advance gates run FOR REAL here, deliberately: they are
-    # part of what the walk must reuse per link, and stubbing them would
-    # have to reach back through `orchestrator.merge_lane.worker.<private>` —
-    # the exact patch surface test_merge_queue_reachback_patch_guard.py
-    # freezes.  The pyright gate quick-exits clean because no module here
-    # defines a `type_check_command` (merge_gates.py:2105-2107), and the
-    # equivalence gate passes because every commit in this scene is a
-    # genuine `--no-ff` merge of the branch it names.
+    # The walk asks `verifier` both post-advance checks of every item it lands;
+    # it answers clean and records each call.
     adv = _spy_advance_main(git_ops, monkeypatch, hook=advance_hook)
 
     res = await worker.verify_dispatch.run_inflight_verify(
@@ -926,6 +922,7 @@ async def _prefix_scene_upto_finalize(
     )
     return {
         'git_ops': git_ops, 'worker': worker, 'chain': chain, 'reqs': reqs,
+        'verifier': verifier,
         'head_mc': head_mc, 'main_sha': main_sha, 'adv': adv,
         'db_path': db_path, 'repo': git_repo, 'entry': entry, 'item': item,
         'lane_releases': lane_releases,
@@ -982,6 +979,7 @@ class _WalkedPrefix:
     permits_after_build: Mapping[str, Any]
     permits_after_verify: Mapping[str, Any]
     lane_releases: tuple[tuple, ...]
+    equivalence_calls: tuple[EquivalenceCheckCall, ...]
     hook_calls: tuple[tuple[str, str, str], ...]
     hook_diff_files: tuple[tuple[tuple[str, ...], Exception | None], ...]
     drained_residue: frozenset[str]
@@ -1021,6 +1019,7 @@ async def _walk_prefix(
     last_known_main_sha = worker.last_known_main_sha
     permits_after_verify = frozen_record(s['permits_after_verify'])
     lane_releases = tuple(s['lane_releases'])
+    equivalence_calls = tuple(s['verifier'].equivalence_calls)
     hook_calls = tuple(seen)
     finalized_rows = tuple(frozen_record(row) for row in _finalized_rows(s['db_path']))
     truncator_events = tuple(_events_for_task(s['db_path'], _DELTA_TRUNCATOR))
@@ -1064,6 +1063,7 @@ async def _walk_prefix(
         permits_after_build=frozen_record(s['permits_after_build']),
         permits_after_verify=permits_after_verify,
         lane_releases=lane_releases,
+        equivalence_calls=equivalence_calls,
         hook_calls=hook_calls,
         hook_diff_files=tuple(diff_files),
         drained_residue=drained,
@@ -1143,6 +1143,21 @@ class TestInOrderCasWalk:
         for sha in [w.head_mc, *link_shas]:
             rc = w.is_ancestor_of_main_rc[sha]
             assert rc == 0, f'{sha[:8]} is not an ancestor of the landed main'
+
+    @_WALKED_PREFIX
+    async def test_each_landed_item_is_checked_against_its_predecessor(self, walked_prefix: _WalkedPrefix) -> None:
+        """(b2) The lane's own verifier is asked one equivalence check per landed item, in land order.
+
+        Each item is compared against the commit it landed on, which for a link
+        is its predecessor's merge commit and not the main the chain forked from.
+        """
+        w = walked_prefix
+        landed = [('101', w.head_mc), *w.links]
+        predecessors = [w.main_sha, *(mc for _tid, mc in landed[:-1])]
+
+        assert [(c.task_id, c.advanced_sha, c.main_sha) for c in w.equivalence_calls] == [
+            (tid, mc, base) for (tid, mc), base in zip(landed, predecessors, strict=True)
+        ]
 
     @_WALKED_PREFIX
     async def test_every_landed_item_resolves_done_with_landed_via_chain(self, walked_prefix: _WalkedPrefix) -> None:

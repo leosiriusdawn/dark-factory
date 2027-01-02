@@ -640,7 +640,8 @@ _CODE_CHANGE = {'pkg/src/pkg/added.py': 'added = 1\n'}
 class _Lane:
     """A running lane on the scene's repo: local plus one remote host, every request submitted through the intake.
 
-    *entered* holds each held task's event, set once its local verify is under way.
+    *entered* holds each held task's event, set once its local verify is under way;
+    *verifier* is the lane's own, and records the post-advance checks it was asked.
     """
 
     lane: MergeLane
@@ -651,6 +652,7 @@ class _Lane:
     store: _RecordingEventStore
     recorder: NarrowGateRecorder
     entered: dict[str, asyncio.Event]
+    verifier: FakeVerifier
 
     async def prepare(self, task_id: str, files: dict[str, str]) -> MergeRequest:
         """A request for *task_id*'s branch carrying *files*, not yet submitted."""
@@ -786,7 +788,7 @@ async def _running_lane(
     )
     running = asyncio.ensure_future(lane.run())
     try:
-        yield _Lane(lane, queue, scene.repo, scene.git_ops, config, store, recorder, entered)
+        yield _Lane(lane, queue, scene.repo, scene.git_ops, config, store, recorder, entered, verifier)
     finally:
         if remote_release is not None:
             remote_release.set()
@@ -986,6 +988,9 @@ class TestAnIdleLaneLandsADocsRequestInline:
         [gate] = run.docs_lane_gates(req_d)
         assert gate['resolution'] == 'docs_gate'
         assert git(run.repo, 'rev-parse', 'main') == outcome_d.merge_sha
+        assert [(call.task_id, call.advanced_sha) for call in run.verifier.equivalence_calls] == [
+            (req_d.task_id, outcome_d.merge_sha)
+        ]
 
 
 @pytest.mark.timeout(HEAVY_BARRIER_TEST_TIMEOUT)

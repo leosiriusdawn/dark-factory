@@ -8685,7 +8685,7 @@ class TestMergedBranchTipCarryThroughRebuild:
 
     PRIMARY fix (step-4): carry merged_branch_tip=item.merged_branch_tip through
     BOTH rebuilds so term-2 survives → _finalize_advanced_merge gets the real tip →
-    _check_post_merge_equivalence compares ORIGINAL_TIP, not a drifted HEAD.
+    the equivalence check compares ORIGINAL_TIP, not a drifted HEAD.
 
     Scenario shared by tests (A) and (A-drift):
     - shared.py (20 lines) committed on main; branch edits line1 (top).
@@ -8748,7 +8748,7 @@ class TestMergedBranchTipCarryThroughRebuild:
     async def test_rebased_pending_reverify_carries_merged_branch_tip(
         self, git_ops: GitOps, config: OrchestratorConfig,
     ) -> None:
-        """(A) rebased_pending_reverify: _check_post_merge_equivalence must
+        """(A) rebased_pending_reverify: the equivalence check must
         receive merged_tip == ORIGINAL_TIP (the branch tip at merge time).
 
         Without the PRIMARY fix, the item rebuild at ~:10564 drops merged_branch_tip
@@ -8757,12 +8757,11 @@ class TestMergedBranchTipCarryThroughRebuild:
 
         Discriminates PRIMARY from fail-safe: under fail-safe-only the rebuild still
         drops merged_branch_tip → merged_tip=None ≠ ORIGINAL_TIP → RED.
-
-        RED: captured_equiv_kw.get('merged_tip') == ORIGINAL_TIP fails (it's None).
         """
         branch = 'tip-carry-reverify'
         queue: asyncio.Queue[MergeRequest] = asyncio.Queue()
-        worker = SpeculativeMergeWorker(git_ops, queue, verifier=FakeVerifier())
+        verifier = FakeVerifier()
+        worker = SpeculativeMergeWorker(git_ops, queue, verifier=verifier)
 
         branch_wt, ORIGINAL_TIP, base_main, req = await self._setup_overlap_branch(
             git_ops, branch, config,
@@ -8795,39 +8794,20 @@ class TestMergedBranchTipCarryThroughRebuild:
             cwd=git_ops.project_root,
         )
 
-        # Spy: capture kwargs to _check_post_merge_equivalence.
-        captured_equiv_kw: dict = {}
-
-        async def _spy_equiv(*args, **kwargs):
-            captured_equiv_kw.update(kwargs)
-            return Measured([])  # always clean so outcome proceeds to 'done'
-
-        pyright_clean = PostMergePyrightResult()
-        with (
-            patch(
-                'orchestrator.merge_lane.worker._reverify_rebased_tree',
-                AsyncMock(return_value=None),  # gate cleared (disjoint/green)
-            ),
-            patch(
-                'orchestrator.merge_lane.gates._check_post_merge_equivalence',
-                side_effect=_spy_equiv,
-            ),
-            patch(
-                'orchestrator.merge_lane.gates._check_post_merge_pyright',
-                AsyncMock(return_value=Measured(pyright_clean)),
-            ),
+        with patch(
+            'orchestrator.merge_lane.worker._reverify_rebased_tree',
+            AsyncMock(return_value=None),  # gate cleared (disjoint/green)
         ):
             advanced = await drive_verify_and_advance(worker, item)
 
         assert advanced, 'Expected True (main advanced)'
         outcome = req.result.result()
         assert outcome.status == 'done', f'unexpected outcome: {outcome!r}'
-        # RED: without PRIMARY fix, rebased_pending_reverify rebuild drops
-        # merged_branch_tip → merged_tip=None ≠ ORIGINAL_TIP.
-        assert captured_equiv_kw.get('merged_tip') == ORIGINAL_TIP, (
-            f'_check_post_merge_equivalence must be called with '
-            f'merged_tip={ORIGINAL_TIP!r} (ORIGINAL_TIP carried through rebuild); '
-            f'got {captured_equiv_kw.get("merged_tip")!r}. '
+        assert verifier.equivalence_calls, 'the landing never asked the lane verifier'
+        merged_tip = verifier.equivalence_calls[-1].merged_tip
+        assert merged_tip == ORIGINAL_TIP, (
+            f'the equivalence check must be asked with merged_tip={ORIGINAL_TIP!r} '
+            f'(ORIGINAL_TIP carried through rebuild); got {merged_tip!r}. '
             f'Without the PRIMARY fix the rebuild drops merged_branch_tip.'
         )
 
@@ -8851,7 +8831,14 @@ class TestMergedBranchTipCarryThroughRebuild:
         """
         branch = 'tip-carry-drift'
         queue: asyncio.Queue[MergeRequest] = asyncio.Queue()
-        worker = SpeculativeMergeWorker(git_ops, queue, verifier=FakeVerifier())
+        fake = FakeVerifier()
+        # The real equivalence check runs, so a comparison against the drifted
+        # HEAD would be seen end to end.
+        worker = SpeculativeMergeWorker(git_ops, queue, verifier=_production_verifier_with(
+            scoped=fake.run_scoped,
+            unscoped=fake.run_unscoped_typechecks,
+            disk_guard=_disk_always_free,
+        ))
 
         branch_wt, ORIGINAL_TIP, base_main, req = await self._setup_overlap_branch(
             git_ops, branch, config,
@@ -8894,18 +8881,9 @@ class TestMergedBranchTipCarryThroughRebuild:
             cwd=git_ops.project_root,
         )
 
-        pyright_clean = PostMergePyrightResult()
-        with (
-            patch(
-                'orchestrator.merge_lane.worker._reverify_rebased_tree',
-                AsyncMock(return_value=None),  # gate cleared
-            ),
-            patch(
-                'orchestrator.merge_lane.gates._check_post_merge_pyright',
-                AsyncMock(return_value=Measured(pyright_clean)),
-            ),
-            # No spy on _check_post_merge_equivalence: real impl runs so the
-            # drifted-HEAD false-positive (RED state) is observable end-to-end.
+        with patch(
+            'orchestrator.merge_lane.worker._reverify_rebased_tree',
+            AsyncMock(return_value=None),  # gate cleared
         ):
             advanced = await drive_verify_and_advance(worker, item)
 
@@ -8926,7 +8904,7 @@ class TestMergedBranchTipCarryThroughRebuild:
     async def test_cas_failed_rebuild_carries_merged_branch_tip(
         self, git_ops: GitOps, config: OrchestratorConfig,
     ) -> None:
-        """(C) cas_failed path: _check_post_merge_equivalence must receive
+        """(C) cas_failed path: the equivalence check must receive
         merged_tip == ORIGINAL_TIP (not None).
 
         On the cas_failed rebuild at ~:10634, merged_branch_tip is dropped.
@@ -8941,12 +8919,11 @@ class TestMergedBranchTipCarryThroughRebuild:
 
         Discriminates PRIMARY from fail-safe: under fail-safe-only the rebuild drops
         merged_branch_tip → merged_tip=None ≠ ORIGINAL_TIP → RED.
-
-        RED: captured_equiv_kw.get('merged_tip') == ORIGINAL_TIP fails (it's None).
         """
         branch = 'tip-carry-cas'
         queue: asyncio.Queue[MergeRequest] = asyncio.Queue()
-        worker = SpeculativeMergeWorker(git_ops, queue, verifier=FakeVerifier())
+        verifier = FakeVerifier()
+        worker = SpeculativeMergeWorker(git_ops, queue, verifier=verifier)
 
         # Simple branch; no overlap needed (advance_main is mocked).
         branch_wt = await _make_branch_with_files(
@@ -8992,13 +8969,6 @@ class TestMergedBranchTipCarryThroughRebuild:
             merged_branch_tip=ORIGINAL_TIP,
         )
 
-        # Spy: capture kwargs to _check_post_merge_equivalence.
-        captured_equiv_kw: dict = {}
-
-        async def _spy_equiv(*args, **kwargs):
-            captured_equiv_kw.update(kwargs)
-            return Measured([])  # always clean
-
         # Mock advance_main: first call → 'cas_failed', second → 'advanced'.
         # Populate advanced_sha on the second AdvanceOutcome so
         # _finalize_advanced_merge can resolve advanced_sha without falling
@@ -9011,18 +8981,9 @@ class TestMergedBranchTipCarryThroughRebuild:
                 return AdvanceOutcome('cas_failed')
             return AdvanceOutcome('advanced', advanced_sha=flattened)
 
-        pyright_clean = PostMergePyrightResult()
         with (
             patch.object(git_ops, 'advance_main', side_effect=_fake_advance),
             patch.object(git_ops, 'get_main_sha', AsyncMock(return_value=base_sha)),
-            patch(
-                'orchestrator.merge_lane.gates._check_post_merge_equivalence',
-                side_effect=_spy_equiv,
-            ),
-            patch(
-                'orchestrator.merge_lane.gates._check_post_merge_pyright',
-                AsyncMock(return_value=Measured(pyright_clean)),
-            ),
         ):
             advanced = await drive_verify_and_advance(worker, item)
 
@@ -9031,12 +8992,12 @@ class TestMergedBranchTipCarryThroughRebuild:
         assert outcome.status == 'done', f'unexpected outcome: {outcome!r}'
         # Term-1 = None (the retried advance landed a single-parent, rebase-flattened
         # commit, so advanced_sha^2 does not exist); term-3 = None (snapshot_tip default).
-        # RED: without PRIMARY fix, cas_failed rebuild drops merged_branch_tip
-        # → merged_tip=None ≠ ORIGINAL_TIP.
-        assert captured_equiv_kw.get('merged_tip') == ORIGINAL_TIP, (
-            f'_check_post_merge_equivalence must receive merged_tip={ORIGINAL_TIP!r} '
+        assert verifier.equivalence_calls, 'the landing never asked the lane verifier'
+        merged_tip = verifier.equivalence_calls[-1].merged_tip
+        assert merged_tip == ORIGINAL_TIP, (
+            f'the equivalence check must receive merged_tip={ORIGINAL_TIP!r} '
             f'(term-2: merged_branch_tip carried through the cas_failed rebuild); '
-            f'got {captured_equiv_kw.get("merged_tip")!r}. '
+            f'got {merged_tip!r}. '
             f'Without the PRIMARY fix the cas_failed rebuild drops the field.'
         )
 
@@ -9132,19 +9093,10 @@ class TestMergedBranchTipCarryThroughRebuild:
                 captured.append(rebuilt)
             return rebuilt
 
-        pyright_clean = PostMergePyrightResult()
         with (
             patch(
                 'orchestrator.merge_lane.worker._reverify_rebased_tree',
                 AsyncMock(return_value=None),  # gate cleared (disjoint or green re-verify)
-            ),
-            patch(
-                'orchestrator.merge_lane.gates._check_post_merge_equivalence',
-                AsyncMock(return_value=Measured([])),
-            ),
-            patch(
-                'orchestrator.merge_lane.gates._check_post_merge_pyright',
-                AsyncMock(return_value=Measured(pyright_clean)),
             ),
             patch('orchestrator.merge_lane.worker.dataclasses.replace', side_effect=_spy_replace),
         ):
@@ -9227,18 +9179,9 @@ class TestMergedBranchTipCarryThroughRebuild:
                 return AdvanceOutcome('cas_failed')
             return AdvanceOutcome('advanced', advanced_sha=actual_merge_commit)
 
-        pyright_clean = PostMergePyrightResult()
         with (
             patch.object(git_ops, 'advance_main', side_effect=_fake_advance),
             patch.object(git_ops, 'get_main_sha', AsyncMock(return_value=new_main_sha)),
-            patch(
-                'orchestrator.merge_lane.gates._check_post_merge_equivalence',
-                AsyncMock(return_value=Measured([])),
-            ),
-            patch(
-                'orchestrator.merge_lane.gates._check_post_merge_pyright',
-                AsyncMock(return_value=Measured(pyright_clean)),
-            ),
             patch('orchestrator.merge_lane.worker.dataclasses.replace', side_effect=_spy_replace),
         ):
             advanced = await drive_verify_and_advance(worker, item)
@@ -12802,8 +12745,9 @@ async def _disk_always_free(*_args: Any, **_kwargs: Any) -> None:
 def _production_verifier_with(**steps: Any) -> VerifyPort:
     """``PRODUCTION_VERIFIER`` with individual steps replaced by *steps*.
 
-    For the three tests whose subject lives BELOW the port — the unscoped
-    type-check gate runs a real ``type_check_command``, and the reachback pin
+    For the tests whose subject lives BELOW the port — the unscoped
+    type-check gate runs a real ``type_check_command``, a landing over a
+    drifted worktree runs the real equivalence check, and the reachback pin
     asserts the scoped step is resolved through the module namespace at call
     time — every step they do not name must stay production. Each value is a
     plain callable, wrapped here in the zero-argument resolver shape
@@ -13755,28 +13699,27 @@ class TestFinalizeAdvancedMerge:
         git_ops = self._make_git_ops()
         req = self._make_req()
         cas_retries, timeouts, enospc_retries = self._primed_dicts(req.task_id)
-        pyright_clean = PostMergePyrightResult()
+        verifier = FakeVerifier()
 
-        with (
-            patch('orchestrator.merge_lane.gates._check_post_merge_equivalence', AsyncMock(return_value=Measured([]))),
-            patch('orchestrator.merge_lane.gates._check_post_merge_pyright', AsyncMock(return_value=Measured(pyright_clean))),
-        ):
-            outcome = await _finalize_advanced_merge(
-                git_ops, req, None,
-                reporter=gate_reporter(),
-                gates_unmeasured=(),
-                merge_commit_fallback='fallback-sha',
-                base_sha='base-sha',
-                started_monotonic=0.0,
-                cas_retries=cas_retries,
-                timeouts=timeouts,
-                enospc_retries=enospc_retries,
-                advanced_sha=self.ADVANCED_SHA,
-            )
+        outcome = await _finalize_advanced_merge(
+            git_ops, req, None,
+            reporter=gate_reporter(),
+            verifier=verifier,
+            gates_unmeasured=(),
+            merge_commit_fallback='fallback-sha',
+            base_sha='base-sha',
+            started_monotonic=0.0,
+            cas_retries=cas_retries,
+            timeouts=timeouts,
+            enospc_retries=enospc_retries,
+            advanced_sha=self.ADVANCED_SHA,
+        )
 
         assert outcome.status == 'done'
         assert outcome.merge_sha == self.ADVANCED_SHA
         assert outcome.push_status == 'pushed'
+        assert [call.advanced_sha for call in verifier.equivalence_calls] == [self.ADVANCED_SHA]
+        assert [call.advanced_sha for call in verifier.pyright_calls] == [self.ADVANCED_SHA]
         git_ops.push_main.assert_awaited_once()
         assert req.task_id not in cas_retries
         assert req.task_id not in timeouts
@@ -13791,28 +13734,28 @@ class TestFinalizeAdvancedMerge:
         req = self._make_req()
         cas_retries, timeouts, enospc_retries = self._primed_dicts(req.task_id)
 
-        with (
-            patch('orchestrator.merge_lane.gates._check_post_merge_equivalence', AsyncMock(return_value=Measured(['file.py']))),
-            patch('orchestrator.merge_lane.gates._check_post_merge_pyright', AsyncMock()) as mock_pyright,
-        ):
-            outcome = await _finalize_advanced_merge(
-                git_ops, req, None,
-                reporter=gate_reporter(),
-                gates_unmeasured=(),
-                merge_commit_fallback='fallback-sha',
-                base_sha='base-sha',
-                started_monotonic=0.0,
-                cas_retries=cas_retries,
-                timeouts=timeouts,
-                enospc_retries=enospc_retries,
-            )
+        verifier = FakeVerifier(post_merge_equivalence=Measured(['file.py']))
+
+        outcome = await _finalize_advanced_merge(
+            git_ops, req, None,
+            reporter=gate_reporter(),
+            verifier=verifier,
+            gates_unmeasured=(),
+            merge_commit_fallback='fallback-sha',
+            base_sha='base-sha',
+            started_monotonic=0.0,
+            cas_retries=cas_retries,
+            timeouts=timeouts,
+            enospc_retries=enospc_retries,
+        )
 
         assert outcome.status == 'blocked'
         assert outcome.reason.startswith(POST_MERGE_EQUIVALENCE_FAILED_REASON_PREFIX), (
             f'unexpected reason: {outcome.reason!r}'
         )
         git_ops.push_main.assert_not_awaited()
-        mock_pyright.assert_not_awaited()
+        assert len(verifier.equivalence_calls) == 1
+        assert verifier.pyright_calls == []
         git_ops.cleanup_merge_worktree.assert_not_awaited()
 
     async def test_pyright_broken_blocks_no_push(self) -> None:
@@ -13823,29 +13766,29 @@ class TestFinalizeAdvancedMerge:
         git_ops = self._make_git_ops()
         req = self._make_req()
         cas_retries, timeouts, enospc_retries = self._primed_dicts(req.task_id)
-        pyright_broken = PostMergePyrightResult(failing_subprojects=['mypackage'], detail='type error detail')
+        verifier = FakeVerifier(post_merge_pyright=Measured(
+            PostMergePyrightResult(failing_subprojects=['mypackage'], detail='type error detail'),
+        ))
 
-        with (
-            patch('orchestrator.merge_lane.gates._check_post_merge_equivalence', AsyncMock(return_value=Measured([]))),
-            patch('orchestrator.merge_lane.gates._check_post_merge_pyright', AsyncMock(return_value=Measured(pyright_broken))),
-        ):
-            outcome = await _finalize_advanced_merge(
-                git_ops, req, None,
-                reporter=gate_reporter(),
-                gates_unmeasured=(),
-                merge_commit_fallback='fallback-sha',
-                base_sha='base-sha',
-                started_monotonic=0.0,
-                cas_retries=cas_retries,
-                timeouts=timeouts,
-                enospc_retries=enospc_retries,
-            )
+        outcome = await _finalize_advanced_merge(
+            git_ops, req, None,
+            reporter=gate_reporter(),
+            verifier=verifier,
+            gates_unmeasured=(),
+            merge_commit_fallback='fallback-sha',
+            base_sha='base-sha',
+            started_monotonic=0.0,
+            cas_retries=cas_retries,
+            timeouts=timeouts,
+            enospc_retries=enospc_retries,
+        )
 
         assert outcome.status == 'blocked'
         assert outcome.reason.startswith(POST_MERGE_PYRIGHT_BROKEN_REASON_PREFIX), (
             f'unexpected reason: {outcome.reason!r}'
         )
         assert 'mypackage' in outcome.reason
+        assert len(verifier.pyright_calls) == 1
         git_ops.push_main.assert_not_awaited()
         git_ops.cleanup_merge_worktree.assert_not_awaited()
 
@@ -13856,26 +13799,25 @@ class TestFinalizeAdvancedMerge:
         git_ops = self._make_git_ops()
         req = self._make_req()
         cas_retries, timeouts, enospc_retries = self._primed_dicts(req.task_id)
-        pyright_clean = PostMergePyrightResult()
+        verifier = FakeVerifier()
 
-        with (
-            patch('orchestrator.merge_lane.gates._check_post_merge_equivalence', AsyncMock(return_value=Measured([]))),
-            patch('orchestrator.merge_lane.gates._check_post_merge_pyright', AsyncMock(return_value=Measured(pyright_clean))),
-        ):
-            outcome = await _finalize_advanced_merge(
-                git_ops, req, None,
-                reporter=gate_reporter(),
-                gates_unmeasured=(),
-                merge_commit_fallback='the-fallback-sha',
-                base_sha='base-sha',
-                started_monotonic=0.0,
-                cas_retries=cas_retries,
-                timeouts=timeouts,
-                enospc_retries=enospc_retries,
-            )
+        outcome = await _finalize_advanced_merge(
+            git_ops, req, None,
+            reporter=gate_reporter(),
+            verifier=verifier,
+            gates_unmeasured=(),
+            merge_commit_fallback='the-fallback-sha',
+            base_sha='base-sha',
+            started_monotonic=0.0,
+            cas_retries=cas_retries,
+            timeouts=timeouts,
+            enospc_retries=enospc_retries,
+        )
 
         assert outcome.status == 'done'
         assert outcome.merge_sha == 'the-fallback-sha'
+        assert [call.advanced_sha for call in verifier.equivalence_calls] == ['the-fallback-sha']
+        assert [call.advanced_sha for call in verifier.pyright_calls] == ['the-fallback-sha']
 
     # step-9 RED — merged_tip forwarding and blocked-but-landed observability
     # -----------------------------------------------------------------------
@@ -13883,14 +13825,11 @@ class TestFinalizeAdvancedMerge:
     # wires merged_tip + merge_sha into _finalize_advanced_merge.
 
     async def test_merged_tip_forwarded_to_equivalence_check(self) -> None:
-        """merged_tip=SECONDP (from ADVANCED^2) is forwarded to _check_post_merge_equivalence.
+        """The equivalence check is asked with merged_tip=SECONDP, the second parent of ADVANCED.
 
         _finalize_advanced_merge must:
         (1) resolve the second parent of advanced_sha from its parent list,
-        (2) pass it as merged_tip= kwarg to _check_post_merge_equivalence.
-
-        RED until step-10: _finalize_advanced_merge currently calls
-        _check_post_merge_equivalence without merged_tip.
+        (2) pass it as merged_tip= to the verifier's equivalence check.
         """
         from orchestrator.merge_lane.worker import _finalize_advanced_merge
 
@@ -13903,9 +13842,7 @@ class TestFinalizeAdvancedMerge:
         req.snapshot_tip = SNAP
 
         cas_retries, timeouts, enospc_retries = self._primed_dicts(req.task_id)
-        pyright_clean = PostMergePyrightResult()
-
-        equiv_mock = AsyncMock(return_value=Measured([]))
+        verifier = FakeVerifier()
 
         def _run_side_effect(cmd, cwd=None, **kw):
             if cmd == ['git', 'rev-list', '--parents', '-n', '1', ADVANCED]:
@@ -13913,14 +13850,14 @@ class TestFinalizeAdvancedMerge:
             # Should not be called for anything else in this unit test
             raise AssertionError(f'Unexpected _run call: {cmd!r}')
 
-        with (
-            patch('orchestrator.merge_lane.gates._check_post_merge_equivalence', equiv_mock),
-            patch('orchestrator.merge_lane.gates._check_post_merge_pyright', AsyncMock(return_value=Measured(pyright_clean))),
-            patch('orchestrator.merge_lane.gates.run_in_worktree_triple', AsyncMock(side_effect=_run_side_effect)),
+        with patch(
+            'orchestrator.merge_lane.gates.run_in_worktree_triple',
+            AsyncMock(side_effect=_run_side_effect),
         ):
             outcome = await _finalize_advanced_merge(
                 git_ops, req, None,
                 reporter=gate_reporter(),
+                verifier=verifier,
                 gates_unmeasured=(),
                 merge_commit_fallback='fallback-sha',
                 base_sha='base-sha',
@@ -13934,17 +13871,13 @@ class TestFinalizeAdvancedMerge:
         assert outcome.status == 'done', f'expected done; got {outcome.status!r}'
 
         # The key assertion: merged_tip must be the resolved second parent
-        call_kwargs = equiv_mock.call_args
-        assert call_kwargs is not None, '_check_post_merge_equivalence was not called'
-        assert call_kwargs.kwargs.get('merged_tip') == SECONDP, (
-            f'merged_tip not forwarded to _check_post_merge_equivalence; '
-            f'got merged_tip={call_kwargs.kwargs.get("merged_tip")!r}, expected {SECONDP!r}'
-        )
+        assert verifier.equivalence_calls, 'the equivalence check was not asked'
+        assert verifier.equivalence_calls[-1].merged_tip == SECONDP
 
     async def test_blocked_equiv_outcome_carries_advanced_sha(self) -> None:
         """blocked outcome from equivalence failure must include merge_sha=advanced_sha.
 
-        When _check_post_merge_equivalence returns a non-empty list the merge
+        When the equivalence check finds diverging paths the merge
         was already landed on main (advanced_sha IS the merge commit); the
         MergeOutcome must carry that SHA so reconciliation knows the landing.
 
@@ -13960,21 +13893,21 @@ class TestFinalizeAdvancedMerge:
         req.snapshot_tip = None  # fallback path: snapshot_tip absent
 
         cas_retries, timeouts, enospc_retries = self._primed_dicts(req.task_id)
+        verifier = FakeVerifier(post_merge_equivalence=Measured(['f.py']))
 
         def _run_side_effect(cmd, cwd=None, **kw):
             if cmd == ['git', 'rev-list', '--parents', '-n', '1', ADVANCED]:
                 return (0, f'{ADVANCED} firstparent01\n', '')  # one parent → fallback
             raise AssertionError(f'Unexpected _run call: {cmd!r}')
 
-        with (
-            patch('orchestrator.merge_lane.gates._check_post_merge_equivalence',
-                  AsyncMock(return_value=Measured(['f.py']))),
-            patch('orchestrator.merge_lane.gates._check_post_merge_pyright', AsyncMock()),
-            patch('orchestrator.merge_lane.gates.run_in_worktree_triple', AsyncMock(side_effect=_run_side_effect)),
+        with patch(
+            'orchestrator.merge_lane.gates.run_in_worktree_triple',
+            AsyncMock(side_effect=_run_side_effect),
         ):
             outcome = await _finalize_advanced_merge(
                 git_ops, req, None,
                 reporter=gate_reporter(),
+                verifier=verifier,
                 gates_unmeasured=(),
                 merge_commit_fallback='fallback-sha',
                 base_sha='base-sha',
@@ -13986,6 +13919,7 @@ class TestFinalizeAdvancedMerge:
             )
 
         assert outcome.status == 'blocked', f'expected blocked; got {outcome.status!r}'
+        assert [call.advanced_sha for call in verifier.equivalence_calls] == [ADVANCED]
         assert outcome.reason.startswith(POST_MERGE_EQUIVALENCE_FAILED_REASON_PREFIX), (
             f'unexpected reason: {outcome.reason!r}'
         )
@@ -14013,23 +13947,23 @@ class TestFinalizeAdvancedMerge:
         req.snapshot_tip = None
 
         cas_retries, timeouts, enospc_retries = self._primed_dicts(req.task_id)
-        pyright_broken = PostMergePyrightResult(failing_subprojects=['pkg'], detail='type error')
+        verifier = FakeVerifier(post_merge_pyright=Measured(
+            PostMergePyrightResult(failing_subprojects=['pkg'], detail='type error'),
+        ))
 
         def _run_side_effect(cmd, cwd=None, **kw):
             if cmd == ['git', 'rev-list', '--parents', '-n', '1', ADVANCED]:
                 return (0, f'{ADVANCED} firstparent01\n', '')  # one parent → fallback
             raise AssertionError(f'Unexpected _run call: {cmd!r}')
 
-        with (
-            patch('orchestrator.merge_lane.gates._check_post_merge_equivalence',
-                  AsyncMock(return_value=Measured([]))),
-            patch('orchestrator.merge_lane.gates._check_post_merge_pyright',
-                  AsyncMock(return_value=Measured(pyright_broken))),
-            patch('orchestrator.merge_lane.gates.run_in_worktree_triple', AsyncMock(side_effect=_run_side_effect)),
+        with patch(
+            'orchestrator.merge_lane.gates.run_in_worktree_triple',
+            AsyncMock(side_effect=_run_side_effect),
         ):
             outcome = await _finalize_advanced_merge(
                 git_ops, req, None,
                 reporter=gate_reporter(),
+                verifier=verifier,
                 gates_unmeasured=(),
                 merge_commit_fallback='fallback-sha',
                 base_sha='base-sha',
@@ -14041,6 +13975,7 @@ class TestFinalizeAdvancedMerge:
             )
 
         assert outcome.status == 'blocked', f'expected blocked; got {outcome.status!r}'
+        assert [call.advanced_sha for call in verifier.pyright_calls] == [ADVANCED]
         assert outcome.reason.startswith(POST_MERGE_PYRIGHT_BROKEN_REASON_PREFIX), (
             f'unexpected reason: {outcome.reason!r}'
         )
@@ -17069,17 +17004,13 @@ class TestTrainEquivalenceFailure:
         equivalence reason and leaves the lane's queue empty."""
         req = await _make_stacked_train(git_ops, config)
         queue: asyncio.Queue[MergeRequest] = asyncio.Queue()
-        # The patch below still reaches the train's equivalence gate under an
-        # injected verifier: gates.py calls _check_post_merge_equivalence directly.
-        lane = SpeculativeMergeWorker(git_ops, queue, verifier=FakeVerifier())
+        verifier = FakeVerifier(post_merge_equivalence=Measured(['train.py']))
+        lane = SpeculativeMergeWorker(git_ops, queue, verifier=verifier)
 
-        with patch(
-            'orchestrator.merge_lane.gates._check_post_merge_equivalence',
-            AsyncMock(return_value=Measured(['train.py'])),
-        ):
-            outcome = await merge_through_lane(lane, queue, req)
+        outcome = await merge_through_lane(lane, queue, req)
 
         assert outcome is not None, 'expected a MergeOutcome, got None'
+        assert [call.task_id for call in verifier.equivalence_calls] == [req.task_id]
         assert outcome.status == 'blocked', (
             f'train equiv-failure must return blocked, got: {outcome!r}'
         )

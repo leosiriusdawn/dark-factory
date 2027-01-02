@@ -9,8 +9,9 @@ Verify EXECUTION (``merge_lane/post_merge_verify.py::run_post_merge_verify``
 and its cluster) lives outside this module — this module owns gate POLICY,
 not verify execution (PRD Open Q1).
 Where a gate needs a worker function, the worker injects it: the re-verify
-through ``_reverify_rebased_tree``'s *run_post_merge_verify*.  This module
-never imports the worker.
+through ``_reverify_rebased_tree``'s *run_post_merge_verify*, and the
+post-advance equivalence and type checks through the ``VerifyPort`` that
+``_finalize_advanced_merge`` is handed.  This module never imports the worker.
 """
 
 from __future__ import annotations
@@ -66,6 +67,7 @@ from orchestrator.merge_lane.gate_measurement import (
 )
 from orchestrator.merge_lane.git_read import GitReadFailed, resolve_commit_or_none_in
 from orchestrator.merge_lane.outcome_facts import ConflictEvidence, conflict_event_payload
+from orchestrator.merge_lane.ports import VerifyPort
 from orchestrator.merge_lane.reverify_gate_decision import (
     MAX_LOGGED_OVERLAP_PATHS,
     GateClearance,
@@ -83,6 +85,7 @@ from orchestrator.merge_lane.types import (
     MergeOutcome,
     MergeRequest,
     OutcomeKind,
+    PostMergePyrightResult,
 )
 from orchestrator.narrow_gate_class import MergeGateResolution
 from orchestrator.rebase_drops import DroppedCommit, RebaseDropLedger
@@ -771,41 +774,6 @@ runs it at all is decided by
 ``orchestrator/src/orchestrator/merge_lane/typecheck_coverage.py::post_landing_typecheck``."""
 
 
-@dataclass
-class PostMergePyrightResult:
-    """Structured return value from :func:`_check_post_merge_pyright`.
-
-    Attributes:
-        failing_subprojects: Prefixes of subprojects whose unscoped
-            type-check command exited non-zero (genuine type failure, not
-            a timeout or infra error).  Empty list means clean.
-        timed_out_subprojects: Prefixes of subprojects whose unscoped
-            type-check command timed out.  A subproject can appear in both
-            this list and ``failing_subprojects`` when ``block_on_timeout=True``
-            (pre-advance gate), or only here when ``block_on_timeout=False``
-            (post-advance check).  Empty list means no timeouts.
-        detail: Bounded human-readable detail from the first failing
-            subproject's output, for inclusion in the escalation reason.
-        checked_tree: The tree of the worktree the check ran in, or None
-            when git could not name it.
-    """
-
-    failing_subprojects: list[str] = field(default_factory=list)
-    timed_out_subprojects: list[str] = field(default_factory=list)
-    detail: str = ''
-    checked_tree: str | None = None
-
-    @property
-    def broken(self) -> bool:
-        """True when at least one subproject's type-check genuinely failed."""
-        return bool(self.failing_subprojects)
-
-    @property
-    def timed_out(self) -> bool:
-        """True when at least one subproject's type-check timed out."""
-        return bool(self.timed_out_subprojects)
-
-
 def _measured_or(settled: T | OnUnmeasured, unmeasured: T) -> T:
     """The settled value of a probe whose policy can only pass, reading an unmeasured one as *unmeasured*."""
     return unmeasured if isinstance(settled, OnUnmeasured) else settled
@@ -940,6 +908,7 @@ class _PostAdvanceContext:
     """
 
     git_ops: GitOps
+    verifier: VerifyPort
     req: MergeRequest
     event_store: EventStore | None
     settler: GateSettler
@@ -956,7 +925,7 @@ class _PostAdvanceContext:
 
 async def _run_equivalence_gate(ctx: _PostAdvanceContext) -> GateVerdict:
     """Decision-2 post-merge content-equivalence gate."""
-    equiv_failed = _measured_or(ctx.settler.settle(await _check_post_merge_equivalence(
+    equiv_failed = _measured_or(ctx.settler.settle(await ctx.verifier.check_post_merge_equivalence(
         ctx.req.worktree, ctx.advanced_sha, ctx.git_ops, ctx.base_sha,
         settler=ctx.settler,
         task_id=ctx.req.task_id,
@@ -998,7 +967,7 @@ async def _run_pyright_gate(ctx: _PostAdvanceContext) -> GateVerdict:
             ctx.req.task_id, ctx.log_label, ctx.advanced_sha[:12], ctx.post_landing_typecheck,
         )
         return GateVerdict.ok()
-    pyright_result = _measured_or(ctx.settler.settle(await _check_post_merge_pyright(
+    pyright_result = _measured_or(ctx.settler.settle(await ctx.verifier.check_post_merge_pyright(
         ctx.advanced_sha, ctx.git_ops, ctx.req.config, ctx.req.module_configs,
         task_id=ctx.req.task_id,
     )), PostMergePyrightResult())
@@ -1041,6 +1010,7 @@ async def _finalize_advanced_merge(
     event_store: EventStore | None,
     *,
     reporter: GateUnmeasuredReporter,
+    verifier: VerifyPort,
     gates_unmeasured: Sequence[GateId],
     merge_commit_fallback: str,
     base_sha: str,
@@ -1089,6 +1059,8 @@ async def _finalize_advanced_merge(
     from it whether the pyright gate runs (task 10998).  ``None`` (trains,
     and every landing whose verify reported no tree) runs it.
 
+    The post-advance equivalence and type checks are asked of *verifier*.
+
     *reporter* records each gate that cannot measure and says what it does
     then.  *gates_unmeasured* is the gates that already could not measure this
     merge before it landed; the closing ``merge_attempt`` row names them first.
@@ -1132,6 +1104,7 @@ async def _finalize_advanced_merge(
     typecheck = await _decide_post_landing_typecheck(git_ops, advanced_sha, typecheck_coverage)
     ctx = _PostAdvanceContext(
         git_ops=git_ops,
+        verifier=verifier,
         req=req,
         event_store=event_store,
         settler=settler,
