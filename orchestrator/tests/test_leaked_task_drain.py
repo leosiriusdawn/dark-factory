@@ -20,7 +20,6 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import gc
-import logging
 import shutil
 import subprocess
 import time
@@ -230,13 +229,11 @@ def _require_sleep_binary() -> None:
         pytest.skip('no `sleep` on PATH to spawn as the child')
 
 
-def _assert_no_unretrieved_exception(caplog: pytest.LogCaptureFixture) -> None:
-    gc.collect()
-    unretrieved = [
-        record.getMessage() for record in caplog.records
-        if 'exception was never retrieved' in record.getMessage()
-    ]
-    assert unretrieved == []
+def _reports_of_this_loop() -> list[dict[str, Any]]:
+    """What asyncio reports about this test's loop from here on, and nothing about a loop another test left."""
+    reported: list[dict[str, Any]] = []
+    asyncio.get_running_loop().set_exception_handler(lambda _loop, context: reported.append(context))
+    return reported
 
 
 def _drop_a_failed_future(loop: asyncio.AbstractEventLoop) -> Exception:
@@ -321,10 +318,8 @@ async def test_a_leak_whose_cancel_spawns_a_child_is_finished_within_the_schedul
 
 
 @pytest.mark.asyncio
-async def test_a_leak_that_refuses_every_cancel_is_closed_and_reported_stuck(
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    caplog.set_level(logging.ERROR, logger='asyncio')
+async def test_a_leak_that_refuses_every_cancel_is_closed_and_reported_stuck() -> None:
+    reported = _reports_of_this_loop()
     task = _leak(refuses_every_cancel(), 'leak-refuses-every-cancel')
     await asyncio.sleep(0)
 
@@ -335,7 +330,8 @@ async def test_a_leak_that_refuses_every_cancel_is_closed_and_reported_stuck(
     assert leak.coroutine == 'refuses_every_cancel'
     assert task.done()
     del task
-    _assert_no_unretrieved_exception(caplog)
+    gc.collect()
+    assert reported == []
 
 
 @pytest.mark.asyncio
@@ -385,9 +381,8 @@ async def test_a_task_a_cancel_handler_spawns_is_reported_and_finished_too() -> 
 @pytest.mark.asyncio
 async def test_a_leak_is_classified_by_how_it_ended(
     leaked: Callable[[], Coroutine[Any, Any, None]], outcome: LeakOutcome,
-    caplog: pytest.LogCaptureFixture,
 ) -> None:
-    caplog.set_level(logging.ERROR, logger='asyncio')
+    reported = _reports_of_this_loop()
     task = _leak(leaked(), 'leak-classified')
     await asyncio.sleep(0)
 
@@ -396,20 +391,20 @@ async def test_a_leak_is_classified_by_how_it_ended(
     assert leak.outcome is outcome
     assert task.done()
     del task
-    _assert_no_unretrieved_exception(caplog)
+    gc.collect()
+    assert reported == []
 
 
 @pytest.mark.asyncio
-async def test_an_unretrieved_exception_is_reported_to_the_test_that_owns_its_loop_alone(
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    caplog.set_level(logging.ERROR, logger='asyncio')
+async def test_an_unretrieved_exception_is_reported_to_the_test_that_owns_its_loop_alone() -> None:
+    reported = _reports_of_this_loop()
     another = asyncio.new_event_loop()
     another.close()
 
     _drop_a_failed_future(another)
+    own = _drop_a_failed_future(asyncio.get_running_loop())
 
-    _assert_no_unretrieved_exception(caplog)
+    assert [context['exception'] for context in reported] == [own]
 
 
 @pytest.mark.asyncio
