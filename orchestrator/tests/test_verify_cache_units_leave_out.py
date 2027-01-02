@@ -506,6 +506,26 @@ class TestTheReport:
         assert report.void
         assert self._diverged(report) == [(DivergenceKind.SHARED_PATH, unit) for unit in _units(PROGRAM)]
 
+    @pytest.mark.defect('review:15454:c177d1d56eb2')
+    @pytest.mark.parametrize(('started', 'left_out'), [(1, [PROGRAM]), (2, [])], ids=['one-of-them', 'them-all'])
+    def test_is_not_void_for_a_unit_that_was_started_after_open_found_its_absence_gone(
+        self, scene: _Pass, started: int, left_out: list[str],
+    ) -> None:
+        scene.holding(classes=RUST_ON)
+        scene.begun()
+        write(scene.root / 'target/debug/deps/libfoo.so', 'built')
+        scene.open({OTHER: IDENTITY})
+        units = _units(PROGRAM)
+        assert [found.subject for found in scene.saved().divergences] == units
+        for unit in units[:started]:
+            scene.entered(unit)
+
+        report = scene.report()
+
+        assert self._diverged(report) == [(DivergenceKind.SHARED_PATH, unit) for unit in units[started:]]
+        assert [entry.program for entry in report.left_out] == left_out
+        assert report.void == bool(left_out)
+
     def test_asks_nothing_of_what_lies_where_a_left_out_program_was_built(self, scene: _Pass) -> None:
         scene.holding(classes=RUST_ON)
         scene.begun()
