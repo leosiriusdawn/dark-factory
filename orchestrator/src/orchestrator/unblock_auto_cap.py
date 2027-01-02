@@ -182,7 +182,7 @@ class _CapGate:
         if latch is not None and latch.latched:
             released = await self._release(latch)
             if released is None:
-                self._count_refusal(latch, tripped=False)
+                self._count_refusal(tripped=False, usage=None, escalation_id=latch.escalation_id)
                 return True
             latch = released
         usage = await self._usage(latch.baseline(self.now) if latch else None)
@@ -190,7 +190,7 @@ class _CapGate:
             return False
         if metadata is None:
             # The unread latch may already hold this trip, or its clearance.
-            self._count_refusal(self._latch_of(usage, None), tripped=False)
+            self._count_refusal(tripped=False, usage=usage, escalation_id=None)
         else:
             await self._trip(usage)
         return True
@@ -263,19 +263,24 @@ class _CapGate:
         """Latch the task, then report the trip once.
 
         The latch is what keeps a trip to one report, so nothing is reported
-        until it is persisted: the next block trips again instead.
+        until it is persisted. Resolving the record it names is what releases
+        it, so where there is a queue, no latch is set without a reserved id.
+        Either failure leaves the next block to trip instead.
         """
         reserved = await self._reserve_id()
-        latch = self._latch_of(usage, reserved)
-        if not await self._write({CAP_LATCH_KEY: latch.to_metadata()}, 'merge'):
-            self._count_refusal(self._latch_of(usage, None), tripped=False)
+        nameable = reserved is not None or self.escalation_queue is None
+        if not (nameable and await self._latch(usage, reserved)):
+            self._count_refusal(tripped=False, usage=usage, escalation_id=None)
             return
         await self._write({'dry_run_proposals': [self._entry(usage)]}, 'additive')
         await self._file(usage, reserved)
-        self._count_refusal(latch, tripped=True)
+        self._count_refusal(
+            tripped=True, usage=usage, escalation_id=reserved.id if reserved else None,
+        )
 
-    def _latch_of(self, usage: TaskRoleUsage, reserved: ReservedId | None) -> CapLatch:
-        return CapLatch(
+    async def _latch(self, usage: TaskRoleUsage, reserved: ReservedId | None) -> bool:
+        """Whether the task store now holds the latch of this trip."""
+        latch = CapLatch(
             latched=True,
             tripped_at=self.now.isoformat(),
             investigations_in_window=usage.invocations,
@@ -283,6 +288,7 @@ class _CapGate:
             last_block_reason=self.block_reason,
             escalation_id=reserved.id if reserved else None,
         )
+        return await self._write({CAP_LATCH_KEY: latch.to_metadata()}, 'merge')
 
     async def _reserve_id(self) -> ReservedId | None:
         if self.escalation_queue is None:
@@ -378,15 +384,22 @@ class _CapGate:
             )),
         )
 
-    def _count_refusal(self, latch: CapLatch, *, tripped: bool) -> None:
+    def _count_refusal(
+        self, *, tripped: bool, usage: TaskRoleUsage | None, escalation_id: str | None,
+    ) -> None:
+        """Count this refusal; *usage* is None when the latch alone answered, with no ledger read."""
         logger.info(
-            'unblock_auto cap: no investigation for task %s (block reason %r); at the cap with '
-            '%s investigations in the window and USD %s; trip record: %s',
-            self.task_id, self.block_reason, latch.investigations_in_window, latch.cost_usd,
-            latch.escalation_id,
+            'unblock_auto cap: no investigation for task %s (block reason %r): %s; trip record: %s',
+            self.task_id, self.block_reason,
+            'already latched' if usage is None else self._figures(usage),
+            escalation_id,
         )
         if self.event_store is None:
             return
+        measured = {} if usage is None else {
+            'investigations_in_window': usage.invocations,
+            'cost_usd': usage.cost_usd,
+        }
         self.event_store.emit(
             EventType.phase_skipped,
             task_id=self.task_id,
@@ -395,12 +408,11 @@ class _CapGate:
             data={
                 'reason': REFUSAL_REASON,
                 'tripped': tripped,
-                'investigations_in_window': latch.investigations_in_window,
+                **measured,
                 'window_hours': _WINDOW_HOURS,
-                'cost_usd': latch.cost_usd,
                 'max_investigations': self.cfg.per_task_max_investigations_24h,
                 'budget_usd': self.cfg.per_task_budget_usd,
                 'block_reason': self.block_reason,
-                'escalation_id': latch.escalation_id,
+                'escalation_id': escalation_id,
             },
         )

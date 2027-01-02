@@ -2684,6 +2684,7 @@ A trip leaves four things:
 - one blocking L1, `unblock_auto_cap_exceeded`. Later refusals file nothing;
 - a `phase_skipped` row in `runs.db` with `data.reason='dry_run_cap_exceeded'`.
   Every later refusal adds one too, so they count a loop that now costs nothing.
+  A latched task's usage is not read again, so those rows omit the count and USD.
 
 Find out why the task keeps blocking, then clear the cap in one of two ways:
 

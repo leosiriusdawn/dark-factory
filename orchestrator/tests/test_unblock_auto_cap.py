@@ -12,7 +12,7 @@ from collections.abc import AsyncIterator
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import pytest
 import pytest_asyncio
@@ -24,7 +24,7 @@ from shared.cost_store import CostStore
 from orchestrator import b3_gate, unblock_auto_cap
 from orchestrator.config import UnblockAutoConfig
 from orchestrator.event_store import EventStore, EventType
-from orchestrator.unblock_auto_cap import CAP_LATCH_KEY, refuse_over_cap
+from orchestrator.unblock_auto_cap import refuse_over_cap
 
 pytestmark = pytest.mark.medium
 
@@ -77,7 +77,7 @@ class CapScene:
 
     @property
     def latch(self) -> dict[str, Any]:
-        return self.backend.blob[CAP_LATCH_KEY]
+        return self.backend.blob['x_unblock_auto_cap']
 
     @property
     def proposals(self) -> list[dict[str, Any]]:
@@ -97,10 +97,6 @@ class CapScene:
 async def scene(tmp_path: Path) -> AsyncIterator[CapScene]:
     async with CostStore(tmp_path / 'runs.db') as ledger:
         yield CapScene(tmp_path, ledger)
-
-
-def test_the_latch_key_is_in_the_ad_hoc_metadata_namespace():
-    assert CAP_LATCH_KEY == 'x_unblock_auto_cap'
 
 
 @pytest.mark.asyncio
@@ -127,7 +123,7 @@ class TestTrip:
 
         assert await scene.block() is True
 
-        latch = scene.latch
+        latch = scene.backend.blob['x_unblock_auto_cap']
         assert latch['latched'] is True
         assert latch['investigations_in_window'] == 15
         assert latch['cost_usd'] == pytest.approx(1.5)
@@ -218,7 +214,10 @@ class TestLatchedTask:
 
         assert scene.backend.blob == tripped
         assert len(scene.filed()) == 1
-        assert [refusal['data']['tripped'] for refusal in scene.refusals()] == [True, False]
+        trip, later = (refusal['data'] for refusal in scene.refusals())
+        assert (trip['tripped'], later['tripped']) == (True, False)
+        assert later['escalation_id'] == trip['escalation_id']
+        assert not {'investigations_in_window', 'cost_usd'} & later.keys()
 
 
 @pytest.mark.asyncio
@@ -279,10 +278,71 @@ class TestDegradedCollaborators:
         assert refusal['data']['tripped'] is False
         assert refusal['data']['escalation_id'] is None
 
+    async def test_a_trip_that_gets_no_record_id_leaves_the_next_block_to_trip(
+        self, scene: CapScene,
+    ):
+        """A latch naming no record could not be released by resolving the one filed."""
+        await scene.investigated(15, cost_usd=0.1, at=NOW - timedelta(hours=1))
+
+        with patch.object(scene.queue, 'make_id', side_effect=OSError('disk full')):
+            assert await scene.block() is True
+
+        assert scene.backend.blob == {}
+        assert scene.filed() == []
+        [refusal] = scene.refusals()
+        assert refusal['data']['tripped'] is False
+        assert refusal['data']['investigations_in_window'] == 15
+        assert refusal['data']['escalation_id'] is None
+
+        assert await scene.block() is True
+
+        [record] = scene.filed()
+        assert scene.latch['latched'] is True
+        assert scene.latch['escalation_id'] == record.id
+        assert scene.refusals()[-1]['data']['tripped'] is True
+
+    async def test_a_trip_whose_filing_raises_stays_latched(
+        self, scene: CapScene, caplog: pytest.LogCaptureFixture,
+    ):
+        await scene.investigated(15, cost_usd=0.1, at=NOW - timedelta(hours=1))
+
+        with (
+            patch.object(scene.queue, 'submit', side_effect=OSError('disk full')),
+            caplog.at_level(logging.WARNING, logger=unblock_auto_cap.__name__),
+        ):
+            assert await scene.block() is True
+
+        assert scene.latch['latched'] is True
+        assert scene.proposals[-1]['status'] == 'cap_exceeded'
+        assert scene.filed() == []
+        assert TASK in caplog.text
+        assert await scene.block() is True
+
+    async def test_a_trip_filed_as_a_closed_record_stays_latched(
+        self, scene: CapScene, caplog: pytest.LogCaptureFixture,
+    ):
+        """The filer closes an eval-lane filing as it writes it, and that close is nobody's ruling."""
+        scene.worktree = '/src/dark-factory-eval-worktrees/cell'
+        await scene.investigated(15, cost_usd=0.1, at=NOW - timedelta(hours=1))
+
+        with caplog.at_level(logging.WARNING, logger=unblock_auto_cap.__name__):
+            assert await scene.block() is True
+
+        [record] = scene.filed()
+        assert record.id == scene.latch['escalation_id']
+        assert record.status != 'pending'
+        assert TASK in caplog.text
+
+        assert await scene.block(now=datetime.now(UTC) + timedelta(seconds=1)) is True
+
+        assert scene.latch['latched'] is True
+        assert len(scene.filed()) == 1
+
 
 def _cleared(at: str | None) -> dict[str, Any]:
+    """The metadata a human writes to clear the cap, as OPERATIONS.md spells it."""
     latch: dict[str, Any] = {'latched': False, 'cleared_by': 'human:leo'}
-    return {CAP_LATCH_KEY: latch if at is None else {**latch, 'cleared_at': at}}
+    return {'x_unblock_auto_cap': latch if at is None else {**latch, 'cleared_at': at}}
 
 
 @pytest.mark.asyncio
@@ -451,6 +511,19 @@ class TestLatchRelease:
         assert scene.latch['latched'] is True
 
     async def test_a_trip_record_that_cannot_be_read_keeps_the_latch(self, scene: CapScene):
+        trip_id = await self._trip(scene)
+        resolved = scene.queue.resolve(trip_id, 'let it look again', resolved_by='interactive')
+        released = self._after(resolved)
+
+        with patch.object(scene.queue, 'get', side_effect=OSError('disk error')):
+            assert await scene.block(now=released) is True
+
+        assert scene.latch['latched'] is True
+        assert [record.id for record in scene.filed()] == [trip_id]
+
+        assert await scene.block(now=released) is False
+
+    async def test_without_a_queue_to_read_the_trip_record_the_latch_holds(self, scene: CapScene):
         trip_id = await self._trip(scene)
         resolved = scene.queue.resolve(trip_id, 'let it look again', resolved_by='interactive')
 
