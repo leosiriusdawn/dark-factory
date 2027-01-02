@@ -14,12 +14,15 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from _merge_gate_drives import gate_settler
 from _merge_lane_fakes import (
+    EquivalenceCheckCall,
     FakeClock,
     FakeVerifier,
     LaneRun,
     LaneStoppedBeforeBarrier,
     LaneStoppedBeforeResolving,
+    PyrightCheckCall,
     RequestResolvedBeforeBarrier,
     ScopedVerifyCall,
     VerifyScript,
@@ -35,8 +38,16 @@ from _merge_lane_fakes import (
 from _orch_helpers import wait_responsive
 from shared.testing_virtual_clock import virtual_clock_test
 
-from orchestrator.config import GitConfig, OrchestratorConfig
+from orchestrator.config import GitConfig, ModuleConfig, OrchestratorConfig
+from orchestrator.git_ops import GitOps
 from orchestrator.merge_evidence_config import MergeEvidenceConfig
+from orchestrator.merge_lane.gate_measurement import (
+    GateMeasurement,
+    Measured,
+    ProbeId,
+    Unmeasurable,
+)
+from orchestrator.merge_lane.types import PostMergePyrightResult
 from orchestrator.merge_test_schedule.model import Mode
 from orchestrator.merge_test_schedule_config import MergeTestScheduleConfig
 from orchestrator.verify import VerifyResult
@@ -98,6 +109,124 @@ class TestFakeVerifierRecordsEachScopedVerify:
         finally:
             parked.cancel()
             await asyncio.gather(parked, return_exceptions=True)
+
+
+def _config() -> OrchestratorConfig:
+    return OrchestratorConfig(git=GitConfig())
+
+
+def _git_ops() -> GitOps:
+    return GitOps(GitConfig(), Path('repo'))
+
+
+async def _check_equivalence(
+    verifier: FakeVerifier, task_id: str, **options: Any,
+) -> GateMeasurement[list[str]]:
+    return await verifier.check_post_merge_equivalence(
+        Path(f'wt-{task_id}'), f'advanced-{task_id}', _git_ops(), f'main-{task_id}',
+        settler=gate_settler(), task_id=task_id, **options,
+    )
+
+
+async def _check_pyright(
+    verifier: FakeVerifier, task_id: str, module_configs: list[ModuleConfig] | None = None,
+) -> GateMeasurement[PostMergePyrightResult]:
+    return await verifier.check_post_merge_pyright(
+        f'advanced-{task_id}', _git_ops(), _config(), module_configs or [], task_id=task_id,
+    )
+
+
+class TestFakeVerifierPostAdvanceChecks:
+    @pytest.mark.asyncio
+    async def test_unscripted_both_checks_answer_clean(self):
+        verifier = FakeVerifier()
+
+        assert await _check_equivalence(verifier, 'a') == Measured([])
+        assert await _check_pyright(verifier, 'a') == Measured(PostMergePyrightResult())
+
+    @pytest.mark.parametrize('script', [
+        Measured(['a.py']),
+        Unmeasurable(ProbeId.equivalence_merge_base, 'merge-base failed', 128, 'fatal'),
+    ])
+    @pytest.mark.asyncio
+    async def test_equivalence_answers_its_script(self, script: GateMeasurement[list[str]]):
+        verifier = FakeVerifier(post_merge_equivalence=script)
+
+        assert await _check_equivalence(verifier, 'a') == script
+        assert await _check_pyright(verifier, 'a') == Measured(PostMergePyrightResult())
+
+    @pytest.mark.parametrize('script', [
+        Measured(PostMergePyrightResult(failing_subprojects=['pkg'])),
+        Unmeasurable(ProbeId.pyright_infra, 'no worktree', None, 'boom'),
+    ])
+    @pytest.mark.asyncio
+    async def test_pyright_answers_its_script(
+        self, script: GateMeasurement[PostMergePyrightResult],
+    ):
+        verifier = FakeVerifier(post_merge_pyright=script)
+
+        assert await _check_pyright(verifier, 'a') == script
+        assert await _check_equivalence(verifier, 'a') == Measured([])
+
+    @pytest.mark.asyncio
+    async def test_each_equivalence_call_is_recorded_in_order_with_the_ports_defaults(self):
+        verifier = FakeVerifier()
+
+        await _check_equivalence(
+            verifier, 'a', merged_tip='tip-a', allow_worktree_head_fallback=False,
+        )
+        await _check_equivalence(verifier, 'b')
+
+        assert verifier.equivalence_calls == [
+            EquivalenceCheckCall(
+                task_id='a', task_worktree=Path('wt-a'), advanced_sha='advanced-a',
+                main_sha='main-a', merged_tip='tip-a', allow_worktree_head_fallback=False,
+            ),
+            EquivalenceCheckCall(
+                task_id='b', task_worktree=Path('wt-b'), advanced_sha='advanced-b',
+                main_sha='main-b', merged_tip=None, allow_worktree_head_fallback=True,
+            ),
+        ]
+
+    @pytest.mark.asyncio
+    async def test_each_pyright_call_is_recorded_in_order_as_a_snapshot(self):
+        verifier = FakeVerifier()
+        m1, m2 = ModuleConfig(prefix='m1'), ModuleConfig(prefix='m2')
+        handed = [m1]
+
+        await _check_pyright(verifier, 'a', handed)
+        handed.append(m2)
+        await _check_pyright(verifier, 'b')
+
+        assert verifier.pyright_calls == [
+            PyrightCheckCall(task_id='a', advanced_sha='advanced-a', module_configs=(m1,)),
+            PyrightCheckCall(task_id='b', advanced_sha='advanced-b', module_configs=()),
+        ]
+
+    @pytest.mark.asyncio
+    async def test_the_records_are_frozen(self):
+        verifier = FakeVerifier()
+        await _check_equivalence(verifier, 'a')
+        await _check_pyright(verifier, 'a')
+
+        for record in (*verifier.equivalence_calls, *verifier.pyright_calls):
+            for field in dataclasses.fields(record):
+                with pytest.raises(dataclasses.FrozenInstanceError):
+                    setattr(record, field.name, None)
+
+    @pytest.mark.asyncio
+    async def test_scoped_verifies_and_post_advance_checks_are_recorded_apart(self):
+        scoped_only, post_advance_only = FakeVerifier(), FakeVerifier()
+
+        await _verify(scoped_only, 'a')
+        await _check_equivalence(post_advance_only, 'a')
+        await _check_pyright(post_advance_only, 'a')
+
+        assert scoped_only.verified == ['a']
+        assert (scoped_only.equivalence_calls, scoped_only.pyright_calls) == ([], [])
+        assert (post_advance_only.verify_calls, post_advance_only.verified) == ([], [])
+        assert len(post_advance_only.equivalence_calls) == 1
+        assert len(post_advance_only.pyright_calls) == 1
 
 
 class TestFakeVerifierOrderedScripts:
