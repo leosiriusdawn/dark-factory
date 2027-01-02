@@ -833,6 +833,63 @@ def available_and_taken(rows: EvidenceRows) -> list[str]:
     ]
 
 
+@dataclass(frozen=True)
+class Fallback:
+    """A red batch whose members were sent to verify alone, and the completed verifies that followed it up."""
+
+    red_at: datetime
+    reason: str
+    members: frozenset[str]
+    follow_ups: tuple[VerifyRun, ...]
+
+
+RULE_FOLLOW_UPS = (
+    'per red batch no scan took, whose members an alone row sent to verify alone: the completed verifies that ended '
+    "after the red verdict and inside the window, name one of the batch's own members and ran on another commit; each "
+    'counts once, under the earliest red batch that held one of its requests; a cancelled verify is not counted'
+)
+
+
+def fallbacks(rows: EvidenceRows) -> list[Fallback]:
+    """Each red batch that took the fallback, oldest first; a follow-up an earlier batch took is not taken again."""
+    found: list[Fallback] = []
+    taken: set[VerifyRun] = set()
+    for red in sorted(red_batches_of(rows), key=lambda row: row.at):
+        reason, tree = rows.alone_reason_of(red.record.observation_id), red.record.tree
+        if reason is None or tree is None:
+            continue
+        members = frozenset(member.request_id for member in tree.own_members)
+        follow_ups = tuple(
+            run for run in rows.runs
+            if isinstance(run.ending, Verdict) and run.ended_at > red.at and run.merge_commit != red.record.merge_commit
+            and not members.isdisjoint(run.request_ids) and run not in taken
+        )
+        taken.update(follow_ups)
+        found.append(Fallback(red.at, reason, members, follow_ups))
+    return found
+
+
+def total_secs(runs: Iterable[VerifyRun]) -> float:
+    return sum(run.secs for run in runs)
+
+
+def follow_up_verifies(rows: EvidenceRows) -> list[str]:
+    reds = red_batches_of(rows)
+    if not reds:
+        return no_rows('red merge_observation')
+    took = fallbacks(rows)
+    follow_ups = [run for fallback in took for run in fallback.follow_ups]
+    return [
+        f'{INDENT}{len(took)} of {len(reds)} red batches took the fallback: '
+        f'{len(follow_ups)} follow-up verifies, {total_secs(follow_ups):.1f}s',
+        *(
+            f'{INDENT * 2}{fallback.red_at:%Y-%m-%dT%H:%MZ}  {fallback.reason}  members {len(fallback.members)}  '
+            f'follow-ups {len(fallback.follow_ups)}  {total_secs(fallback.follow_ups):.1f}s'
+            for fallback in took
+        ),
+    ]
+
+
 # ---------------------------------------------------------------------------
 # The known-red book's sections (rotating-schedule PRD 6.12 row 3).
 # ---------------------------------------------------------------------------
@@ -1101,6 +1158,10 @@ SECTIONS = (
     Section('queued to first verify, by day of landing', counted_section(RULE_TO_FIRST_VERIFY, queued_to_first_verify)),
     Section('queued to landed, by day of landing', counted_section(RULE_TO_LANDED, queued_to_landed)),
     Section('requests available and taken at dispatch', counted_section(RULE_AVAILABLE, available_and_taken)),
+    Section(
+        'follow-up verifies of red batches that took the fallback',
+        counted_section(RULE_FOLLOW_UPS, follow_up_verifies),
+    ),
     Section('verifies that passed over a known red', passed_over_known_red),
     Section('known-red releases, by source and by release count', known_red_releases),
     Section('leaks by class', leaks_by_class),
