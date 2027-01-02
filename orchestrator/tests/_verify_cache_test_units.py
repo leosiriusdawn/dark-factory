@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from datetime import UTC, datetime, timedelta
+from types import MappingProxyType
 
 from orchestrator.verify_cache.units import documents as docs
 from orchestrator.verify_cache.units import parts
@@ -46,8 +47,15 @@ def run(
     )
 
 
-def build(program: str = PROGRAM, *, selection: str = 'sel-1', built_at: datetime = NOW) -> docs.RecordedBuild:
-    """A build recording of *program* under *selection*, built at *built_at*."""
+#: What build states a program was built with.
+BUILD_FACTS: Mapping[str, str] = MappingProxyType({'rustc': '1.92.0', 'packages': 'workspace'})
+
+
+def build(
+    program: str = PROGRAM, *, selection: str = 'sel-1', built_at: datetime = NOW,
+    facts: Mapping[str, str] = BUILD_FACTS,
+) -> docs.RecordedBuild:
+    """A build recording of *program* under *selection*, built at *built_at* with *facts*."""
     return docs.RecordedBuild(
         program=program,
         unit_class=docs.TestUnitClass.RUST,
@@ -58,7 +66,7 @@ def build(program: str = PROGRAM, *, selection: str = 'sel-1', built_at: datetim
             parts.Observation(parts.ObservationKind.TRACKED, 'crates/reify-eval/src/lib.rs', 'blob:2e 100644'),
         )),
         input_env={'RUSTFLAGS': None},
-        facts={'rustc': '1.92.0', 'packages': 'workspace'},
+        facts=dict(facts),
         built_at=built_at,
     )
 
