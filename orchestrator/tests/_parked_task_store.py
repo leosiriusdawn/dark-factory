@@ -16,6 +16,7 @@ from collections.abc import Iterable
 from _workflow_helpers import FakeScheduler
 from escalation.queue import EscalationQueue
 from shared.branch_names import QueuedBranch
+from shared.task_read import TaskAbsent, TaskFound, TaskRead, TaskReadFailed
 
 from orchestrator.config import OrchestratorConfig
 from orchestrator.merge_deferred_recovery import MERGE_DEFERRED_ABANDONED_CATEGORY
@@ -31,8 +32,9 @@ class ParkedScheduler(FakeScheduler):
     ids whose only locks are a hold no workflow runs, such as a merge's
     (task 10214): ``is_actively_held`` answers True for them and
     ``is_workflow_held`` False. ``unreadable_status`` is the set of ids whose
-    ``get_status`` answers None, as the real scheduler does when the task store
-    cannot be read.
+    ``get_status`` answers None and whose ``read_task`` answers
+    ``TaskReadFailed``, as the real scheduler does when the task store cannot
+    be read.
     """
 
     def __init__(self) -> None:
@@ -45,6 +47,18 @@ class ParkedScheduler(FakeScheduler):
         if task_id in self.unreadable_status:
             return None
         return await super().get_status(task_id)
+
+    async def read_task(self, task_id: str) -> TaskRead:
+        if task_id in self.unreadable_status:
+            return TaskReadFailed(f'the task store could not read {task_id}')
+        history = self.statuses.get(task_id)
+        if not history:
+            return TaskAbsent()
+        row = self.task_data.get(task_id) or {}
+        metadata = dict(row.get('metadata') or {})
+        if task_id in self.provenance:
+            metadata['done_provenance'] = dict(self.provenance[task_id])
+        return TaskFound({**row, 'id': task_id, 'status': history[-1], 'metadata': metadata})
 
     async def get_tasks(
         self, *, statuses: Iterable[str] | None = None, distinguish_failure: bool = False,

@@ -114,7 +114,8 @@ pytestmark = pytest.mark.medium
 # the finalized sink, and shadow-settle follows every sweep before it (task 5388).
 # agent-recovery, always on, comes last (task 15641). rejoin-wait,
 # always on, follows stranded-reconcile on its interval (task 10216), with
-# deferral-sweep between them (task 6526).
+# deferral-sweep between them (task 6526), and carrier-landing-retry, always
+# on, follows it (task 15904).
 # claimant-lease follows merge-worker, so it stops before it and freezes the
 # claims of the merge requests still queued at shutdown (task 10941).
 _CANONICAL_ORDER = [
@@ -131,6 +132,7 @@ _CANONICAL_ORDER = [
     'stranded-reconcile',
     'deferral-sweep',
     'rejoin-wait',
+    'carrier-landing-retry',
     'no-landings-breaker',
     'deterministic-recon-sweep',
     'scheduled-deploy-settle',

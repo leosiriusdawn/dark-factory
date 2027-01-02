@@ -3399,19 +3399,45 @@ a workflow, so it does not stop the close:
 Neither write files a `merge_deferred_abandoned` record. A done task is not
 `merge-deferred`, so the sweep never lists it.
 
-**A landed carrier the closer did not close.** Every other outcome leaves the
-task as it was and files one `info` L1 `merge_deferred_abandoned` record from
-`harness-carrier-landing` (`stamp_carrier_done_by_hand`), whose detail names
-the outcome: the status could not be read, git could not answer the landing
-evidence (`git_error`), the evidence found none of the branch's work on main,
-a `metadata.delivered_checks` check withheld the done-write, or the
-done-write raised. A stale done-evidence refusal goes to
+**A landing the closer could not settle yet is retried (task 15904).** Three
+outcomes say nothing final: the task's status could not be read, git could not
+answer the landing evidence (`git_error`), or the done-write raised. The closer
+journals each landing before it first tries to settle it, in
+`data/orchestrator/guards/unsettled_landings.json`
+(`orchestrator/src/orchestrator/unsettled_landings.py::UnsettledLandings`).
+The `carrier-landing-retry` service settles whatever is still there every
+7.5 minutes (`carrier_landing.py::RETRY_INTERVAL_SECS`), and a restarted
+orchestrator does so at startup. So a carrier that landed during a fused-memory
+outage is marked done within minutes of its end, with nothing for you to do.
+A done-write can also be applied while its reply is lost. The next pass then
+finds the task already `done` by that landing, repeats the same write, and so
+still releases `merge_carrier_hold` and consumes the landed-outbox row.
+
+A landing still unsettled after 30 minutes (`carrier_landing.py::ALARM_AFTER`)
+files one `info` L1 `merge_deferred_abandoned` record from
+`harness-carrier-landing` (`check_task_store_and_git_health`), whose detail
+names the last outcome. The closer keeps trying, and resolves that record
+itself once the landing settles. If the task store and git are healthy and the
+record stays open, for example because the branch's ref is gone, stamp the task
+done by hand with the commit that carries its work, and set
+`merge_carrier_hold` to `false` in the same sitting. The next pass then closes
+the record.
+
+**A landed carrier the closer did not close.** Two outcomes are final, are not
+retried, and leave the task as it was. The landing evidence found none of the
+branch's work on main, or a `metadata.delivered_checks` check withheld the
+done-write. Each files one `info` L1 `merge_deferred_abandoned` record from
+`harness-carrier-landing` (`stamp_carrier_done_by_hand`) at once, whose detail
+names the outcome. A stale done-evidence refusal goes to
 `provenance_conflict` instead. The info record never pins, so an unheld
 carrier is still re-driven by the sweep. A carrier under a
-`metadata.merge_carrier_hold` is closed by nothing else, so re-read a
-held carrier after its request lands. If it is still `merge-deferred`, stamp
-it done by hand with the commit that carries its work, and set
-`merge_carrier_hold` to `false` in the same sitting.
+`metadata.merge_carrier_hold` is closed by nothing else, so act on that record:
+if the carrier is still `merge-deferred` and its work is on main, stamp it done
+by hand with the commit that carries it, and set `merge_carrier_hold` to
+`false` in the same sitting.
+
+A request whose `task_id` is not a task id, such as a deploy branch name, or
+names no task, has no carrier: its landing settles quietly and files nothing.
 
 One gap: if a carrier's branch is already on main when you submit it, as an
 ancestor of main or by patch-id, `merge_request` answers `already_merged` at

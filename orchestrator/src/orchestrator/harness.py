@@ -184,6 +184,7 @@ from orchestrator.build_cache_observer import (
     bind_process_observer,
     unbind_process_observer,
 )
+from orchestrator.carrier_landing import RETRY_INTERVAL_SECS as CARRIER_LANDING_RETRY_SECS
 from orchestrator.carrier_landing import CarrierLandingCloser
 from orchestrator.chronic_flake import SchedulerChronicFlakeTaskClient
 from orchestrator.claimant_lease import ClaimantLease, Ownership, lease_claimant_run_id
@@ -494,6 +495,7 @@ from orchestrator.trip_escalation import (
     TripVerdict,
 )
 from orchestrator.unknown_tier_streak import PriorityGate, UnknownTierStreak
+from orchestrator.unsettled_landings import UnsettledLandings
 from orchestrator.verify import IncarnationStart, redispatch_admission
 from orchestrator.verify_admission_gate import AdmissionPriorityWiring
 from orchestrator.verify_admission_watch import ADMISSION_WATCH_INTERVAL_SECS, AdmissionWatch
@@ -2552,6 +2554,8 @@ class Harness:
         self._merge_worker_task: asyncio.Task | None = None
         # The one known-red book (task 12435), built beside the merge worker and ticked by 'known-red-tick'.
         self._known_red_book: KnownRedBook | None = None
+        # Built with the merge worker, which tells it of landings; 'carrier-landing-retry' retries the unsettled ones.
+        self._carrier_closer: CarrierLandingCloser | None = None
         # The book's observer and the 'known-red-search' pass (task 12440), built with the book.
         self._known_red_leaks: KnownRedLeakTracker | None = None
         # The book's ancestry, also the worker's prefetch of it (task 12439).
@@ -2939,7 +2943,7 @@ class Harness:
         loop-stall-monitor, escalation-server, shadow-eval, merge-worker, claimant-lease, offline-lane,
         orphan-l0-reaper, stale-l0-surface, terminal-status-watcher,
         watcher-supervisor, stranded-reconcile, deferral-sweep, rejoin-wait,
-        no-landings-breaker, deterministic-recon-sweep, scheduled-deploy-settle,
+        carrier-landing-retry, no-landings-breaker, deterministic-recon-sweep, scheduled-deploy-settle,
         warm-lane-gc, ptodo-liveness-sweep, landing-test-probe,
         deferred-suggestion-recovery, task-meta-gc, stale-service-restart,
         merge-heartbeat, verify-admission-watch, flake-debt-drain,
@@ -3074,6 +3078,15 @@ class Harness:
             name='rejoin-wait',
             pass_fn=self._run_rejoin_wait_pass,
             interval_secs=self.config.stranded_reconcile_interval_secs,
+            backoff=sweep_backoff,
+            stop_timeout_secs=_LIFECYCLE_SWEEP_STOP_TIMEOUT_SECS,
+            max_failure_logs=_BG_LOOP_MAX_FAILURE_LOGS,
+            streak_port=streak_port,
+        ))
+        registry.register(BackgroundService(
+            name='carrier-landing-retry',
+            pass_fn=self._run_carrier_landing_retry_pass,
+            interval_secs=CARRIER_LANDING_RETRY_SECS,
             backoff=sweep_backoff,
             stop_timeout_secs=_LIFECYCLE_SWEEP_STOP_TIMEOUT_SECS,
             max_failure_logs=_BG_LOOP_MAX_FAILURE_LOGS,
@@ -3552,6 +3565,11 @@ class Harness:
                 clock=lambda: datetime.now(UTC),
             )
         await self._rejoin_wait.run_pass()
+
+    async def _run_carrier_landing_retry_pass(self) -> None:
+        """One 'carrier-landing-retry' pass: settle each carrier landing still journaled; no-op before the closer is built."""
+        if self._carrier_closer is not None:
+            await self._carrier_closer.retry_unsettled()
 
     async def _run_stranded_reconcile_pass(self) -> None:
         """Async ``pass_fn`` wrapper folding the four-step stranded pass.
@@ -13707,17 +13725,15 @@ class Harness:
         train_callback_factory = build_train_callback_factory(
             self.scheduler, self.git_ops, self.config,
         )
-        # Marks a parked carrier done when its unawaited request lands (task
-        # 13019). It holds the live delivered_checks and recovery_emission
-        # sub-models and reads them at settle time, so a config reload reaches
-        # it as it reaches the landed-outbox reconciles, which read their
-        # guards per call.
-        carrier_closer = CarrierLandingCloser(
+        # Given the live delivered_checks and recovery_emission sub-models, so a
+        # config reload reaches it.
+        self._carrier_closer = CarrierLandingCloser(
             tasks=self.scheduler,
             git_ops=self.git_ops,
             escalations=self._escalation_queue,
             provenance_conflict_sink=self._provenance_conflict_sink,
             schedule=self._schedule_coro_threadsafe,
+            unsettled=UnsettledLandings.for_project(self.config.project_root),
             project_root=str(self.config.project_root),
             delivered_checks=self.config.delivered_checks,
             recovery_emission=self.config.recovery_emission,
@@ -13764,7 +13780,7 @@ class Harness:
             merge_pool=self.config.merge_pool,
             note_pick=self._unknown_tier_streak(PriorityGate.MERGE_POOL).note_pick,
             timing=timing,
-            unawaited_landing_sink=carrier_closer,
+            unawaited_landing_sink=self._carrier_closer,
             durable_state=LaneDurableState.for_project(self.config.project_root),
             delivered_checks=self.config.delivered_checks,
         )
@@ -13773,6 +13789,9 @@ class Harness:
         # deployed sha no remote verify runs, and the build would refuse.
         if self._deployed_sha is not None:
             self._merge_worker.ensure_host_allocator(self.config)
+        # After the worker's constructor, which binds the landed outbox that a
+        # settled landing's row is consumed from.
+        self._carrier_closer.resume_unsettled()
         logger.info('Speculative merge worker constructed; its loop is launched after startup')
 
     async def _launch_merge_worker_loop(self) -> None:

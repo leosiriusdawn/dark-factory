@@ -1,4 +1,5 @@
-"""The harness hands its merge lane a carrier-landing closer over its own scheduler (task 13019).
+"""The harness hands its merge lane a carrier-landing closer over its own scheduler (task 13019),
+and retries the landings that closer could not settle (task 15904).
 
 Built like ``test_harness_shadow_merge_sink.py``: a harness over a seeded repo
 from ``_startup_harness.py::merge_lane_harness_factory`` starts its
@@ -11,6 +12,7 @@ is seen. The harness's scheduler is the parked-member scheduler fake from
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 from unittest.mock import MagicMock
@@ -19,10 +21,10 @@ import pytest
 from _orch_helpers import wait_responsive
 from _parked_task_store import ParkedScheduler
 from _scene_git import git
-from _startup_harness import merge_lane_harness_factory
+from _startup_harness import drain_background_tasks, merge_lane_harness_factory
 
-from orchestrator.background_service import ManagedService
-from orchestrator.carrier_landing import CarrierLandingCloser
+from orchestrator.background_service import BackgroundService, ManagedService
+from orchestrator.carrier_landing import RETRY_INTERVAL_SECS, CarrierLandingCloser
 from orchestrator.harness import Harness
 from orchestrator.merge_lane import UnawaitedLanding, UnawaitedLandingKind, UnawaitedLandingSink
 
@@ -46,14 +48,21 @@ class DoneSignallingScheduler(ParkedScheduler):
 
 async def _sink_handed_to_the_lane(
     harness: Harness, sched: ParkedScheduler, monkeypatch: pytest.MonkeyPatch,
+    *, on_worker_built: Callable[[], object] = lambda: None,
 ) -> UnawaitedLandingSink:
     """Start *harness*'s 'merge-worker' over *sched* and a worker double; the sink it was given.
+
+    *on_worker_built* runs as the worker double is constructed.
 
     The services are built over the factory's scheduler double, which has
     every attribute their construction reads; the merge worker's start reads
     the scheduler afresh, so it gets *sched*.
     """
-    worker_cls = MagicMock()
+    def build_worker(*_args: object, **_kwargs: object) -> MagicMock:
+        on_worker_built()
+        return MagicMock()
+
+    worker_cls = MagicMock(side_effect=build_worker)
     monkeypatch.setattr('orchestrator.harness.SpeculativeMergeWorker', worker_cls)
     [service] = [s for s in harness.lifecycle_services() if s.name == 'merge-worker']
     assert isinstance(service, ManagedService)
@@ -64,6 +73,39 @@ async def _sink_handed_to_the_lane(
     return kwargs['unawaited_landing_sink']
 
 
+def _landed(merge_sha: str) -> UnawaitedLanding:
+    return UnawaitedLanding(
+        task_id='7101', request_id='mr-7101', branch='task/7101',
+        kind=UnawaitedLandingKind.LANDED, merge_sha=merge_sha,
+    )
+
+
+def _retry_service(harness: Harness) -> BackgroundService:
+    [service] = [s for s in harness.lifecycle_services() if s.name == 'carrier-landing-retry']
+    assert isinstance(service, BackgroundService)
+    return service
+
+
+async def _told_of_a_landing_in_an_outage(
+    harness: Harness, sched: ParkedScheduler, monkeypatch: pytest.MonkeyPatch,
+) -> str:
+    """*harness* hears that parked carrier 7101 landed while *sched* cannot be read; the landed sha."""
+    merge_sha = git(Path(harness.git_ops.project_root), 'rev-parse', 'main')
+    sink = await _sink_handed_to_the_lane(harness, sched, monkeypatch)
+    await sched.park('7101')
+    sched.unreadable_status.add('7101')
+    sink.note_unawaited_landing(_landed(merge_sha))
+    await drain_background_tasks(harness)
+    assert sched.statuses['7101'] == ['merge-deferred']
+    return merge_sha
+
+
+def _assert_merged(sched: ParkedScheduler, merge_sha: str) -> None:
+    assert sched.statuses['7101'] == ['merge-deferred', 'done']
+    provenance = sched.provenance['7101']
+    assert (provenance['kind'], provenance['commit']) == ('merged', merge_sha)
+
+
 async def test_a_landing_told_to_the_lanes_sink_marks_the_parked_carrier_merged(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -71,17 +113,73 @@ async def test_a_landing_told_to_the_lanes_sink_marks_the_parked_carrier_merged(
     sched = DoneSignallingScheduler()
     merge_sha = git(Path(harness.git_ops.project_root), 'rev-parse', 'main')
     sink = await _sink_handed_to_the_lane(harness, sched, monkeypatch)
-    await sched.park('c1')
+    await sched.park('7101')
 
-    sink.note_unawaited_landing(UnawaitedLanding(
-        task_id='c1', request_id='mr-c1', branch='task/c1',
-        kind=UnawaitedLandingKind.LANDED, merge_sha=merge_sha,
-    ))
-    await wait_responsive(sched.done.wait(), timeout=SETTLE_TIMEOUT, label='c1 carrier done')
+    sink.note_unawaited_landing(_landed(merge_sha))
+    await wait_responsive(sched.done.wait(), timeout=SETTLE_TIMEOUT, label='7101 carrier done')
 
-    assert sched.statuses['c1'] == ['merge-deferred', 'done']
-    provenance = sched.provenance['c1']
-    assert (provenance['kind'], provenance['commit']) == ('merged', merge_sha)
+    _assert_merged(sched, merge_sha)
+
+
+@pytest.mark.defect('explore:20270102T052435:1')
+async def test_a_retry_pass_marks_the_carrier_an_outage_left_parked(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    harness = merge_lane_harness_factory(tmp_path)()
+    sched = ParkedScheduler()
+    merge_sha = await _told_of_a_landing_in_an_outage(harness, sched, monkeypatch)
+
+    sched.unreadable_status.clear()
+    await _retry_service(harness).pass_fn()
+
+    _assert_merged(sched, merge_sha)
+
+
+@pytest.mark.defect('explore:20270102T052435:1')
+async def test_a_restarted_harness_marks_the_carrier_an_outage_left_parked(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    make = merge_lane_harness_factory(tmp_path)
+    sched = ParkedScheduler()
+    merge_sha = await _told_of_a_landing_in_an_outage(make(), sched, monkeypatch)
+
+    sched.unreadable_status.clear()
+    restarted = make()
+    await _sink_handed_to_the_lane(restarted, sched, monkeypatch)
+    await drain_background_tasks(restarted)
+
+    _assert_merged(sched, merge_sha)
+
+
+async def test_a_restarted_harness_settles_nothing_before_its_merge_worker_is_built(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The worker's constructor binds the landed outbox, and consuming a landed row
+    # before that is a silent no-op (landed_outbox.py::MergeProvenance.consume).
+    make = merge_lane_harness_factory(tmp_path)
+    sched = ParkedScheduler()
+    merge_sha = await _told_of_a_landing_in_an_outage(make(), sched, monkeypatch)
+    sched.unreadable_status.clear()
+    at_construction: list[list[str]] = []
+
+    restarted = make()
+    await _sink_handed_to_the_lane(
+        restarted, sched, monkeypatch,
+        on_worker_built=lambda: at_construction.append(list(sched.statuses['7101'])),
+    )
+    await drain_background_tasks(restarted)
+
+    assert at_construction == [['merge-deferred']]
+    _assert_merged(sched, merge_sha)
+
+
+async def test_the_retry_pass_runs_on_its_own_interval_and_is_a_no_op_before_the_merge_worker(
+    tmp_path: Path,
+) -> None:
+    service = _retry_service(merge_lane_harness_factory(tmp_path)())
+
+    assert service.interval_secs == RETRY_INTERVAL_SECS
+    await service.pass_fn()
 
 
 @pytest.mark.defect('review:13019:f237ce4da030')
