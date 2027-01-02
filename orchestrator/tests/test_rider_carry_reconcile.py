@@ -561,12 +561,9 @@ class TestAMergeGateNarrowing:
         assert f.carry_calls() == []
         assert f.plan()['files'] == [A, B, C]
 
+    @pytest.mark.defect('review:8440:e6b48dbdb260')
     @pytest.mark.parametrize('fail', [_error_reply, _unreachable], ids=['error-reply', 'raises'])
-    @pytest.mark.parametrize('tool', [
-        pytest.param('find_tasks_by_metadata', marks=pytest.mark.defect('review:8440:e6b48dbdb260')),
-        pytest.param('release_rider', marks=pytest.mark.defect('review:8440:e6b48dbdb260')),
-        'stamp_rider_deliverability',
-    ])
+    @pytest.mark.parametrize('tool', ['find_tasks_by_metadata', 'release_rider', 'stamp_rider_deliverability'])
     async def test_a_call_the_store_keeps_failing_holds_the_branch_back(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
         tool: str, fail: Callable[[dict[str, Any]], dict[str, Any]],
