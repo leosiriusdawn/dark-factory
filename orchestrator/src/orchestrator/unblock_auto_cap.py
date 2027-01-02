@@ -129,7 +129,7 @@ async def refuse_over_cap(
     task_id: str,
     project_id: str,
     worktree: str,
-    metadata: Mapping[str, Any],
+    metadata: Mapping[str, Any] | None,
     block_reason: str,
     cfg: UnblockAutoConfig,
     cost_store: CostStore | None,
@@ -140,11 +140,12 @@ async def refuse_over_cap(
 ) -> bool:
     """Whether the investigation this block of *task_id* would start is refused.
 
-    *metadata* is the task's current blob. The first refusal trips the cap: it
-    latches the task, appends a ``cap_exceeded`` proposal entry and files one
-    blocking L1. Later ones only count themselves. Never raises: a ledger that
-    cannot be read lets the investigation run, and every other failure is
-    logged without changing the answer.
+    *metadata* is the task's current blob, or None when the task could not be
+    read. The first refusal trips the cap: it latches the task, appends a
+    ``cap_exceeded`` proposal entry and files one blocking L1. Later ones only
+    count themselves. Never raises: a ledger that cannot be read lets the
+    investigation run, and every other failure is logged without changing the
+    answer.
     """
     gate = _CapGate(
         task_id=task_id,
@@ -158,7 +159,7 @@ async def refuse_over_cap(
         escalation_queue=escalation_queue,
         now=now,
     )
-    return await gate.refuses(CapLatch.from_metadata(metadata.get(CAP_LATCH_KEY)))
+    return await gate.refuses(metadata)
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -176,7 +177,8 @@ class _CapGate:
     escalation_queue: EscalationQueue | None
     now: datetime
 
-    async def refuses(self, latch: CapLatch | None) -> bool:
+    async def refuses(self, metadata: Mapping[str, Any] | None) -> bool:
+        latch = CapLatch.from_metadata((metadata or {}).get(CAP_LATCH_KEY))
         if latch is not None and latch.latched:
             released = await self._release(latch)
             if released is None:
@@ -186,7 +188,11 @@ class _CapGate:
         usage = await self._usage(latch.baseline(self.now) if latch else None)
         if usage is None or not self._at_a_cap(usage):
             return False
-        await self._trip(usage)
+        if metadata is None:
+            # The unread latch may already hold this trip, or its clearance.
+            self._count_refusal(self._latch_of(usage, None), tripped=False)
+        else:
+            await self._trip(usage)
         return True
 
     async def _release(self, latch: CapLatch) -> CapLatch | None:
@@ -260,7 +266,16 @@ class _CapGate:
         until it is persisted: the next block trips again instead.
         """
         reserved = await self._reserve_id()
-        latch = CapLatch(
+        latch = self._latch_of(usage, reserved)
+        if not await self._write({CAP_LATCH_KEY: latch.to_metadata()}, 'merge'):
+            self._count_refusal(self._latch_of(usage, None), tripped=False)
+            return
+        await self._write({'dry_run_proposals': [self._entry(usage)]}, 'additive')
+        await self._file(usage, reserved)
+        self._count_refusal(latch, tripped=True)
+
+    def _latch_of(self, usage: TaskRoleUsage, reserved: ReservedId | None) -> CapLatch:
+        return CapLatch(
             latched=True,
             tripped_at=self.now.isoformat(),
             investigations_in_window=usage.invocations,
@@ -268,12 +283,6 @@ class _CapGate:
             last_block_reason=self.block_reason,
             escalation_id=reserved.id if reserved else None,
         )
-        if not await self._write({CAP_LATCH_KEY: latch.to_metadata()}, 'merge'):
-            self._count_refusal(replace(latch, escalation_id=None), tripped=False)
-            return
-        await self._write({'dry_run_proposals': [self._entry(usage)]}, 'additive')
-        await self._file(usage, reserved)
-        self._count_refusal(latch, tripped=True)
 
     async def _reserve_id(self) -> ReservedId | None:
         if self.escalation_queue is None:
@@ -371,8 +380,10 @@ class _CapGate:
 
     def _count_refusal(self, latch: CapLatch, *, tripped: bool) -> None:
         logger.info(
-            'unblock_auto cap: no investigation for task %s (block reason %r); latch: %s',
-            self.task_id, self.block_reason, latch,
+            'unblock_auto cap: no investigation for task %s (block reason %r); at the cap with '
+            '%s investigations in the window and USD %s; trip record: %s',
+            self.task_id, self.block_reason, latch.investigations_in_window, latch.cost_usd,
+            latch.escalation_id,
         )
         if self.event_store is None:
             return

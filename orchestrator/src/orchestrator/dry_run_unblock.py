@@ -725,9 +725,10 @@ async def run_dry_run_unblock(
         md = raw_md if isinstance(raw_md, dict) else {}
 
         if await refuse_over_cap(
-            task_id=task_id, project_id=project_id, worktree=worktree, metadata=md,
-            block_reason=reason, cfg=ua_cfg, cost_store=cost_store, scheduler=scheduler,
-            event_store=event_store, escalation_queue=escalation_queue, now=datetime.now(UTC),
+            task_id=task_id, project_id=project_id, worktree=worktree,
+            metadata=md if task_doc else None, block_reason=reason, cfg=ua_cfg,
+            cost_store=cost_store, scheduler=scheduler, event_store=event_store,
+            escalation_queue=escalation_queue, now=datetime.now(UTC),
         ):
             return
 
