@@ -44,6 +44,7 @@ from orchestrator.plan_riders import (
     decline_offer,
     invalid_pass,
     judge_carries,
+    may_carry_riders,
     only_rider_steps,
     opened_pass,
     pass_mode,
@@ -751,6 +752,29 @@ class TestJudgeCarries:
 
     def test_a_plan_with_no_riders_has_nothing_to_judge(self) -> None:
         assert judge_carries(plan(step('s1')), {}, execute_is_over=True) == CarryJudgement()
+
+
+class TestMayCarryRiders:
+    """What the host's plan and its own text say of its carries when the store does not answer."""
+
+    HOST_TEXT = 'Host details'
+    CARRYING_TEXT = f'{HOST_TEXT}\n\n<!-- riders:begin -->\nRiders:\n- rider {R1}: Tidy — items k\n<!-- riders:end -->'
+    NAMES_A_RIDER = carrying(step('r1', rider=R1, status='done'), verdicts=(accepted(R1, 'r1'),))
+
+    @pytest.mark.parametrize(
+        ('document', 'details', 'may_carry'),
+        [
+            (NAMES_A_RIDER, CARRYING_TEXT, True),
+            (NAMES_A_RIDER, HOST_TEXT, True),
+            (plan(step('s1')), CARRYING_TEXT, True),
+            ({}, CARRYING_TEXT, True),
+            (carrying(step('s1'), verdicts=(declined(R1),)), HOST_TEXT, False),
+            (plan(step('s1')), None, False),
+        ],
+        ids=['both', 'plan-only', 'text-only', 'no-plan', 'declined', 'neither'],
+    )
+    def test_either_record_is_enough(self, document: dict[str, Any], details: str | None, may_carry: bool) -> None:
+        assert may_carry_riders(document, details) is may_carry
 
 
 class TestWithoutRiders:

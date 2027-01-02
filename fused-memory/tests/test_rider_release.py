@@ -20,6 +20,7 @@ from shared.rider_ledger import (
     RIDER_OF_METADATA_KEY,
     RiderRelease,
     RiderReleaseReason,
+    names_carried_riders,
 )
 from shared.task_text_fingerprint import task_text_fingerprint
 
@@ -104,6 +105,21 @@ async def test_the_other_rider_keeps_its_line_and_its_items(world: RiderWorld) -
     assert (f'rider {gone}:' in details, f'rider {stays}:' in details) == (False, True)
     assert await world.item_keys(host) == [rider_item_key('Tidy b')]
     assert await world.rider_of(stays) == host
+
+
+async def test_the_hosts_text_names_riders_exactly_while_it_carries_one(world: RiderWorld) -> None:
+    async def names_riders() -> bool:
+        return names_carried_riders((await world.row(host))['details'])
+
+    host, *riders = [await world.file_host(), await world.file_rider('Tidy a'), await world.file_rider('Tidy b')]
+    found = [await names_riders()]
+    await world.carry(host, *riders)
+    found.append(await names_riders())
+    for rider in riders:
+        await world.release(host, rider, RiderReleaseReason.HUMAN)
+        found.append(await names_riders())
+
+    assert found == [False, True, True, False]
 
 
 async def test_an_item_the_other_rider_also_carries_stays(world: RiderWorld) -> None:

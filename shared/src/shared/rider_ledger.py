@@ -12,6 +12,7 @@ their ``RiderApplied`` and ``RiderSkip`` values, and the ``CarriedHost`` record)
 rider_carry.py returns and orchestrator/src/orchestrator/riders.py::apply_result validates.
 ``RiderRelease`` and ``RiderStamp`` are its replies to ending one carry and to stamping one rider
 deliverable; ``RiderReleaseReason`` says why a carry ended without its rider landing.
+``names_carried_riders`` reads the one trace a carry leaves in its host's text.
 
 The two sides are deployed at different times and refuse keys they do not know. So every field the
 first release of these records lacked is written only when it holds something, and an orchestrator
@@ -60,6 +61,7 @@ __all__ = [
     'RiderStamp',
     'RiderVerdictKind',
     'changed_rider_keys',
+    'names_carried_riders',
     'promotion_is_deferrable',
     'read_rider_ledger',
 ]
@@ -67,6 +69,8 @@ __all__ = [
 RIDER_LEDGER_METADATA_KEY: Final = 'rider_ledger'
 #: The id of the host carrying the task, an int; absent on a task no host carries.
 RIDER_OF_METADATA_KEY: Final = 'rider_of'
+#: Opens the ``Riders:`` block that fused_memory/middleware/riders_block.py renders, which spells it out as well.
+_RIDERS_BLOCK_BEGIN: Final = '<!-- riders:begin -->'
 
 _RECORD_CONFIG = ConfigDict(frozen=True, extra='forbid')
 
@@ -372,6 +376,11 @@ def read_rider_ledger(metadata: Mapping[str, Any]) -> RiderLedger:
     if RIDER_LEDGER_METADATA_KEY not in metadata:
         return RiderLedger()
     return RiderLedger.model_validate(metadata[RIDER_LEDGER_METADATA_KEY])
+
+
+def names_carried_riders(details: str | None) -> bool:
+    """Whether a task's *details* hold a ``Riders:`` block, which a host's do while the store carries a rider on it."""
+    return _RIDERS_BLOCK_BEGIN in (details or '')
 
 
 def changed_rider_keys(

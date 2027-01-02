@@ -397,6 +397,7 @@ from orchestrator.plan_riders import (
     closed_pass,
     invalid_pass,
     judge_carries,
+    may_carry_riders,
     offered_riders,
     only_rider_steps,
     opened_pass,
@@ -6936,14 +6937,16 @@ class TaskWorkflow:
         that is not this branch's, so no rider is stamped deliverable and that close releases each.
 
         A rider that will not land is released first and leaves plan.json second, once the store has
-        confirmed it, so the plan names every rider the store may still hold stamped deliverable. A
-        crash between the two leaves a plan naming a rider the store let go, which the next call takes
-        out. It runs whatever ``riders.enabled`` says, because the carries there are must still end.
+        confirmed it, so no reconcile takes a rider out of the plan while the store may still hold it
+        stamped deliverable. A crash between the two leaves a plan naming a rider the store let go,
+        which the next call takes out. It runs whatever ``riders.enabled`` says, because the carries
+        there are must still end.
 
         Total: a failure is logged. The answer is whether the store confirmed every release and every
         stamp, which only a merge or a done write waits for (:meth:`_require_settled_carries`); a lookup
-        that failed leaves only a host whose plan names a rider unconfirmed. A task whose id is not an
-        integer, as every eval cell's is, can carry nothing and asks the store nothing.
+        that failed leaves unconfirmed only a host whose plan or own text names a rider
+        (``plan_riders.py::may_carry_riders``). A task whose id is not an integer, as every eval
+        cell's is, can carry nothing and asks the store nothing.
         """
         if self.artifacts is None or not self.task_id.isdecimal():
             return True
@@ -6964,7 +6967,7 @@ class TaskWorkflow:
         )
         plan = self.artifacts.read_plan()
         if carried is None:
-            return not any(verdict.accepted for verdict in rider_verdicts(plan))
+            return not may_carry_riders(plan, self.task.get('details'))
         judgement = judge_carries(plan, carried, execute_is_over=execute_is_over)
         released = [
             rider_id for rider_id, reason in judgement.released.items()

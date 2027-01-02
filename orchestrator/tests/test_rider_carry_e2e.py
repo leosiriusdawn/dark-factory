@@ -40,6 +40,7 @@ from _git_fixtures import RepoSeed, seed_repo
 from _live_fused_memory import LiveFusedMemory
 from _rider_plan_scene import CLEAN_REVIEW, PACKAGE_DEPTH, A, B, C
 from _workflow_helpers import _make_git_ops
+from escalation.models import Escalation
 from escalation.queue import EscalationQueue
 from shared.cli_result import AgentResult
 from shared.followup_items import FOLLOWUP_ITEMS_METADATA_KEY
@@ -226,8 +227,23 @@ class HostRun:
     async def dispatch_reporting_already_done(self, sha: str) -> WorkflowOutcome:
         """The next dispatch's PLAN, whose architect reports the host's work on main at *sha*."""
         self.wf.config.revalidation_skip_enabled = False
-        self.sessions[SpawnSite.ARCHITECT_PLAN_REVISION] = lambda: self.report_already_done(sha)
+        for site in (SpawnSite.ARCHITECT_PLAN, SpawnSite.ARCHITECT_PLAN_REVISION):
+            self.sessions[site] = lambda: self.report_already_done(sha)
         return await self.wf._plan()
+
+    def rule_a_replan(self) -> None:
+        """A human's ruling that retires the host's plan, so its next dispatch plans from nothing."""
+        queue = self.wf.escalation_queue
+        assert queue is not None
+        ruling = Escalation(
+            id=queue.make_id(str(self.host)), task_id=str(self.host), agent_role='implementer',
+            severity='blocking', category='design_concern', summary='is this the right approach?',
+        )
+        queue.submit(ruling)
+        queue.resolve(
+            ruling.id, 'plan it again', resolved_by='interactive', resolution_class='actionable',
+            resolution_action='restart', replan=True,
+        )
 
     async def assert_done_without(self, rider: int) -> None:
         """The host is done, and *rider* is back in the pool rather than closed with it."""
@@ -615,7 +631,7 @@ async def test_a_host_that_carries_nothing_merges_through_a_failed_lookup(host: 
     await host.submit()
 
 
-@pytest.mark.defect('review:8440:e6b48dbdb260')
+@pytest.mark.defect('review:8440:4bde430fa768')
 @RELEASE_TOOLS
 async def test_a_narrowing_that_also_reports_already_done_waits_for_the_release(
     host: HostRun, outage: Outage, tool: str,
@@ -638,7 +654,7 @@ async def test_a_narrowing_that_also_reports_already_done_waits_for_the_release(
     await host.assert_done_without(rider)
 
 
-@pytest.mark.defect('review:8440:e6b48dbdb260')
+@pytest.mark.defect('review:8440:4bde430fa768')
 async def test_a_held_host_later_reported_already_done_releases_the_rider_left_stamped(
     host: HostRun, outage: Outage,
 ) -> None:
@@ -656,7 +672,7 @@ async def test_a_held_host_later_reported_already_done_releases_the_rider_left_s
     await host.assert_done_without(rider)
 
 
-@pytest.mark.defect('review:8440:e6b48dbdb260')
+@pytest.mark.defect('review:8440:4bde430fa768')
 @pytest.mark.parametrize('rider_lands', [True, False])
 async def test_an_already_done_host_closes_a_rider_only_when_its_branch_is_on_main(
     host: HostRun, rider_lands: bool,
@@ -678,6 +694,56 @@ async def test_an_already_done_host_closes_a_rider_only_when_its_branch_is_on_ma
     else:
         await host.assert_done_without(rider)
         assert (await host.row(rider))['metadata']['rider_ledger']['last_release_reason'] == 'not_deliverable'
+
+
+async def _stage_a_retired_plan(host: HostRun) -> str:
+    """A review stamps the first rider, then a ruling retires the plan that names it; the sha of the host's own commit."""
+    rider, _other = host.riders
+    await host.dispatch(rider)
+    host_sha = await host.commit(A, B)
+    rider_sha = await host.commit(C)
+    host.implement = lambda: host.finish(rider_sha)
+    await host.review()
+    host.rule_a_replan()
+    return host_sha
+
+
+@pytest.mark.defect('review:8440:4bde430fa768')
+async def test_an_already_done_host_whose_plan_was_retired_waits_for_a_failed_lookup(
+    host: HostRun, outage: Outage,
+) -> None:
+    rider, _other = host.riders
+    landed = host.land_by_another_hand(await _stage_a_retired_plan(host))
+    outage.begin('find_tasks_by_metadata', calls=1)
+
+    with pytest.raises(RiderCarriesUnsettled):
+        await host.dispatch_reporting_already_done(landed)
+    assert host.released() == []
+    assert await host.dispatch_reporting_already_done(landed) is WorkflowOutcome.DONE
+
+    assert host.released() == [(rider, 'records_lost')]
+    await host.assert_done_without(rider)
+
+
+@pytest.mark.defect('review:8440:e6b48dbdb260')
+async def test_a_host_planned_again_is_not_queued_while_its_carries_cannot_be_looked_up(
+    host: HostRun, outage: Outage,
+) -> None:
+    rider, _other = host.riders
+    await _stage_a_retired_plan(host)
+    outage.begin('find_tasks_by_metadata')
+    host.sessions[SpawnSite.ARCHITECT_PLAN] = lambda: host.plan_steps('again-1')
+    host.sessions[SpawnSite.ARCHITECT_RIDER_PASS] = host.accept
+    assert await host.wf._plan() is WorkflowOutcome.PLANNED
+    await host.review()
+
+    await host.assert_held()
+
+    assert host.released() == []
+    outage.end()
+    assert await host.wf._plan() is WorkflowOutcome.PLANNED
+    assert host.released() == [(rider, 'records_lost')]
+    assert await host.agreed() == set()
 
 
 @pytest.mark.defect('review:8440:e6b48dbdb260')

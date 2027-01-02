@@ -3662,7 +3662,9 @@ deliverable is closed as `done`, so a merge on an unconfirmed rider could close
 work nobody did. The same holds when the workflow marks its host done without a
 merge, because the work is already on main. The workflow sends such a host back to
 `pending` with requeue cause `rider_carries_unsettled`, and its next dispatch tries again. A failed
-lookup holds only a host whose plan names a rider.
+lookup holds only a host whose plan names a rider, or whose `details` hold a
+`Riders:` block. The block counts because a replan or recut ruling retires the
+plan and leaves its riders carried.
 
 The requeue counts toward `requeue_cap`, so a store that keeps refusing ends in a
 blocked host with an escalation. The log lines above say which call is refused and

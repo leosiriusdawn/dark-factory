@@ -15,7 +15,8 @@ A pass is judged whole by :func:`settle_pass`: it may only add steps tagged for 
 accepted rider declares. Anything else is a :class:`RiderPassFault`, and the plan it began with stands.
 
 Once the pass is over, :func:`judge_carries` reads off the plan what each carry of its host has come
-to, and :func:`without_riders` takes the ended ones out of it.
+to, and :func:`without_riders` takes the ended ones out of it. :func:`may_carry_riders` is what is
+left to ask when the store does not say what its host carries.
 
 A plan file a rider added is in the ``added_files`` of exactly one accepted verdict, so ending that
 rider's carry can take back exactly the files it brought.
@@ -40,6 +41,7 @@ from shared.rider_ledger import (
     RiderOutcome,
     RiderReleaseReason,
     RiderVerdictKind,
+    names_carried_riders,
 )
 
 from orchestrator.architect_phase_verdict import is_confirmed
@@ -69,6 +71,7 @@ __all__ = [
     'decline_offer',
     'invalid_pass',
     'judge_carries',
+    'may_carry_riders',
     'offered_riders',
     'only_rider_steps',
     'opened_pass',
@@ -506,6 +509,15 @@ def _undeliverable(plan: Mapping[str, Any], rider_id: int, files: Collection[str
     if set(files).isdisjoint(plan.get('files') or []):
         return RiderReleaseReason.FILE_DROPPED
     return None
+
+
+def may_carry_riders(plan: Mapping[str, Any], host_details: str | None) -> bool:
+    """Whether its host may still carry a rider, as far as can be told without the store.
+
+    *plan* alone cannot say no: a replan or recut ruling moves the plan that named the riders aside,
+    and they stay carried. The ``Riders:`` block in the host's own text outlives that.
+    """
+    return names_carried_riders(host_details) or any(verdict.accepted for verdict in rider_verdicts(plan))
 
 
 def without_riders(
