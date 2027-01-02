@@ -131,10 +131,12 @@ class TestNotRecorded:
          {R.NEVER_TRACE}),
         (UnitSpec(untraced_reason=journal.UntracedReason.NO_TRACER, trace=None, lock=False, tracer_cpu=None), False,
          {R.UNTRACED}),
+        (UnitSpec(untraced_reason=journal.UntracedReason.OFFLINE, trace=None, lock=False, tracer_cpu=None), False,
+         {R.OFFLINE}),
         (UnitSpec(untraced_mark=True, trace=None, lock=False, tracer_cpu=None), False, {R.UNTRACED}),
         (UnitSpec(trace=ended_trace('openat(AT_FDCWD</w>, "trunc')), False, {R.UNREADABLE_TRACE}),
         (UnitSpec(command=b'not a command'), False, {R.FAULT}),
-    ], ids=['failed', 'stopped', 'pid-never-ended', 'later-attempt', 'retry', 'never-trace', 'no-tracer',
+    ], ids=['failed', 'stopped', 'pid-never-ended', 'later-attempt', 'retry', 'never-trace', 'no-tracer', 'offline',
             'strace-exec-failed', 'unparsed-line', 'unreadable-command'])
     def test_each_run_level_reason(self, scene: _Scene, spec: UnitSpec, retry: bool, reasons: set[R]) -> None:
         collected = _collect(scene, spec, retry=retry)
@@ -146,12 +148,16 @@ class TestNotRecorded:
 
         assert collected.reasons == {R.CANARY_FAILED}
 
-    def test_an_untraced_unit_is_still_collected_with_its_cpu_and_no_tracer_cpu(self, scene: _Scene) -> None:
-        spec = UnitSpec(untraced_reason=journal.UntracedReason.NEVER_TRACE, trace=None, lock=False, tracer_cpu=None)
+    @pytest.mark.parametrize('untraced', ['NEVER_TRACE', 'OFFLINE'])
+    def test_an_untraced_unit_is_still_collected_with_its_command_and_cpu_and_no_tracer_cpu(
+        self, scene: _Scene, untraced: str,
+    ) -> None:
+        spec = UnitSpec(untraced_reason=journal.UntracedReason[untraced], trace=None, lock=False, tracer_cpu=None)
 
         collected = _collect(scene, spec)
 
         assert (collected.cpu_seconds, collected.tracer_cpu_seconds, collected.observations) == (0.5, None, ())
+        assert collected.command == COMMAND
 
     def test_an_unreadable_command_is_a_fault_with_its_detail_and_no_command(self, scene: _Scene) -> None:
         collected = _collect(scene, UnitSpec(command=b'not a command'))

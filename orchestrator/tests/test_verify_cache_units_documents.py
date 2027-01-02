@@ -248,6 +248,20 @@ class TestSession:
 
         assert not session.flake_debt.readable
 
+    def test_it_can_name_classes_whose_units_run_unobserved(self):
+        session = replace(docs.load_session(_text(_session())), unobserved_classes=frozenset({docs.TestUnitClass.INFRA}))
+
+        assert docs.load_session(docs.dump_session(session)) == session
+
+    def test_a_document_without_unobserved_classes_loads_and_one_naming_none_has_no_such_key(self):
+        session = docs.load_session(_text(_session()))
+
+        assert session.unobserved_classes == frozenset()
+        assert 'unobserved_classes' not in json.loads(docs.dump_session(session))
+
+    def test_an_unobserved_class_it_does_not_list_is_refused_by_name(self):
+        _refused(docs.load_session, {**_session(), 'unobserved_classes': ['gui']}, 'unobserved_classes', 'gui')
+
     def test_text_that_is_not_json_is_refused(self):
         _refused(docs.load_session, '{"schema": ', 'session')
 

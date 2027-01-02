@@ -184,6 +184,21 @@ class TestTheOffClasses:
         assert conf.off_classes == tuple(docs.TestUnitClass)
 
 
+class TestTheUnobservedClasses:
+    def test_the_conf_names_the_sessions(self, session_dir: Path, checkout: Path) -> None:
+        handed = replace(_session(retry=False), unobserved_classes=frozenset({docs.TestUnitClass.INFRA}))
+        (session_dir / journal.SESSION_FILE).write_text(docs.dump_session(handed))
+
+        conf = client_setup.read_client_conf(_prepare(session_dir, checkout / 'ci' / 'policy.toml'))
+
+        assert conf.unobserved_classes == (docs.TestUnitClass.INFRA,)
+
+    def test_a_session_naming_none_leaves_none(self, session_dir: Path, checkout: Path) -> None:
+        conf = client_setup.read_client_conf(_prepare(session_dir, checkout / 'ci' / 'policy.toml'))
+
+        assert conf.unobserved_classes == ()
+
+
 class TestTheDispatcherVariables:
     def test_the_conf_removes_the_sessions_dispatcher_variables_and_then_the_policys(
         self, session_dir: Path, checkout: Path,
