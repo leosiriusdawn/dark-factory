@@ -848,6 +848,78 @@ def test_a_unit_of_a_class_the_session_does_not_list_runs_untraced_and_is_not_re
     assert stored(scene, READS) == ()
 
 
+class TestAnUnobservedClass:
+    """A session whose infra units the offline lane records (A8.5): they run untraced, and are decided."""
+
+    @pytest.fixture(autouse=True)
+    def _own_scene(self, scene: Scene) -> None:
+        self.scene = scene
+
+    def _session(self, *, on: Sequence[str] = ()) -> dict[str, str]:
+        session = self.scene.session(on=on)
+        session_file = session_dir_of(session) / journal.SESSION_FILE
+        handed = docs.load_session(session_file.read_bytes())
+        assert docs.TestUnitClass.RUST in handed.classes, handed
+        session_file.write_text(docs.dump_session(
+            replace(handed, unobserved_classes=frozenset({docs.TestUnitClass.INFRA}))))
+        return session
+
+    def _ran_and_closed(self, session: Mapping[str, str], *runs: list[str]) -> None:
+        for arguments in runs:
+            ran = self.scene.call(arguments, session)
+            assert ran.returncode == 0, ran.stderr
+        closed = self.scene.call(['close'], session)
+        assert closed.returncode == 0, closed.stderr
+
+    def _recorded(self) -> None:
+        self._ran_and_closed(self.scene.session(), run_arguments(READS, 'sh', READS))
+        assert len(stored(self.scene, READS)) == 1
+
+    def test_its_unit_with_no_recording_runs_untraced_beside_a_traced_rust_unit(self) -> None:
+        session = self._session()
+
+        self._ran_and_closed(session, run_arguments(READS, 'sh', READS),
+                             run_arguments(RUST_UNIT, 'sh', READS, unit_class='rust'))
+
+        assert entered_of(session, READS).untraced_reason is journal.UntracedReason.OFFLINE
+        assert entered_of(session, RUST_UNIT).untraced_reason is None
+        unit = unit_report_of(session, READS)
+        assert (unit.decision, unit.reason) == (docs.TestUnitDecision.RUN, docs.DecisionReason.NO_RECORDING), unit
+        assert unit.tracer_cpu_seconds is None, unit
+        assert report_of(session).not_recorded.get(R.OFFLINE) == 1, report_of(session).not_recorded
+        assert stored(self.scene, READS) == ()
+
+    def test_its_held_unit_in_log_runs_untraced_and_is_checked_by_its_outcome(self) -> None:
+        self._recorded()
+        session = self._session()
+
+        self._ran_and_closed(session, run_arguments(READS, 'sh', READS))
+
+        assert entered_of(session, READS).untraced_reason is journal.UntracedReason.OFFLINE
+        unit = unit_report_of(session, READS)
+        assert (unit.decision, unit.reason) == (docs.TestUnitDecision.WOULD_REPLAY, docs.DecisionReason.HELD), unit
+        assert unit.checked
+        assert report_of(session).divergences == ()
+        assert len(stored(self.scene, READS)) == 1
+
+    def test_its_held_unit_replays_when_the_class_is_on(self) -> None:
+        self._recorded()
+        session = self._session(on=['infra'])
+
+        self._ran_and_closed(session, run_arguments(READS, 'sh', READS))
+
+        assert len(replays_of(session, READS)) == 1
+        assert entries_of(session, READS) == []
+
+    def test_its_unit_the_policy_never_traces_says_so(self) -> None:
+        (self.scene.checkout / 'policy.toml').write_text(NEVER_TRACE_POLICY)
+        session = self._session()
+
+        self._ran_and_closed(session, run_arguments('scripts/never.sh', 'true'))
+
+        assert entered_of(session, 'scripts/never.sh').untraced_reason is journal.UntracedReason.NEVER_TRACE
+
+
 _BY_SIZE = 'scripts/by_size.sh'
 
 
