@@ -114,12 +114,11 @@ def test_it_fails_naming_the_half_that_failed(
     assert ran.why is not None and says in ran.why, ran
 
 
-#: Preloaded into strace: once, at the file DF_LAGGED, the tracer stands still for two seconds between
-#: reaping the process it was given and writing that it exited, by when the client has long come back.
-_LAGGING_TRACER = r"""
+#: Preloaded into strace: between reaping the process it was given and writing that it exited, the tracer
+#: stands still until the file DF_LET_GO exists. The client waits for that process alone, so it comes back.
+_HELD_TRACER = r"""
 #define _GNU_SOURCE
 #include <dlfcn.h>
-#include <fcntl.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -128,8 +127,8 @@ pid_t wait4(pid_t pid, int *status, int options, struct rusage *usage) {
     pid_t (*real)(pid_t, int *, int, struct rusage *) = dlsym(RTLD_NEXT, "wait4");
     pid_t changed = real(pid, status, options, usage);
     if (given == 0 && changed > 0) given = changed;
-    if (changed > 0 && changed == given && WIFEXITED(*status) && open(DF_LAGGED, O_CREAT | O_EXCL, 0600) >= 0)
-        sleep(2);
+    if (changed > 0 && changed == given && WIFEXITED(*status))
+        while (access(DF_LET_GO, F_OK) != 0) usleep(1000);
     return changed;
 }
 """
@@ -137,19 +136,33 @@ pid_t wait4(pid_t pid, int *status, int options, struct rusage *usage) {
 
 @pytest.mark.defect('followup:15453:canary-kills-its-tracer')
 def test_a_tracer_still_writing_when_the_client_is_back_finishes_its_trace(
-    built: Built, directory: Path, tmp_path: Path,
+    built: Built, directory: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    source, lagged = tmp_path / 'lag.c', tmp_path / 'lagged'
-    source.write_text(_LAGGING_TRACER)
-    lag = compile_c(source, tmp_path, flags=('-shared', '-fPIC'), defines={'DF_LAGGED': str(lagged)}, suffix='.so',
-                    libraries=('-ldl',))
-    assert isinstance(lag, Compiled), lag
-    lagging = Tracer(STRACE, Path(f'{lag.path}:{built.shim}'))
+    source, let_go = tmp_path / 'held.c', tmp_path / 'let-go'
+    source.write_text(_HELD_TRACER)
+    hold = compile_c(source, tmp_path, flags=('-shared', '-fPIC'), defines={'DF_LET_GO': str(let_go)}, suffix='.so',
+                     libraries=('-ldl',))
+    assert isinstance(hold, Compiled), hold
+    held = Tracer(STRACE, Path(f'{hold.path}:{built.shim}'))
+    look = collector.running_in_session
+    found_running: list[tuple[int, ...]] = []
 
-    ran = canary.run_canary(directory, built.client, dataclasses.replace(_seams(built), probe=lambda _shim: lagging))
+    def let_go_once_found_twice(sid: int) -> tuple[int, ...]:
+        """The canary looks at the client's process session once the client is back. One that kills what
+        it finds has done so by its second look."""
+        running = look(sid)
+        if running:
+            found_running.append(running)
+        if len(found_running) == 2:
+            let_go.touch()
+        return running
 
-    assert lagged.exists()
+    monkeypatch.setattr(collector, 'running_in_session', let_go_once_found_twice)
+
+    ran = canary.run_canary(directory, built.client, dataclasses.replace(_seams(built), probe=lambda _shim: held))
+
     assert ran == client_setup.CanaryRun(PASSED, None)
+    assert let_go.exists()
     assert _processes_naming(directory) == []
 
 
