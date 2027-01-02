@@ -10,17 +10,21 @@ changes neither (R10).
 A unit that ran is recorded when the collector found no reason against it and every shared
 observation it made still holds (shared_paths.recheck); one that does not is counted under
 SHARED_PATH. A replayed unit whose recording's shared observation no longer answers as stored is a
-SHARED_PATH divergence, which voids the session (R1). Every unit of a program left out of the build is
-reported as one that replayed, citing its recording (R2), and its shared observations are asked again
-in the same way; so is what open already found of it, and of the builds it compared, taken over. A unit whose first attempt ran with the command
-of a recording it held is compared with that recording, whatever reason it is reported to have run
-for, and divergence.py says what the two, and the later runs of one that failed, show (A8.6). A later
-run is no attempt: it adds no unit, no recording and no count. A Rust unit's recording carries its program's
-identity and launch from the pass; a unit of a class decided at run carries no code and a launch of
-its own start. A held unit whose command differed under its recording's launch marks that recording
-as of no use to begin (A8.4 Which process does this). A unit that runs for one of
-documents.RUN_AND_COMPARED is reported so whatever its recording, which it cites only when the
-command matched: what cites a recording and ran was compared with it.
+SHARED_PATH divergence, which voids the session (R1).
+
+Every unit of a program left out of the build that nothing started is reported as one that replayed,
+citing its recording (R2), and its shared observations are asked again in the same way. Of what open
+found, the report takes over every wrong build, and a changed shared answer only for such a unit: one
+started since has a result of its own.
+
+A unit whose first attempt ran with the command of a recording it held is compared with that recording,
+whatever reason it is reported to have run for, and divergence.py says what the two, and the later runs
+of one that failed, show (A8.6). A later run is no attempt: it adds no unit, no recording and no count.
+A Rust unit's recording carries its program's identity and launch from the pass; a unit of a class
+decided at run carries no code and a launch of its own start. A held unit whose command differed under
+its recording's launch marks that recording as of no use to begin (A8.4 Which process does this). A unit
+that runs for one of documents.RUN_AND_COMPARED is reported so whatever its recording, which it cites
+only when the command matched: what cites a recording and ran was compared with it.
 
 An entered unit with no collected document is reported unended; when the journal says it did end,
 the collector was late, and the report is not complete.
@@ -148,9 +152,13 @@ def build_report(session_dir: Path, seams: Seams = REAL_SEAMS) -> SessionReport:
     asks = _Asks(session_dir, seams)
     places = _places(records)
     thresholds = shared_paths.thresholds_ns(records)
-    tally = _Tally([], Counter(reason for unit in collected.values() for reason in unit.reasons), list(passes.divergences))
-    units: list[TestUnitReport] = []
     held_runs = _HeldRuns(session)
+    left_out = _left_out(session_dir, records, passes, held_runs)
+    tally = _Tally(
+        [], Counter(reason for unit in collected.values() for reason in unit.reasons),
+        _taken_over(passes.divergences, left_out),
+    )
+    units: list[TestUnitReport] = []
     later = tuple(record for record in records if isinstance(record, journal.LaterRunEnded))
     for first in _first_attempts(records):
         decided = _decision(session_dir, first.test_unit, held_runs)
@@ -167,7 +175,6 @@ def build_report(session_dir: Path, seams: Seams = REAL_SEAMS) -> SessionReport:
             _compare(unit, decided.held.run, later_runs.outcomes(session_dir, first.unit_dir, later), tally)
         if unit is not None and unit.recorded:
             _record(first, unit, passes, asks.of(first.policy_key), thresholds[first.unit_dir], tally)
-    left_out = _left_out(session_dir, records, passes, held_runs)
     units.extend(_replay_of(cited) for program in left_out for cited in program.replays)
     _recheck_left_out(left_out, asks, tally)
     return SessionReport(
@@ -255,6 +262,13 @@ def _left_out(
         leave_out.begun_passes(session_dir, handed_on, held_runs.recordings),
         built=passes.programs, started=journal.units_entered_or_replayed(records),
     )
+
+
+def _taken_over(found_by_open: Iterable[Divergence], left_out: Iterable[leave_out.LeftOut]) -> list[Divergence]:
+    """What the report takes over of *found_by_open*: a changed shared answer only for a unit that replays as
+    one of *left_out*. One started since has a result of its own."""
+    replaying = {cited.run.test_unit for program in left_out for cited in program.replays}
+    return [one for one in found_by_open if one.kind is not DivergenceKind.SHARED_PATH or one.subject in replaying]
 
 
 def _decision(session_dir: Path, test_unit: str, held_runs: _HeldRuns) -> Decided | None:
