@@ -203,10 +203,54 @@ def test_metadata_that_claims_another_origin_is_refused(
 
 
 @pytest.mark.parametrize('tool', WITH_METADATA)
+@pytest.mark.parametrize(('key', 'value'), [
+    ('task_kind', 'deterministic'), ('before_done', {'script': 'scripts/x.sh'}), ('always_escalates', True),
+    ('task_kind', None),
+])
+def test_metadata_cannot_replace_the_agent_that_works_on_a_task(
+    tool: str, spelled: Any, key: str, value: object,
+) -> None:
+    with pytest.raises(CallRefused, match=f'metadata.{key} may not be set'):
+        _policy(tool).bind({'metadata': spelled({key: value})}, CALLER)
+
+
+@pytest.mark.parametrize('tool', WITH_METADATA)
 @pytest.mark.parametrize('metadata', ['not json', '[1]', '"text"', 'null', [1], 7, '[' * 100_000])
 def test_metadata_that_is_no_object_is_refused(tool: str, metadata: object) -> None:
     with pytest.raises(CallRefused, match='metadata must be a JSON object'):
         _policy(tool).bind({'metadata': metadata}, CALLER)
+
+
+# --- What a memory is about --------------------------------------------------
+
+
+def test_a_memory_may_be_about_tasks_and_files_of_this_project(spelled: Any) -> None:
+    sent = [
+        {'kind': 'task', 'id': 12, 'relation': 'fix'}, {'id': '13', 'project_id': 'dark_factory'},
+        {'id': 14, 'project_id': None}, {'kind': 'file', 'path': 'a.py'}]
+
+    assert _policy('add_memory').bind({'entities': spelled(sent)}, CALLER)['entities'] == sent
+
+
+@pytest.mark.parametrize('sent', [None, []])
+def test_a_memory_that_declares_nothing_says_so_as_it_did(sent: object) -> None:
+    assert _policy('add_memory').bind({'entities': sent}, CALLER)['entities'] == sent
+    assert 'entities' not in _policy('add_memory').bind({}, CALLER)
+
+
+def test_a_memory_cannot_be_declared_to_be_about_another_project(spelled: Any) -> None:
+    sent = [{'id': 12}, {'kind': 'task', 'id': 12, 'project_id': 'reify', 'note': FREE_TEXT}]
+
+    with pytest.raises(CallRefused, match='entities.project_id must be dark_factory') as refused:
+        _policy('add_memory').bind({'entities': spelled(sent)}, CALLER)
+
+    assert FREE_TEXT not in str(refused.value)
+
+
+@pytest.mark.parametrize('entities', ['not json', '{"id": 12}', {'id': 12}, 7, [12], ['reify:12'], [[{'id': 12}]]])
+def test_a_declaration_that_is_no_list_of_entries_is_refused(entities: object) -> None:
+    with pytest.raises(CallRefused, match='entities must be a JSON list of objects'):
+        _policy('add_memory').bind({'entities': entities}, CALLER)
 
 
 # --- The mapping it was given ------------------------------------------------

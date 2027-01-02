@@ -14,7 +14,7 @@ from __future__ import annotations
 import json
 import posixpath
 import re
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
 from types import MappingProxyType
@@ -27,14 +27,26 @@ from orchestrator.agents.roles import AgentRole
 
 __all__ = [
     'TOOL_POLICIES', 'WITHHELD', 'ArgumentRule', 'Caller', 'CallRefused', 'Consequence', 'ToolPolicy',
-    'ToolsNotRelayed', 'relayed_tools',
+    'ToolsNotRelayed', 'relayed_tools', 'shown',
 ]
 
 _BARE_TASK_ID: Final = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]*', re.ASCII)
+_MOST_CHARACTERS_SHOWN: Final = 100
+_MOST_NAMES_SHOWN: Final = 5
+
+
+def shown(name: str) -> str:
+    """*name*, which an agent chose, as a log line or an answer may hold it: quoted, short and on one line."""
+    return repr(name if len(name) <= _MOST_CHARACTERS_SHOWN else f'{name[:_MOST_CHARACTERS_SHOWN]}…')
+
+
+def _all_shown(names: Sequence[str]) -> str:
+    more = len(names) - _MOST_NAMES_SHOWN
+    return ', '.join(map(shown, names[:_MOST_NAMES_SHOWN])) + (f' and {more} more' if more > 0 else '')
 
 
 class CallRefused(Exception):
-    """This call may not be made. The reason names arguments and the right identity, and quotes nothing else."""
+    """This call may not be made. The reason names arguments and the right identity, and says nothing else of the call."""
 
 
 class ToolsNotRelayed(Exception):
@@ -67,6 +79,8 @@ class ArgumentRule(StrEnum):
     AGENT_ID = 'agent_id'
     PROJECT_TASKS = 'project_tasks'
     """Any tasks of this project, by bare id: one, several in a list, or several behind commas."""
+    ABOUT = 'about'
+    """What a memory is declared to be about: entries, of which none names another project."""
     NEVER = 'never'
 
 
@@ -94,7 +108,7 @@ class ToolPolicy:
     def bind(self, arguments: Mapping[str, Any], caller: Caller) -> dict[str, Any]:
         """*arguments* as they are forwarded for *caller*, or ``CallRefused`` when they claim to be somebody else's."""
         if unknown := sorted(arguments.keys() - self.arguments.keys()):
-            raise CallRefused(f'{self.tool} takes no {", ".join(unknown)} from a worker')
+            raise CallRefused(f'{self.tool} takes no {_all_shown(unknown)} from a worker')
         bound = {name: _held_to(rule, name, arguments.get(name), caller)
                  for name, rule in self.arguments.items() if name in arguments or rule in _IDENTITIES}
         if self.metadata and bound.get('metadata') is not None:
@@ -118,22 +132,28 @@ class ToolPolicy:
     def _bind_metadata(self, metadata: object, caller: Caller) -> dict[str, Any]:
         """*metadata* as an object, so that the server reads the very keys that were checked here."""
         held = _as_object(metadata)
-        return {key: _metadata_held_to(self.metadata.get(key, ArgumentRule.FREE), f'metadata.{key}', value, caller)
+        return {key: _claim_held_to(self.metadata.get(key, ArgumentRule.FREE), f'metadata.{key}', value, caller)
                 for key, value in held.items()}
 
 
 def _as_object(metadata: object) -> Mapping[str, Any]:
-    if isinstance(metadata, str):
-        try:
-            metadata = json.loads(metadata)
-        except (ValueError, RecursionError):
-            metadata = None
+    metadata = _decoded(metadata)
     if not isinstance(metadata, Mapping):
         raise CallRefused('metadata must be a JSON object')
     return metadata
 
 
-def _metadata_held_to(rule: ArgumentRule, name: str, value: object, caller: Caller) -> object:
+def _decoded(value: object) -> object:
+    """*value*, or what it spells when it is JSON text, which the servers decode as well; None when it is no JSON."""
+    if not isinstance(value, str):
+        return value
+    try:
+        return json.loads(value)
+    except (ValueError, RecursionError):
+        return None
+
+
+def _claim_held_to(rule: ArgumentRule, name: str, value: object, caller: Caller) -> object:
     """Like ``_held_to``, but a claim that is not made stays unmade: only the server knows what follows from that."""
     if value is None and rule is not ArgumentRule.NEVER:
         return None
@@ -155,6 +175,8 @@ def _held_to(rule: ArgumentRule, name: str, value: object, caller: Caller) -> ob
             raise CallRefused(f'{name} may not be set from a worker')
         case ArgumentRule.PROJECT_TASKS:
             return _bare_ids(name, value)
+        case ArgumentRule.ABOUT:
+            return _entries_of_own_project(name, value, caller)
     own = getattr(caller, _IDENTITIES[rule])
     if value is not None and _spelled_plainly(rule, value) != own:
         raise CallRefused(f'{name} must be {own}, this attempt\'s own')
@@ -198,13 +220,33 @@ def _no_bare_ids(name: str) -> CallRefused:
     return CallRefused(f'{name} takes bare task ids of this project only')
 
 
+def _entries_of_own_project(name: str, value: object, caller: Caller) -> object:
+    """*value*, the entries of a declaration, if they name no other project than the caller's."""
+    if value is None:
+        return None
+    entries = _decoded(value)
+    if not isinstance(entries, list) or not all(isinstance(entry, Mapping) for entry in entries):
+        raise CallRefused(f'{name} must be a JSON list of objects')
+    return [
+        {key: _claim_held_to(ArgumentRule.PROJECT_ID, f'{name}.{key}', said, caller) if key == 'project_id' else said
+         for key, said in entry.items()}
+        for entry in entries]
+
+
 # --- The policies ------------------------------------------------------------
 
-_ORIGIN: Final = MappingProxyType({
+_TASK_METADATA: Final = MappingProxyType({
     'spawned_from': ArgumentRule.OWN_TASK, 'filed_from_project': ArgumentRule.PROJECT_ID,
     'external_deps': ArgumentRule.NEVER,
+    'task_kind': ArgumentRule.NEVER, 'before_done': ArgumentRule.NEVER, 'always_escalates': ArgumentRule.NEVER,
 })
-"""The keys of a task's metadata that name where it came from, or tasks of other projects."""
+"""The keys of a task's metadata that name where it came from or tasks of other projects, or that
+have the workstation run a script or ask a person where an agent would work on the task.
+
+The other keys that shape a run (``delivered_checks``, whose checks can be scripts too,
+``model_overrides``, ``milestone`` and ``execution_class``) are left free on purpose, because an
+agent files follow-up work with them.
+"""
 
 
 def _policy(
@@ -241,11 +283,11 @@ TOOL_POLICIES: Final[tuple[ToolPolicy, ...]] = (
     _policy(_ESC, 'get_task_escalations', _READ, 'status level agent_role compact',
             project_root=_ROOT, task_id=_TASKS),
 
-    _policy(_FM, 'add_memory', _ONCE, 'content category metadata dual_write entities',
-            project_id=_PROJECT_ID, agent_id=_AGENT),
+    _policy(_FM, 'add_memory', _ONCE, 'content category metadata dual_write',
+            project_id=_PROJECT_ID, agent_id=_AGENT, entities=ArgumentRule.ABOUT),
     _policy(_FM, 'declare_defect', _ONCE, 'event', project_root=_ROOT, task_id=_OWN, agent_id=_AGENT),
     _policy(_FM, 'submit_task', _ONCE, 'prompt title description details priority metadata tag',
-            project_root=_ROOT, dependencies=_TASKS, agent_id=_AGENT, metadata=_ORIGIN),
+            project_root=_ROOT, dependencies=_TASKS, agent_id=_AGENT, metadata=_TASK_METADATA),
     _policy(_ESC, 'escalate_info', _ONCE,
             'category summary severity detail suggested_action workflow_state evidence terminal_state_is_the_bug '
             'note_to_file hypothesis failure_signature',
@@ -257,7 +299,7 @@ TOOL_POLICIES: Final[tuple[ToolPolicy, ...]] = (
 
     _policy(_FM, 'update_task', _KEYED,
             'prompt metadata append metadata_mode text_mode title description details priority expected_text_fp',
-            project_root=_ROOT, id=_OWN, dependencies=_TASKS, agent_id=_AGENT, metadata=_ORIGIN),
+            project_root=_ROOT, id=_OWN, dependencies=_TASKS, agent_id=_AGENT, metadata=_TASK_METADATA),
 )
 
 WITHHELD: Final[Mapping[tuple[McpServer, str], str]] = MappingProxyType({

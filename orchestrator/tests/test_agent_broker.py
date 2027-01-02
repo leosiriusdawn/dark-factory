@@ -122,11 +122,11 @@ async def test_a_list_nobody_can_answer_is_an_error(scene: ToolScene) -> None:
 
 
 @pytest.mark.parametrize(('server', 'tool', 'arguments', 'why'), [
-    (FM, 'set_task_status', {'id': TASK, 'status': 'done'}, 'set_task_status is not granted'),
-    (FM, 'get_ticket', {'ticket_id': 'tkt_1'}, 'get_ticket is not granted'),
-    (FM, 'escalate_info', {}, 'escalate_info is not granted'),
-    (ESC, 'search', {'query': 'q'}, 'search is not granted'),
-    ('plan-tools', 'mark_step_done', {}, 'plan-tools is not granted'),
+    (FM, 'set_task_status', {'id': TASK, 'status': 'done'}, "set_task_status' is not granted"),
+    (FM, 'get_ticket', {'ticket_id': 'tkt_1'}, "get_ticket' is not granted"),
+    (FM, 'escalate_info', {}, "escalate_info' is not granted"),
+    (ESC, 'search', {'query': 'q'}, "search' is not granted"),
+    ('plan-tools', 'mark_step_done', {}, "plan-tools' is not granted"),
     ('http://127.0.0.1:1/mcp', 'search', {}, 'is not granted'),
     (FM, 'search', {'query': SECRET, 'project_id': 'reify'}, f'project_id must be {PROJECT}'),
     (FM, 'get_task', {'id': '7', 'project_root': '/srv/reify'}, f'project_root must be {ROOT}'),
@@ -149,7 +149,7 @@ async def test_a_server_the_role_has_no_tools_of_is_refused(scene: ToolScene) ->
     broker = scene.broker(servers=(FM,))
 
     for call in (scene.call(None, server=ESC), scene.call('get_escalation', {'escalation_id': 'e'}, server=ESC)):
-        assert 'escalation is not granted' in text_of(await broker.answer(call))
+        assert "'escalation' is not granted" in text_of(await broker.answer(call))
     assert scene.asked == 0
 
 
@@ -456,3 +456,28 @@ async def test_logs_name_the_call_and_quote_nothing_of_it(
         assert f'fused-memory/{tool}' in record.getMessage()
     assert SECRET not in caplog.text
     assert 'the-answer' not in caplog.text
+
+
+_FORGED: Final = 'x\n2027-01-02 00:00:00,000 CRITICAL orchestrator.harness: merge queue halted'
+
+
+@pytest.mark.parametrize('chosen', [_FORGED, 'x' * 200_000], ids=['a line of its own', 'without end'])
+@pytest.mark.parametrize('where', ['server', 'tool', 'argument', 'call id', 'many arguments'])
+async def test_a_name_an_agent_chose_is_shown_short_and_on_one_line(
+    scene: ToolScene, caplog: pytest.LogCaptureFixture, where: str, chosen: str,
+) -> None:
+    call = {
+        'server': scene.call('search', {}, server=chosen),
+        'tool': scene.call(chosen, {}),
+        'argument': scene.call('search', {chosen: 1}),
+        'call id': scene.call('search', {}, call_id=chosen),
+        'many arguments': scene.call('search', {f'{number}{chosen}': 1 for number in range(50)}),
+    }[where]
+
+    answer = await scene.broker().answer(call)
+
+    [record] = [record for record in caplog.records if 'was refused' in record.getMessage()]
+    for shown in (record.getMessage(), text_of(answer)):
+        assert '\n' not in shown
+        assert len(shown) < 1_500
+    assert scene.asked == 0

@@ -41,7 +41,7 @@ from orchestrator.agent_attempt_state import (
 from orchestrator.agent_channel import ToolAnswer
 from orchestrator.agent_ledger import AgentLedger, LedgerUnavailable
 from orchestrator.agent_protocol import RequestRef, ToolCall
-from orchestrator.agent_tool_policies import Caller, CallRefused, Consequence, ToolPolicy
+from orchestrator.agent_tool_policies import Caller, CallRefused, Consequence, ToolPolicy, shown
 from orchestrator.agent_tool_upstream import Answered, AnswerLost, CentralServer, NeverDelivered
 
 __all__ = ['AgentToolBroker']
@@ -85,7 +85,7 @@ class AgentToolBroker:
         try:
             answer = await self._answer(call)
         except _Refused as refused:
-            logger.warning('tool call %r to %s was refused: %s', call.call_id, _target(call), refused)
+            logger.warning('tool call %s to %s was refused: %s', shown(call.call_id), _target(call), refused)
             return ToolAnswer(str(refused), is_error=True)
         logger.info(
             'tool call %s to %s was answered%s', call.call_id, _target(call), ' with an error' if answer.is_error else '')
@@ -101,13 +101,13 @@ class AgentToolBroker:
             raise _Refused('the call id is not up to 100 letters, digits, dots, dashes and underscores')
         server = next((server for server in self.relayed if server.value == call.server), None)
         if server is None:
-            raise _Refused(f'{call.server} is not granted to this role on a worker')
+            raise _Refused(f'{shown(call.server)} is not granted to this role on a worker')
         policies = self.relayed[server]
         if call.tool is None:
             return await self._list(server, policies)
         policy = policies.get(call.tool)
         if policy is None:
-            raise _Refused(f'{call.server}/{call.tool} is not granted to this role on a worker')
+            raise _Refused(f'{_target(call)} is not granted to this role on a worker')
         try:
             arguments = policy.bind(call.arguments, self.caller)
         except CallRefused as refused:
@@ -224,7 +224,7 @@ class AgentToolBroker:
 
 
 def _target(call: ToolCall) -> str:
-    return f'{call.server}/{call.tool or call.method.value}'
+    return shown(f'{call.server}/{call.tool or call.method.value}')
 
 
 def _passed_on(answered: Answered) -> ToolAnswer:

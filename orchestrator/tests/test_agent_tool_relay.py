@@ -138,7 +138,7 @@ async def test_a_call_that_is_made_again_under_its_id_is_answered_again_and_made
 @pytest.mark.parametrize(('server', 'tool', 'arguments', 'why'), [
     (FM, 'search', {'query': 'q', 'project_id': 'reify'}, f'project_id must be {PROJECT}'),
     (FM, 'get_task', {'id': '7', 'project_root': '/srv/reify'}, f'project_root must be {ROOT}'),
-    (FM, 'set_task_status', {'id': TASK, 'status': 'done'}, 'set_task_status is not granted'),
+    (FM, 'set_task_status', {'id': TASK, 'status': 'done'}, "set_task_status' is not granted"),
     (ESC, 'escalate_info', {'agent_role': 'steward', 'summary': 's'}, 'agent_role must be implementer'),
 ])
 async def test_what_is_not_allowed_is_an_error_the_agent_can_read(
