@@ -98,11 +98,12 @@ the time by which the command will be stopped, and the file of recordings. Where
 first call runs it and puts `passed` or `failed` in its place, so every later call reads the outcome there. The
 executable keeps the rest of its
 state there too: the traces, and a journal in which it marks its first use, each `run` that has to wait for that
-first call, each unit entered and each replay before they take effect, and how each unit that ran ended, a stop by
-the runner included.
+first call, what `begin` left out, each unit entered and each replay before they take effect, and how each unit
+that ran ended, a stop by the runner included.
 
 The *report* (`df.verify-report/1`) holds the host, how the session ended, the programs built and left out with
-their tests, and per unit what was decided, the reason, how it ended, its CPU and the tracer's; the new
+their tests, which of the built ones were compared with a recording, and per unit, those of programs left out
+included, what was decided, the reason, how it ended, its CPU and the tracer's; the new
 recordings; the divergences, each with what its recording observed, what the failing or diverging run observed,
 and how each later run ended (A8.6); the draw; and the canary as `session.json` has it at the end. For a unit whose recording did
 not hold it also names the first observation of the most recent one that no longer answered. The report, the
@@ -244,6 +245,18 @@ program excepted, is always built. Absence in such a directory (every program pr
 is asked at `begin`, and again at `open` for the programs left out; if it no longer holds, that is a *shared
 path* divergence too, and the session is void.
 
+**What `begin` leaves out** it hands on to `open` and the report through the session directory. A program stays left
+out unless `open` is told that it was built, or every unit of it was started. So when `open` failed or was never
+called after programs were left out, the report still names every test nobody ran, and a project that fell back to
+building and running everything has nothing to report.
+
+**Comparing builds.** `open` compares what came out of a build, the content and the set of tests, with every build
+recording that held when `begin` asked. It goes by what held then, because a build can change an input of its own,
+such as a file a build script writes, and the recording would no longer hold for the wrong reason. A verify whose
+`target/` may become the warm base compares too. A retry does not, nor a session whose canary failed, nor one in
+which `begin` gave no answer. A program with a policy row against build recordings has none that counts, those made
+before the row included.
+
 **Which process does this.** For Rust, `open` decides, and `run` only looks the decision up and compares the
 command it was really given with the recorded one. If they differ, the unit runs, whatever `open` had decided. In
 `log` too such a unit has not held: it is not counted as checked, starts no later runs, and marks its recording
@@ -303,7 +316,8 @@ it started.
   reason. Three verifies in a row on one host that could not use the cache raise one level-1 escalation. A tracer
   that cannot start, a unit no call decided, a unit whose `run` met a fault before the test started and flake debt
   that cannot be read (R5) each make a verify one of them.
-- **R2 A replay cites** the recording and the event that ran it, for units of programs left out too. The
+- **R2 A replay cites** the recording and the event that ran it, for units of programs left out too; a program left
+  out cites its build recording and the event that built it. The
   dispatcher backs every citation against its registry before the verdict is used, as I9 does today; a recording
   evicted meanwhile backs nothing.
 - **R3 What may be recorded.** Only a unit that passed at its first attempt in a verify that is not a retry, ran
