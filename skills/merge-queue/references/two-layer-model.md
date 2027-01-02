@@ -200,13 +200,22 @@ can hang on an ssh connect) or after it returned (a cross-check or gate re-verif
 | `redrive_abandoned_members()` | merge_lane/worker.py | Re-drives members no train holds through `MemberRedriver`, using the worker's own train callbacks; a member still in custody is refused as `HELD_BY_LIVE_TRAIN` (task 4737) |
 | `AbandonedMemberSweep` | merge_deferred_recovery.py (outside the package) | Finds merge-deferred members with no owner on two consecutive passes, re-drives them through the lane and files one `merge_deferred_abandoned` record per target: an `info` L0 receipt when recovered, a pinning `blocking` L1 when not. Never re-drives a member under a `merge_carrier_hold`; files one non-pinning `blocking` L1 `merge_carrier_hold_overdue` once that hold is older than 24 h (task 15758). Last step of `harness.py::Harness._run_stranded_reconcile_pass` (task 4737; runbook: OPERATIONS.md § "Abandoned merge-deferred members") |
 
-### 7.1 merge_lane/types.py — request/outcome/item/entry types + registries (MQ-refactor task α)
+### 7.1 merge_lane/types.py, pipeline_items.py and host_health.py — the lane's data types + registries (MQ-refactor task α)
 
-The merge-queue data types and the registries that own them live in
-`orchestrator/src/orchestrator/merge_lane/types.py` (task α of
-`plans/merge-queue-modularization-invariants-prd.md`; moved from `merge_types.py` by task 5036).
-Importers use `orchestrator.merge_lane.types`; the façade (`orchestrator/merge_lane/__init__.py`)
-exports the public subset.
+The merge-queue data types live in three modules of `orchestrator/src/orchestrator/merge_lane/`
+(task α of `plans/merge-queue-modularization-invariants-prd.md`; moved from `merge_types.py` by
+task 5036, split by task 8359):
+
+- `types.py` — the request and outcome contract, the registries that own requests, the item
+  lifecycle states and the lane's port value types.
+- `pipeline_items.py` — the item model the pipeline carries from a merge, through its verify, to
+  its landing.
+- `host_health.py` — what the lane knows about each verify host: what its lease is doing, and its
+  bench episode.
+
+Importers name the module that defines the type: `types.py` re-exports neither of the other two,
+and both import from it. The façade (`orchestrator/merge_lane/__init__.py`) exports the public
+subset.
 
 | Symbol | Location | Description |
 |--------|----------|-------------|
