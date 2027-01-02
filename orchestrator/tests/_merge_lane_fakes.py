@@ -99,8 +99,7 @@ from orchestrator.merge_lane.culprit_scan import (
     live_checks,
 )
 from orchestrator.merge_lane.durable_state import LaneDurableState
-from orchestrator.merge_lane.gate_measurement import GateMeasurement, Measured
-from orchestrator.merge_lane.gates import PostMergePyrightResult
+from orchestrator.merge_lane.gate_measurement import GateMeasurement, GateSettler, Measured
 from orchestrator.merge_lane.intake import enqueue_merge_request
 from orchestrator.merge_lane.ports import ClockPort, VerifyPort
 from orchestrator.merge_lane.queue_store import MergeQueueStore, recover_pending_merges
@@ -114,6 +113,7 @@ from orchestrator.merge_lane.types import (
     LaneTimingBudgets,
     MergeOutcome,
     MergeRequest,
+    PostMergePyrightResult,
     RemergeBase,
     RemergeReason,
     SpeculativeItem,
@@ -310,6 +310,27 @@ class ScopedVerifyCall:
     task_files: tuple[str, ...] | None = None
 
 
+@dataclasses.dataclass(frozen=True)
+class EquivalenceCheckCall:
+    """What one ``FakeVerifier.check_post_merge_equivalence`` call was handed."""
+
+    task_id: str | None
+    task_worktree: Path
+    advanced_sha: str
+    main_sha: str
+    merged_tip: str | None
+    allow_worktree_head_fallback: bool
+
+
+@dataclasses.dataclass(frozen=True)
+class PyrightCheckCall:
+    """What one ``FakeVerifier.check_post_merge_pyright`` call was handed."""
+
+    task_id: str | None
+    advanced_sha: str
+    module_configs: tuple[Any, ...]
+
+
 def passes(summary: str = 'fake verify passed') -> VerifyScript:
     return VerifyScript(result=VerifyResult(
         passed=True, test_output='', lint_output='', type_output='', summary=summary,
@@ -414,8 +435,18 @@ class FakeVerifier:
         sequence: Iterable[VerifyScript] = (),
         disk_reason: str | None = None,
         verify_cache: CacheAccess | None = None,
+        post_merge_equivalence: GateMeasurement[list[str]] | None = None,
+        post_merge_pyright: GateMeasurement[PostMergePyrightResult] | None = None,
     ) -> None:
         self.verify_cache = verify_cache
+        self.post_merge_equivalence: GateMeasurement[list[str]] = (
+            Measured([]) if post_merge_equivalence is None else post_merge_equivalence
+        )
+        self.post_merge_pyright: GateMeasurement[PostMergePyrightResult] = (
+            Measured(PostMergePyrightResult()) if post_merge_pyright is None else post_merge_pyright
+        )
+        self.equivalence_calls: list[EquivalenceCheckCall] = []
+        self.pyright_calls: list[PyrightCheckCall] = []
         self.default = passes() if default is None else default
         self.scripts: dict[str | None, VerifyScript] = dict(scripts or {})
         self._ordered = collections.deque(sequence)
@@ -497,16 +528,40 @@ class FakeVerifier:
         return PostMergePyrightResult()
 
     async def check_post_merge_pyright(
-        self, advanced_sha: str, git_ops: Any, config: Any, module_configs: list[Any],
-        **options: Any,
+        self,
+        advanced_sha: str,
+        git_ops: Any,
+        config: Any,
+        module_configs: list[Any],
+        *,
+        task_id: str | None = None,
     ) -> GateMeasurement[PostMergePyrightResult]:
-        return Measured(PostMergePyrightResult())
+        self.pyright_calls.append(PyrightCheckCall(
+            task_id=task_id, advanced_sha=advanced_sha, module_configs=tuple(module_configs),
+        ))
+        return self.post_merge_pyright
 
     async def check_post_merge_equivalence(
-        self, task_worktree: Path, advanced_sha: str, git_ops: Any, main_sha: str,
-        **options: Any,
+        self,
+        task_worktree: Path,
+        advanced_sha: str,
+        git_ops: Any,
+        main_sha: str,
+        *,
+        settler: GateSettler,
+        task_id: str | None = None,
+        merged_tip: str | None = None,
+        allow_worktree_head_fallback: bool = True,
     ) -> GateMeasurement[list[str]]:
-        return Measured([])
+        self.equivalence_calls.append(EquivalenceCheckCall(
+            task_id=task_id,
+            task_worktree=task_worktree,
+            advanced_sha=advanced_sha,
+            main_sha=main_sha,
+            merged_tip=merged_tip,
+            allow_worktree_head_fallback=allow_worktree_head_fallback,
+        ))
+        return self.post_merge_equivalence
 
     async def ensure_disk_space(
         self,
