@@ -17,6 +17,8 @@ from merge_verify_rows import (
     cancelled,
     cascade,
     finalized,
+    heartbeat,
+    lease,
     observed,
     plan_of,
     queued,
@@ -380,3 +382,84 @@ class TestFollowUpVerifies:
 
     def test_with_no_red_batch_there_is_no_row_to_count(self, report):
         assert counted(report([])[self.TITLE]) == ['  no red merge_observation rows yet']
+
+
+class TestWhereVerifyTimeGoes:
+    """A green of 1000 s and a red of 500 s on two hosts, a cascade cancel of 300 s and an adoption cancel of 200 s."""
+
+    BY_ENDING = 'verify seconds by ending'
+    BY_HOST = 'verify seconds by host'
+
+    SCENE = (
+        queued('t3', 'mr-3', at(0)), queued('t4', 'mr-4', at(0)),
+        verified('t1', ['mr-1'], at(30), 1000.0, runner='verify-trial'),
+        verified('t2', ['mr-2'], at(40), 500.0, passed=False, runner='laptop'),
+        cancelled('t3', at(50), 300.0, VerifyCancelCause.CASCADE, host='verify-trial'),
+        cancelled('t4', at(60), 200.0, VerifyCancelCause.TIP_ADOPTED, host='laptop'),
+    )
+    LANDINGS = (finalized('t1', 'mr-1', at(31)), finalized('t4', 'mr-4', at(60)))
+
+    def test_the_seconds_of_each_ending_are_shares_of_one_total_read_against_the_landings(self, report):
+        """2000 s over two landings is 0.28 h each."""
+        out = report([*self.SCENE, *self.LANDINGS])
+
+        assert counted(out[self.BY_ENDING]) == [
+            '  total: 2000.0s, n 4',
+            '  per landing: 0.28 h over 2 landings',
+            '  green: 1000.0s (50.0%), n 1',
+            '  red: 500.0s (25.0%), n 1',
+            '  cascade: 300.0s (15.0%), n 1',
+            '  tip_adopted: 200.0s (10.0%), n 1',
+        ]
+
+    def test_the_passes_a_cascade_threw_away_are_shown_as_a_part_of_green(self, report):
+        out = report([*self.SCENE, cascade('t1', 'mr-1', at(45), running=False, elapsed_secs=1900.0)])
+
+        lines = counted(out[self.BY_ENDING])
+        assert lines[0] == '  total: 2000.0s, n 4'
+        assert lines[2] == '  green: 1000.0s (50.0%), n 1'
+        assert lines[-1] == '  of green, thrown away by a cascade: 1000.0s (50.0%), n 1'
+
+    def test_a_shadow_that_recorded_no_thrown_away_pass_says_zero(self, report):
+        out = report([*self.SCENE, cascade('t3', 'mr-3', at(50), running=True, elapsed_secs=300.0)])
+
+        assert out[self.BY_ENDING][-1] == '  of green, thrown away by a cascade: 0.0s (0.0%), n 0'
+
+    def test_a_window_with_no_landing_prints_no_hours_per_landing(self, report):
+        assert '  per landing: - over 0 landings' in report(self.SCENE)[self.BY_ENDING]
+
+    def test_a_row_with_no_duration_is_counted_apart(self, report):
+        out = report([
+            *self.SCENE, verified('t5', ['mr-5'], at(70), 60.0, duration_ms=None),
+            cancelled('t6', at(70), None, VerifyCancelCause.ABANDONED),
+        ])
+
+        assert counted(out[self.BY_ENDING])[0] == '  total: 2000.0s, n 4'
+        assert counted(out[self.BY_ENDING])[-1] == '  not timed: 2'
+
+    def test_each_host_has_its_share_of_the_same_total_with_its_endings_under_it(self, report):
+        out = report(self.SCENE)
+
+        assert counted(out[self.BY_HOST]) == [
+            '  verify-trial: 1300.0s (65.0%), n 2',
+            '    green: 1000.0s (50.0%), n 1',
+            '    cascade: 300.0s (15.0%), n 1',
+            '  laptop: 700.0s (35.0%), n 2',
+            '    red: 500.0s (25.0%), n 1',
+            '    tip_adopted: 200.0s (10.0%), n 1',
+        ]
+
+    def test_an_adoption_cancel_counts_under_its_recorded_host_else_its_leases_else_apart(self, report):
+        out = report([
+            queued('t1', 'mr-1', at(0)), queued('t2', 'mr-2', at(0)), queued('t3', 'mr-3', at(0)),
+            heartbeat(at(29), [lease('verify-trial', 't1', 'mr-1'), lease('local', 't2', 'mr-2')]),
+            cancelled('t1', at(30), 300.0, VerifyCancelCause.TIP_ADOPTED, host='laptop'),
+            cancelled('t2', at(30), 200.0, VerifyCancelCause.TIP_ADOPTED, host=None),
+            cancelled('t3', at(30), 100.0, VerifyCancelCause.TIP_ADOPTED, host=None),
+        ])
+
+        assert [line for line in counted(out[self.BY_HOST]) if not line.startswith('    ')] == [
+            '  laptop: 300.0s (50.0%), n 1',
+            '  local: 200.0s (33.3%), n 1',
+            '  host not recorded: 100.0s (16.7%), n 1',
+        ]

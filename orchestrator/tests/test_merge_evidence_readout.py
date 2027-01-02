@@ -103,6 +103,8 @@ NO_ROWS_KIND_BY_SECTION = {
     'queued to landed, by day of landing': 'merge_finalized',
     'requests available and taken at dispatch': 'chain_depth_reason merge_verify',
     'follow-up verifies of red batches that took the fallback': 'red merge_observation',
+    'verify seconds by ending': 'timed merge_verify',
+    'verify seconds by host': 'timed merge_verify',
     'verifies that passed over a known red': 'over_known_red merge_verify',
     'known-red releases, by source and by release count': 'merge_main_red_release',
     'leaks by class': 'classified merge_schedule_leak',
@@ -115,6 +117,8 @@ COUNTED_SECTIONS = frozenset({
     'queued to landed, by day of landing',
     'requests available and taken at dispatch',
     'follow-up verifies of red batches that took the fallback',
+    'verify seconds by ending',
+    'verify seconds by host',
 })
 
 #: The lineage shadow's sections (task 13293), after the batch evidence's; each opens with its counting rule.
