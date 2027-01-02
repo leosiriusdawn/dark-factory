@@ -917,6 +917,12 @@ static const char *untraced_reason(const Options *options, const Conf *conf) {
     return conf->not_tracing ? DF_VU_NO_TRACER : NULL;
 }
 
+/* Kills this process when *parent*, which started it, ends, or now when that has ended already. */
+static void end_with(pid_t parent) {
+    prctl(PR_SET_PDEATHSIG, SIGKILL);
+    if (getppid() != parent) _exit(127);
+}
+
 static const int FORWARDED[] = {SIGTERM, SIGINT, SIGHUP, SIGQUIT};
 #define FORWARDED_COUNT (sizeof FORWARDED / sizeof *FORWARDED)
 /* The signal that stopped this client, and where to pass one on: the running test's pid, a later
@@ -1144,8 +1150,7 @@ static int perform_later_run(const Unit *unit, int number, double limit) {
     pid_t child = fork();
     if (child == 0) {
         setpgid(0, 0);
-        prctl(PR_SET_PDEATHSIG, SIGKILL);
-        if (getppid() != client) _exit(127);
+        end_with(client);
         reset_forwarding();
         sigprocmask(SIG_SETMASK, &previous, NULL);
         open_onto("/dev/null", O_RDONLY, STDIN_FILENO);
@@ -1220,6 +1225,10 @@ static void run_again(const FailedAttempt *first) {
 static int run(int argc, char **argv) {
     struct timespec began;
     clock_gettime(CLOCK_MONOTONIC, &began);
+    /* documents.py::STARTER_VARIABLE. A runner stops a client with its whole process group, so only one
+       started in a process session of its own, as the canary's is, has to be told to end with its starter. */
+    const char *starter = getenv(DF_VU_STARTER_VARIABLE);
+    if (starter) end_with((pid_t)strtol(starter, NULL, 10));
     Unit unit = {0};
     const char *why = parse_options(argc, argv, &unit.options);
     fault_argv = unit.options.argv;
@@ -1277,6 +1286,7 @@ static int run(int argc, char **argv) {
     install_forwarding();
     struct timespec wall;
     clock_gettime(CLOCK_MONOTONIC, &wall);
+    pid_t client = getpid();
     pid_t child = fork();
     if (child < 0) {
         reset_forwarding();
@@ -1284,6 +1294,7 @@ static int run(int argc, char **argv) {
         fallback("fork failed");
     }
     if (child == 0) {
+        if (starter) end_with(client);
         reset_forwarding();
         sigprocmask(SIG_SETMASK, &previous, NULL);
         if (strace) {

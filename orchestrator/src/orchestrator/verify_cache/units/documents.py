@@ -58,6 +58,8 @@ SESSION_VARIABLE_PREFIX: Final = 'DF_VERIFY_UNITS'
 CLIENT_VARIABLE: Final = SESSION_VARIABLE_PREFIX
 SESSION_VARIABLE: Final = f'{SESSION_VARIABLE_PREFIX}_SESSION'
 ON_VARIABLE: Final = f'{SESSION_VARIABLE_PREFIX}_ON'
+#: Names, by its pid, the process that started a client which has to end with it: the canary's (canary.py).
+STARTER_VARIABLE: Final = f'{SESSION_VARIABLE_PREFIX}_STARTER'
 #: How long after its command's own limit a session's stop_at comes, for writing the session and for
 #: killing the command.
 STOP_MARGIN_SECONDS: Final = 60.0

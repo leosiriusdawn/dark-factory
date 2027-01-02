@@ -62,6 +62,7 @@ from orchestrator.verify_cache.units.documents import (
     ON_VARIABLE,
     SESSION_VARIABLE,
     SESSION_VARIABLE_PREFIX,
+    STARTER_VARIABLE,
     BuildAnswer,
     CanaryState,
     ClassState,
@@ -169,6 +170,7 @@ def client_defines(shim: Path) -> dict[str, str | int]:
     return {
         'DF_VU_PYTHON': sys.executable, 'DF_VU_ENTRY': str(ENTRY), 'DF_VU_SHIM': str(shim),
         'DF_VU_VARIABLE_PREFIX': SESSION_VARIABLE_PREFIX, 'DF_VU_SESSION_VARIABLE': SESSION_VARIABLE,
+        'DF_VU_STARTER_VARIABLE': STARTER_VARIABLE,
         'DF_VU_JOURNAL': journal.JOURNAL, 'DF_VU_UNITS_DIR': journal.UNITS_DIR, 'DF_VU_CLIENT_DIR': journal.CLIENT_DIR,
         'DF_VU_COMMAND_FILE': journal.COMMAND, 'DF_VU_TRACE_FILE': journal.TRACE,
         'DF_VU_TRACE_LOCK': journal.TRACE_LOCK, 'DF_VU_TRACER_CPU': journal.TRACER_CPU,

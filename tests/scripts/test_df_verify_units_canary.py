@@ -153,6 +153,24 @@ def test_a_tracer_still_writing_when_the_client_is_back_finishes_its_trace(
     assert _processes_naming(directory) == []
 
 
+def test_each_has_a_directory_of_its_own_and_a_client_that_ends_with_it(
+    built: Built, directory: Path, tmp_path: Path,
+) -> None:
+    notes, told = tmp_path / 'notes', tmp_path / 'told'
+    notes.write_text(f'#!/bin/sh\necho "$PWD ${docs.STARTER_VARIABLE}" >> {told}\n')
+    notes.chmod(0o755)
+
+    for _ in range(2):
+        assert canary.run_canary(directory, notes, _seams(built)).state is FAILED
+
+    (first, first_starter), (second, second_starter) = (line.split() for line in told.read_text().splitlines())
+    assert first_starter == second_starter == str(os.getpid())
+    assert first != second
+    for checkout in (first, second):
+        assert Path(checkout).is_relative_to(directory)
+        assert Path(checkout).is_dir(), 'one that was cut off may still write there'
+
+
 def test_a_client_that_cannot_be_started_fails_it(built: Built, directory: Path, tmp_path: Path) -> None:
     missing = tmp_path / 'no-client'
 

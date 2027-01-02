@@ -265,6 +265,29 @@ def test_sigkill_of_the_client_leaves_an_entered_unit_with_no_end(scene: Scene) 
     assert [entered.test_unit for entered in journal.units_without_end(records)] == ['scripts/sleeps.sh']
 
 
+#: Starts the client in its arguments as the canary does, naming itself in the variable given first.
+_STARTS_A_CLIENT = '''
+import os, subprocess, sys
+subprocess.run(sys.argv[2:], env={**os.environ, sys.argv[1]: str(os.getpid())}, start_new_session=True)
+'''
+
+
+def test_a_client_that_was_named_its_starter_ends_with_it_and_so_does_its_unit(scene: Scene) -> None:
+    session = scene.session()
+    unit = run_arguments('scripts/sleeps.sh', 'sh', '-c', 'echo ready; exec sleep 600')
+    starter = subprocess.Popen(
+        [sys.executable, '-c', _STARTS_A_CLIENT, docs.STARTER_VARIABLE, str(scene.built.client), *unit],
+        cwd=scene.checkout, env=scene.env(session), stdout=subprocess.PIPE, text=True,
+    )
+    try:
+        _await_ready(starter)
+        starter.kill()
+        starter.communicate(timeout=WAIT_SECONDS)  # which ends once the client, its unit and the tracer have
+    finally:
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(entered_of(session, 'scripts/sleeps.sh').pid, signal.SIGKILL)
+
+
 NEVER_TRACE_POLICY = """schema = "df.verify-policy/1"
 
 [[never_trace]]

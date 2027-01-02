@@ -37,7 +37,7 @@ SESSION_FILE: Final = 'session.json'
 JOURNAL: Final = 'journal.jsonl'
 UNITS_DIR: Final = 'units'
 CLIENT_DIR: Final = 'client'
-#: Where a session's canary runs, and everything it makes.
+#: Where a session's canaries run, each in a directory of its own that holds everything it makes.
 CANARY_DIR: Final = 'canary'
 COLLECTOR_LOCK: Final = 'collector.lock'
 COLLECTOR_STOP: Final = 'collector.stop'

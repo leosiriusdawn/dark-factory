@@ -11,15 +11,15 @@ decides, collects and reports is the code a verify runs, called in this process.
 the later-run calls it makes are processes, since starting a Python per call is most of a canary's
 cost on a loaded host.
 
-Everything it makes lies under the directory it is given, no registry is involved, and nothing is
-pinned, filed or counted. It raises for nothing: a canary that could not finish has failed.
+Everything it makes lies in a new directory under the one it is given, no registry is involved, and
+nothing is pinned, filed or counted. It raises for nothing: a canary that could not finish has failed.
 """
 from __future__ import annotations
 
 import os
-import shutil
 import signal
 import subprocess
+import tempfile
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -37,6 +37,7 @@ from orchestrator.verify_cache.units.documents import (
     POLICY_SCHEMA,
     SESSION_VARIABLE,
     SESSION_VARIABLE_PREFIX,
+    STARTER_VARIABLE,
     CanaryState,
     Citation,
     CitedRun,
@@ -86,11 +87,13 @@ class _Failed(Exception):
 
 
 def run_canary(directory: Path, client: Path, seams: Seams) -> CanaryRun:
-    """Runs the canary in *directory*, in place of what an earlier one left there, with the built
-    *client*. Everything it starts has ended when it returns."""
+    """Runs the canary with the built *client* in a new directory under *directory*, where what an earlier
+    one that was cut off left cannot meet it. Everything it starts has ended when it returns. When this
+    process is killed first, the client and its unit are killed with it, and what they started ends by
+    itself."""
     try:
-        shutil.rmtree(directory, ignore_errors=True)
-        _Canary(directory, client, seams).run()
+        directory.mkdir(parents=True, exist_ok=True)
+        _Canary(Path(tempfile.mkdtemp(dir=directory)), client, seams).run()
     except _Failed as failed:
         return CanaryRun(CanaryState.FAILED, str(failed))
     except Exception as exc:
@@ -116,7 +119,7 @@ class _Canary:
         self._check_visible(recorded)
 
     def _make_checkout(self) -> None:
-        (self.directory / 'tmp').mkdir(parents=True)
+        (self.directory / 'tmp').mkdir()
         self._checkout.mkdir()
         self._write('policy.toml', f'schema = "{POLICY_SCHEMA}"\n')
         self._write(_UNIT, _SCRIPT)
@@ -198,7 +201,8 @@ class _Canary:
         env = {name: value for name, value in os.environ.items() if not name.startswith(SESSION_VARIABLE_PREFIX)}
         client = subprocess.Popen(
             [str(self.client), *arguments], cwd=self._checkout, start_new_session=True,
-            env={**env, 'TMPDIR': str(self.directory / 'tmp'), SESSION_VARIABLE: str(session_dir)},
+            env={**env, 'TMPDIR': str(self.directory / 'tmp'), SESSION_VARIABLE: str(session_dir),
+                 STARTER_VARIABLE: str(os.getpid())},
             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
         )
         try:
