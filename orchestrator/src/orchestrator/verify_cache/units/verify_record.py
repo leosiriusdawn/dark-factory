@@ -44,6 +44,9 @@ from orchestrator.verify_cache.units.documents import (
 )
 from orchestrator.verify_evidence import Leg
 
+#: The role of an offline recording's sessions and record (A8.5), which no verify of this cache has.
+RECORDING_ROLE: Final[VerifyRole] = 'background'
+
 
 class OffReason(StrEnum):
     """Why a leg command was handed no session."""

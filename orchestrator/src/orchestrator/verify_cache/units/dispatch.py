@@ -9,6 +9,8 @@ dispatcher knows: the kill switch, the store's pins, class records and recording
 ledger. It writes the recordings once, into a verify directory under the sessions root, and leaving
 the verify removes that directory.
 
+prepare_recording does the same for an offline recording (A8.5): one class, always on, that is observed.
+
 VerifySessions.session then gives each test or lint command a session of its own: a private
 directory beside that one recordings file, holding its session.json, and the three variables that
 hand it over. Only the allowed classes are in the session, each in its registry state, and those
@@ -89,6 +91,7 @@ from orchestrator.verify_cache.units.pins import PinSubject
 from orchestrator.verify_cache.units.state import HostRecord
 from orchestrator.verify_cache.units.store import TestUnitStore
 from orchestrator.verify_cache.units.verify_record import (
+    RECORDING_ROLE,
     CacheUse,
     LegSession,
     NoVerdict,
@@ -321,6 +324,22 @@ def _dispose(session_dir: Path, seams: collector.Seams) -> None:
 
 
 @dataclass(frozen=True)
+class _Asked:
+    """What a run that wants sessions asks of them: a verify, or an offline recording. Its *classes* are
+    those it allows, *unobserved* those of them whose units run without the tracer; with *all_on* each is
+    on whatever the registry says."""
+
+    role: VerifyRole
+    worktree: Path
+    classes: frozenset[TestUnitClass]
+    spot_check_share: float
+    unobserved: frozenset[TestUnitClass] = frozenset()
+    all_on: bool = False
+    retry: bool = False
+    dispatch_reason: str | None = None
+
+
+@dataclass(frozen=True)
 class _Prepared:
     """A verify handed sessions: its directory, the client, and the session every command's own
     session is made from, by its retry flag, spot-check seed and stop_at."""
@@ -491,23 +510,40 @@ class TestUnitsAccess:
         retry: bool, environ: Mapping[str, str] = os.environ,
     ) -> AsyncIterator[VerifySessions]:
         """One verify's sessions, under *config* as it is now; leaving removes the verify's directory."""
-        state = await self._prepare(
-            config, role=role, worktree=worktree, dispatch_reason=dispatch_reason, retry=retry, environ=environ,
+        classes = config.allowed_test_unit_classes()
+        asked = _Asked(
+            role, worktree, classes, config.units_spot_check_share,
+            unobserved=classes.intersection(config.units_offline_recording), retry=retry, dispatch_reason=dispatch_reason,
         )
+        async with self._sessions(asked, environ) as sessions:
+            yield sessions
+
+    @asynccontextmanager
+    async def prepare_recording(
+        self, config: VerifyCacheConfig, *, unit_class: TestUnitClass, worktree: Path,
+        environ: Mapping[str, str] = os.environ,
+    ) -> AsyncIterator[VerifySessions]:
+        """The sessions of an offline recording of *unit_class* in *worktree* (A8.5), if *config* allows the
+        class: it alone is in them, observed, and on, so a unit whose recording holds replays at once and only
+        the rest are traced. None is drawn for a spot check, which a verify's are."""
+        classes = config.allowed_test_unit_classes() & {unit_class}
+        asked = _Asked(RECORDING_ROLE, worktree, classes, spot_check_share=0.0, all_on=True)
+        async with self._sessions(asked, environ) as sessions:
+            yield sessions
+
+    @asynccontextmanager
+    async def _sessions(self, asked: _Asked, environ: Mapping[str, str]) -> AsyncIterator[VerifySessions]:
+        state = await self._prepare(asked, environ)
         try:
-            yield VerifySessions(self.deployed, state, role, self.host())
+            yield VerifySessions(self.deployed, state, asked.role, self.host())
         finally:
             if isinstance(state, _Prepared):
                 await asyncio.to_thread(shutil.rmtree, state.directory, ignore_errors=True)
 
-    async def _prepare(
-        self, config: VerifyCacheConfig, *, role: VerifyRole, worktree: Path, dispatch_reason: str | None,
-        retry: bool, environ: Mapping[str, str],
-    ) -> Off | _Prepared:
+    async def _prepare(self, asked: _Asked, environ: Mapping[str, str]) -> Off | _Prepared:
         if forced_off(environ):
             return Off(OffReason.FORCED_OFF)
-        allowed = config.allowed_test_unit_classes()
-        if not allowed:
+        if not asked.classes:
             return Off(OffReason.NO_CLASS_ALLOWED)
         try:
             policy = await self.registry.policy_state()
@@ -519,9 +555,7 @@ class TestUnitsAccess:
         if isinstance(client, NoClient):
             return _logged(Off(OffReason.NO_CLIENT, client.reason))
         try:
-            return await self._read(
-                config, allowed, client, role=role, worktree=worktree, dispatch_reason=dispatch_reason, retry=retry,
-            )
+            return await self._read(asked, client)
         except Exception as exc:
             return _logged(Off(OffReason.NOT_PREPARED, _said(exc)))
 
@@ -535,31 +569,31 @@ class TestUnitsAccess:
                 memo.path = built
             return memo.path
 
-    async def _read(
-        self, config: VerifyCacheConfig, allowed: frozenset[TestUnitClass], client: Path, *, role: VerifyRole,
-        worktree: Path, dispatch_reason: str | None, retry: bool,
-    ) -> _Prepared:
+    async def _read(self, asked: _Asked, client: Path) -> _Prepared:
         recordings = await self.store.snapshot()
         pins = await self.store.pins()
         records = await self.store.class_records()
         host = await self.store.host_record(self.host())
         flake_debt = await asyncio.to_thread(self._debt_of, recordings)
-        warm_base = dispatch_reason == RunnerReason.DRIFT_CHECK or await asyncio.to_thread(self.persistent_lane, worktree)
+        warm_base = (
+            asked.dispatch_reason == RunnerReason.DRIFT_CHECK
+            or await asyncio.to_thread(self.persistent_lane, asked.worktree))
         directory = await asyncio.to_thread(_write_recordings, self.sessions_root, recordings)
         template = Session(
-            role=role, retry=retry, warm_base=warm_base,
+            role=asked.role, retry=asked.retry, warm_base=warm_base,
             classes=MappingProxyType({
-                member: records[member].state if member in records else ClassState.LOG
-                for member in TestUnitClass if member in allowed
+                member: ClassState.ON if asked.all_on
+                else records[member].state if member in records else ClassState.LOG
+                for member in TestUnitClass if member in asked.classes
             }),
             pinned_units=frozenset(pin.subject for pin in pins if pin.subject_kind is PinSubject.TEST_UNIT),
             pinned_programs=frozenset(pin.subject for pin in pins if pin.subject_kind is PinSubject.PROGRAM),
             flake_debt=flake_debt,
-            spot_check=SpotCheck(config.units_spot_check_share, ''),
+            spot_check=SpotCheck(asked.spot_check_share, ''),
             canary=CanaryState.DUE if state.canary_due(host, self.clock()) else CanaryState.NOT_DUE,
             stop_at=self.clock(),
             recordings=str(directory / _RECORDINGS),
-            unobserved_classes=allowed.intersection(config.units_offline_recording),
+            unobserved_classes=asked.unobserved,
         )
         return _Prepared(directory, client, template, self.clock, self.collector_seams)
 
