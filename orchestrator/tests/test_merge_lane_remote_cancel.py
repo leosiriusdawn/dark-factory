@@ -28,6 +28,7 @@ import pytest
 from _gate_fixtures import gated_remote_runner
 from _git_fixtures import seed_repo
 from _merge_lane_fakes import (
+    FakeClock,
     FakeVerifier,
     LaneRun,
     VerifyScript,
@@ -47,7 +48,7 @@ from _verify_result_doubles import real_verify_result
 from orchestrator.config import GitConfig, MergeDeepConfig, OrchestratorConfig, VerifyHostPolicy
 from orchestrator.event_store import EventStore, EventType
 from orchestrator.git_ops import GitOps
-from orchestrator.merge_lane import MergeLane
+from orchestrator.merge_lane import ClockPort, MergeLane
 from orchestrator.merge_lane.types import MergeOutcome, MergeRequest
 from orchestrator.verify_runner import result_to_json
 
@@ -117,6 +118,22 @@ class _Laptop:
             lambda: not self.runner.dispatch_in_flight,
             label="the laptop's cancel-verify reply awaiting the killed dispatch's unwind",
         )
+
+
+class _SceneTimedClock(FakeClock):
+    """A healthy verify's clock whose ``now()`` moves only when the scene moves ``wall``.
+
+    ``FakeClock.sleep`` moves ``now()`` too, so on a started lane a verify's
+    duration would be however many of the lane's periodic sleeps happened to
+    start inside it: none, in a fast enough run.
+    """
+
+    def __init__(self) -> None:
+        super().__init__(content_mtime=1.0, content_tick=1.0)
+        self.wall = self.time
+
+    def now(self) -> float:
+        return self.wall
 
 
 @dataclass(frozen=True)
@@ -191,6 +208,7 @@ def git_config() -> GitConfig:
 def _scene(
     git_repo: Path, git_config: GitConfig, *,
     policy: VerifyHostPolicy, laptop: _Laptop, verifier: FakeVerifier | None = None,
+    clock: ClockPort | None = None,
 ) -> _Scene:
     """A lane over *git_repo* whose only remote is *laptop*.
 
@@ -207,7 +225,7 @@ def _scene(
     queue: asyncio.Queue[Any] = asyncio.Queue()
     verifier = FakeVerifier() if verifier is None else verifier
     lane = make_lane(
-        git_ops, queue, verifier=verifier, event_store=store,
+        git_ops, queue, verifier=verifier, clock=clock, event_store=store,
         speculation_depth=3, remote_runners=[laptop.runner],
     )
     return _Scene(git_repo, git_ops, config, laptop, verifier, store, queue, lane)
@@ -283,9 +301,11 @@ class TestAnAdoptedRemoteVerify:
         self, git_repo: Path, git_config: GitConfig,
     ) -> None:
         head_entered, head_release = asyncio.Event(), asyncio.Event()
+        clock = _SceneTimedClock()
         s = _scene(
             git_repo, git_config, policy='prefer_local', laptop=_Laptop(git_repo, first_verify='passes'),
             verifier=FakeVerifier(scripts={'rc-head': hangs_until(head_release, entered=head_entered)}),
+            clock=clock,
         )
 
         async with running_lane(s.lane) as run:
@@ -303,8 +323,7 @@ class TestAnAdoptedRemoteVerify:
         assert [row['runner'] for row in s.rows(EventType.merge_verify, 'rc-warm-up')] == ['local']
         [cancelled] = s.rows(EventType.merge_verify_cancelled, 'rc-head')
         assert (cancelled['cause'], cancelled['host']) == ('tip_adopted', 'local')
-        assert type(cancelled['fraction']) is float
-        assert cancelled['fraction'] > 0
+        assert (cancelled['elapsed_ms'], cancelled['fraction']) == (10_000, 0.25)
 
 
 @pytest.mark.asyncio
