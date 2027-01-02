@@ -245,12 +245,13 @@ program excepted, is always built. Absence in such a directory (every program pr
 is asked at `begin`, and again at `open` for the programs left out; if it no longer holds, that is a *shared
 path* divergence too, and the session is void.
 
-**What `begin` leaves out** it hands on to `open` and the report through the session directory. A program stays left
-out unless `open` is told that it was built, or every unit of it was started, one whose `run` met a fault and ran the
-test without the cache (R1) among them. `open` and the report go by this same rule. So when `open` failed or was never called after programs were left out, the report still names every test
-nobody ran, and a project that fell back to building and running everything has nothing to report, nor has the
-`open` of its next pass. An absence that `open` found gone counts only for the units not started since: a project
-may open its passes before it runs any unit, and a unit that then runs has a result of its own.
+**What `begin` leaves out** it hands on to `open` and the report through the session directory. A program stays left out
+unless `open` is told that it was built, or every unit of it was started, one whose `run` met a fault and ran the test
+without the cache (R1) among them. `open` and the report go by this same rule. So when `open` failed or was never called
+after programs were left out, the report still names every test nobody ran, and a project that fell back to building and
+running everything has nothing to report, nor has the `open` of its next pass. An absence that `open` found gone counts
+only for the units not started since: a project may open its passes before it runs any unit, and a unit that then runs
+has a result of its own.
 
 **Comparing builds.** `open` compares what came out of a build, the content and the set of tests, with every build
 recording that held when `begin` asked. It goes by what held then, because a build can change an input of its own,
