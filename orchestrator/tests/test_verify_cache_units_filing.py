@@ -299,7 +299,9 @@ class TestAFilingThatFails:
         assert (await dispatcher.tasks())[_UNIT] is not None
 
 
-class TestAStalledHost:
+class TestTheHeldLoopClock:
+    """Guards this module's loop_clock_held mark: on a running clock the pass files nothing, and the next tries again."""
+
     async def test_a_stall_past_every_deadline_of_a_pass_costs_none_of_its_calls_an_answer(
         self, dispatcher: _Dispatcher, tasks: FakeTaskServer, monkeypatch: pytest.MonkeyPatch,
     ):
