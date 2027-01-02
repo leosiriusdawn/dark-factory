@@ -41,9 +41,16 @@ from _merge_lane_fakes import lane_scene_config, make_lane
 from _orch_helpers import wait_responsive
 from _parked_task_store import ParkedScheduler, abandoned_records, single_request, submit_single
 from _scene_git import commit, git, gitops_task_branch
+from escalation.models import Escalation
 from escalation.queue import EscalationQueue
 
-from orchestrator.carrier_landing import CarrierLandingCloser, CarrierSettled
+from orchestrator.carrier_landing import (
+    ALARM_AFTER,
+    RETRIED_REASONS,
+    UNCLOSED_REASONS,
+    CarrierLandingCloser,
+    CarrierSettled,
+)
 from orchestrator.config import (
     DeliveredChecksConfig,
     OrchestratorConfig,
@@ -215,9 +222,12 @@ class _Closing:
 
     def unclosed(self, tid: str) -> list[tuple[int, str]]:
         """``(level, severity)`` of each pending record saying the closer left *tid* as it was."""
-        return [(esc.level, esc.severity) for esc in self._pending(tid, 'merge_deferred_abandoned')]
+        return [(esc.level, esc.severity) for esc in self.unclosed_records(tid)]
 
-    def _pending(self, tid: str, category: str) -> list[Any]:
+    def unclosed_records(self, tid: str) -> list[Escalation]:
+        return self._pending(tid, 'merge_deferred_abandoned')
+
+    def _pending(self, tid: str, category: str) -> list[Escalation]:
         return [esc for esc in self.queue.get_by_task(tid, status='pending') if esc.category == category]
 
 
@@ -732,6 +742,146 @@ class TestSettledLandingsAreNotRetried:
 
         assert result is CarrierSettled.STALE_EVIDENCE
         assert closing.journal().all() == ()
+
+
+class TestOverdueRecord:
+    """An outage that outlasts ALARM_AFTER files one info L1, which the closer closes itself."""
+
+    async def _noted_in_an_outage(
+        self, closing: _Closing, outage: Outage = STORE_UNREADABLE,
+    ) -> tuple[Scenario, CarrierLandingCloser]:
+        """A parked carrier whose landing *outage* stopped from settling just now."""
+        sc = await _parked_scene(closing, outage.scene)
+        outage.begin(closing, sc)
+        closer = closing.closer(_scene_git_ops(sc))
+        closer.note_unawaited_landing(outage.landing(sc))
+        assert [result for _, result in await closing.schedule.run_all()] == [outage.outcome]
+        return sc, closer
+
+    async def _overdue(
+        self, closing: _Closing, closer: CarrierLandingCloser,
+    ) -> Escalation:
+        """The record of the first failing pass once ALARM_AFTER has gone by."""
+        closing.clock.advance(ALARM_AFTER)
+        await closer.retry_unsettled()
+        [record] = closing.unclosed_records(TASK_ID)
+        return record
+
+    def _assert_closed_by_the_closer(self, closing: _Closing, record: Escalation) -> None:
+        # An action left unnamed reads as 'resume', and the harness would re-pend the task.
+        closed = closing.queue.get(record.id)
+        assert closed is not None
+        assert (closed.status, closed.resolution_action) == ('resolved', 'close_only')
+
+    @EVERY_OUTAGE
+    async def test_only_a_landing_unsettled_for_the_stated_time_files_a_record(
+        self, closing: _Closing, outage: Outage,
+    ) -> None:
+        _, closer = await self._noted_in_an_outage(closing, outage)
+        closing.clock.advance(ALARM_AFTER - timedelta(seconds=1))
+        await closer.retry_unsettled()
+        assert closing.queue.get_by_task(TASK_ID, status='pending') == []
+
+        closing.clock.advance(timedelta(seconds=1))
+        await closer.retry_unsettled()
+
+        [record] = closing.queue.get_by_task(TASK_ID, status='pending')
+        assert (record.level, record.severity, record.category) == (1, 'info', 'merge_deferred_abandoned')
+        assert RETRIED_REASONS[outage.outcome] in record.detail
+
+    async def test_further_failing_passes_file_no_second_record(self, closing: _Closing) -> None:
+        _, closer = await self._noted_in_an_outage(closing)
+        record = await self._overdue(closing, closer)
+
+        await closer.retry_unsettled()
+        assert [esc.id for esc in closing.unclosed_records(TASK_ID)] == [record.id]
+
+        closing.queue.resolve(
+            record.id, 'known outage', dismiss=True, resolved_by='operator',
+            resolution_action='close_only',
+        )
+        await closer.retry_unsettled()
+        assert closing.unclosed_records(TASK_ID) == []
+
+    async def test_the_wait_counts_across_a_restart(self, closing: _Closing) -> None:
+        sc, _ = await self._noted_in_an_outage(closing)
+        closing.clock.advance(ALARM_AFTER)
+
+        for _ in range(2):
+            closing.closer(_scene_git_ops(sc)).resume_unsettled()
+            await closing.schedule.run_all()
+
+        assert closing.unclosed(TASK_ID) == [(1, 'info')]
+
+    async def test_the_record_closes_once_the_carrier_is_marked_done(self, closing: _Closing) -> None:
+        sc, closer = await self._noted_in_an_outage(closing)
+        record = await self._overdue(closing, closer)
+
+        STORE_UNREADABLE.end(closing, sc)
+        await closer.retry_unsettled()
+
+        _assert_closed(closing, ('merged', sc.landed_sha))
+        self._assert_closed_by_the_closer(closing, record)
+
+    async def test_the_record_closes_once_an_operator_stamped_the_task_done(
+        self, closing: _Closing,
+    ) -> None:
+        sc, closer = await self._noted_in_an_outage(closing, STORE_REFUSES)
+        record = await self._overdue(closing, closer)
+
+        await closing.sched.set_task_status(TASK_ID, 'done')
+        STORE_REFUSES.end(closing, sc)
+        await closer.retry_unsettled()
+
+        assert closing.sched.statuses[TASK_ID] == ['merge-deferred', 'done']
+        assert TASK_ID not in closing.sched.provenance
+        assert closing.queue.get_by_task(TASK_ID, status='pending') == []
+        self._assert_closed_by_the_closer(closing, record)
+        assert closing.journal().all() == ()
+
+    @pytest.mark.parametrize(
+        ('scene', 'final'),
+        [
+            (UNLANDED_BRANCH_SCENE, CarrierSettled.LANDING_REFUTED),
+            (REBASED_LANDING_SCENE, CarrierSettled.CHECKS_WITHHELD),
+        ],
+        ids=lambda value: value.value if isinstance(value, CarrierSettled) else '',
+    )
+    async def test_a_final_outcome_replaces_the_record_with_its_own(
+        self, closing: _Closing, scene: GitScene[LandingFacts], final: CarrierSettled,
+    ) -> None:
+        sc = landing_scene(closing.tmp_path / 'repo', scene)
+        await closing.park(TASK_ID, {**sc.metadata, 'delivered_checks': [NEVER_ON_MAIN_CHECK]})
+        closing.sched.unreadable_status.add(TASK_ID)
+        closer = closing.closer(
+            _scene_git_ops(sc), project_root=sc.repo.root,
+            delivered_checks=DeliveredChecksConfig(check_timeout_secs=30.0),
+        )
+        await closer.settle(already_on_main())
+        overdue = await self._overdue(closing, closer)
+
+        closing.sched.unreadable_status.clear()
+        await closer.retry_unsettled()
+
+        self._assert_closed_by_the_closer(closing, overdue)
+        [record] = closing.queue.get_by_task(TASK_ID, status='pending')
+        assert record.category == 'merge_deferred_abandoned'
+        assert UNCLOSED_REASONS[final] in record.detail
+
+    async def test_another_roles_record_of_the_category_stays_open(self, closing: _Closing) -> None:
+        sc, closer = await self._noted_in_an_outage(closing)
+        record = await self._overdue(closing, closer)
+        sweeps = Escalation(
+            id=closing.queue.make_id(TASK_ID), task_id=TASK_ID, agent_role='harness-sweep',
+            severity='info', category='merge_deferred_abandoned', summary='the sweep found it', level=1,
+        )
+        closing.queue.submit(sweeps)
+
+        STORE_UNREADABLE.end(closing, sc)
+        await closer.retry_unsettled()
+
+        self._assert_closed_by_the_closer(closing, record)
+        assert [esc.id for esc in closing.unclosed_records(TASK_ID)] == [sweeps.id]
 
 
 async def test_a_noted_landing_schedules_one_settle_labelled_with_the_task(
