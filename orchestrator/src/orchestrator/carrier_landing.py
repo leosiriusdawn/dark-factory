@@ -7,6 +7,12 @@ tells :class:`CarrierLandingCloser` about each such landing through its
 ``UnawaitedLandingSink`` port (``merge_lane/intake_buffers.py::_tell_unawaited_landing``),
 and the closer writes the done the waiting workflow would have written.
 
+Each landing is kept in a durable journal
+(``unsettled_landings.py::UnsettledLandings``) until it settles. A landing
+whose task row could not be read, whose evidence git could not give or whose
+done-write was refused stays there, and is settled again every
+:data:`RETRY_INTERVAL_SECS` and at the next process's start (task 15904).
+
 The closer acts only on a task that is merge-deferred and that no workflow
 holds (``Scheduler.is_workflow_held``). That keeps it apart from three other
 done-writers: a workflow, which owns its own outcome; a train's callbacks; and
@@ -19,10 +25,11 @@ sweep (``merge_deferred_recovery.py``) no longer lists it.
 
 from __future__ import annotations
 
+import asyncio
 import enum
 import logging
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol
 
@@ -43,6 +50,7 @@ from orchestrator.merge_lane.landing_evidence import (
 )
 from orchestrator.recovered_merge_owner import ScheduleCoro
 from orchestrator.scheduler import StaleEvidenceRejection
+from orchestrator.unsettled_landings import UnsettledLandings
 
 if TYPE_CHECKING:
     from escalation.queue import EscalationQueue
@@ -53,13 +61,19 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 __all__ = [
-    'AGENT_ROLE', 'GATE_SOURCE', 'UNATTRIBUTED_CATEGORY', 'UNCLOSED_REASONS',
+    'AGENT_ROLE', 'GATE_SOURCE', 'RETRIED_REASONS', 'RETRY_INTERVAL_SECS',
+    'UNATTRIBUTED_CATEGORY', 'UNCLOSED_REASONS',
     'CarrierLandingCloser', 'CarrierSettled', 'CarrierTasks',
 ]
 
 AGENT_ROLE = 'harness-carrier-landing'
 GATE_SOURCE = 'carrier-landing'
 UNATTRIBUTED_CATEGORY = 'provenance_unattributed'
+
+#: How often a journaled landing is settled again. At most ten tries an hour: each
+#: try git cannot answer counts towards recovery_emission.landing_git_error_rate_per_hour
+#: (default 10), so one landing whose branch is gone never raises the detector-storm L1 alone.
+RETRY_INTERVAL_SECS: float = 450.0
 
 
 class CarrierSettled(enum.StrEnum):
@@ -111,12 +125,14 @@ class CarrierLandingCloser:
       ``kind='found_on_main'``. An unattributable one files a
       ``provenance_unattributed`` escalation, and the task stays parked.
 
-    After a done-write the task's landed-outbox row is consumed. Any other
-    outcome on a task the closer could not rule out as parked
-    (:data:`UNCLOSED_REASONS`) files one ``info`` L1, so a landed carrier the
-    closer left ``merge-deferred`` is not silent. An info record never pins,
-    so the abandoned-member sweep can still recover an unheld carrier. The
-    delivered-checks gate is armed while *delivered_checks* is given,
+    After a done-write the task's landed-outbox row is consumed. An outcome in
+    :data:`RETRIED_REASONS` keeps the landing in *unsettled* for the next
+    :meth:`retry_unsettled` pass; every other outcome is final and removes it.
+    A final outcome in :data:`UNCLOSED_REASONS` files one ``info`` L1, so a
+    landed carrier the closer left ``merge-deferred`` is not silent. An info
+    record never pins, so the abandoned-member sweep can still recover an
+    unheld carrier. One landing is settled at a time, so a fresh note and a
+    retry pass never both write the same done. The delivered-checks gate is armed while *delivered_checks* is given,
     *project_root* is given and ``delivered_checks.enabled`` is true, the
     rule ``merge_lane/worker.py::reconcile_landed_row`` uses. Both
     ``enabled`` and ``check_timeout_secs`` are read at settle time from the
@@ -128,48 +144,72 @@ class CarrierLandingCloser:
     escalations: EscalationQueue | None
     provenance_conflict_sink: StaleEvidenceRecorder | None
     schedule: ScheduleCoro
+    unsettled: UnsettledLandings
     consume_landed_row: Callable[[str], None] = MergeProvenance.consume
     project_root: str | Path | None = None
     delivered_checks: DeliveredChecksConfig | None = None
     recovery_emission: RecoveryEmissionConfig | None = None
     """The live sub-model whose git_error storm thresholds the landing detector reads."""
+    _settling: asyncio.Lock = field(default_factory=asyncio.Lock, init=False, repr=False, compare=False)
 
     def note_unawaited_landing(self, landing: UnawaitedLanding) -> None:
-        """Schedule :meth:`settle` for *landing*. Called from a done-callback, so it never raises."""
+        """Journal *landing* and schedule :meth:`settle` for it. Called from a done-callback, so it never raises."""
         settling = self.settle(landing)
         try:
+            self.unsettled.note(landing)
             self.schedule(settling, label=f'carrier-landing task {landing.task_id}')
         except Exception:
             settling.close()
             logger.warning(
-                'Task %s: could not schedule settling the landing of merge request %s',
-                landing.task_id, landing.request_id, exc_info=True,
+                'Task %s: could not schedule settling the landing of merge request %s; '
+                'a later pass retries it', landing.task_id, landing.request_id, exc_info=True,
             )
 
+    def resume_unsettled(self) -> None:
+        """Schedule one :meth:`retry_unsettled` pass when an earlier process left a landing unsettled."""
+        if self.unsettled.all():
+            self.schedule(self.retry_unsettled(), label='carrier-landing resume')
+
+    async def retry_unsettled(self) -> None:
+        """Settle every journaled landing once more."""
+        for entry in self.unsettled.all():
+            await self.settle(entry.landing)
+
     async def settle(self, landing: UnawaitedLanding) -> CarrierSettled:
-        tid = landing.task_id
-        try:
-            settled = await self._settle(landing)
-        except StaleEvidenceRejection as exc:
-            self._record_stale(exc)
-            settled = CarrierSettled.STALE_EVIDENCE
-        except Exception:
-            logger.warning(
-                'Task %s: settling the %s landing of merge request %s raised; '
-                'the task row is as it was', tid, landing.kind.value, landing.request_id,
-                exc_info=True,
-            )
-            settled = CarrierSettled.WRITE_REFUSED
-        if settled is CarrierSettled.MARKED_DONE:
-            self._consume(tid)
-        elif settled in UNCLOSED_REASONS:
-            self._file_unclosed(landing, settled)
+        async with self._settling:
+            self.unsettled.note(landing)
+            settled = await self._attempt(landing)
+            self._dispose(landing, settled)
         level = logging.INFO if settled in _QUIET else logging.WARNING
         logger.log(
             level, 'Task %s: %s landing of merge request %s settled: %s',
-            tid, landing.kind.value, landing.request_id, settled.value,
+            landing.task_id, landing.kind.value, landing.request_id, settled.value,
         )
         return settled
+
+    async def _attempt(self, landing: UnawaitedLanding) -> CarrierSettled:
+        try:
+            return await self._settle(landing)
+        except StaleEvidenceRejection as exc:
+            self._record_stale(exc)
+            return CarrierSettled.STALE_EVIDENCE
+        except Exception:
+            logger.warning(
+                'Task %s: settling the %s landing of merge request %s raised; '
+                'the task row is as it was', landing.task_id, landing.kind.value,
+                landing.request_id, exc_info=True,
+            )
+            return CarrierSettled.WRITE_REFUSED
+
+    def _dispose(self, landing: UnawaitedLanding, settled: CarrierSettled) -> None:
+        """Act on one attempt's outcome. A final one leaves the journal last, so a crash before that repeats it."""
+        if settled in RETRIED_REASONS:
+            return
+        if settled is CarrierSettled.MARKED_DONE:
+            self._consume(landing.task_id)
+        elif settled in UNCLOSED_REASONS:
+            self._file_unclosed(landing, settled)
+        self.unsettled.settled(landing)
 
     async def _settle(self, landing: UnawaitedLanding) -> CarrierSettled:
         tid = landing.task_id
@@ -336,11 +376,16 @@ _QUIET: frozenset[CarrierSettled] = frozenset({
     CarrierSettled.MARKED_DONE, CarrierSettled.NOT_PARKED, CarrierSettled.WORKFLOW_HELD,
 })
 
-#: Why each outcome left a possibly parked carrier as it was; each files an info L1.
-#: UNATTRIBUTED and STALE_EVIDENCE are absent: each already has its own record.
-UNCLOSED_REASONS: dict[CarrierSettled, str] = {
+#: Why each outcome says nothing final about the landing, which stays journaled and is retried.
+RETRIED_REASONS: dict[CarrierSettled, str] = {
     CarrierSettled.STATUS_UNREADABLE: 'its status could not be read, so whether it is parked is unknown',
     CarrierSettled.EVIDENCE_UNREADABLE: 'git could not answer the landing-evidence question (git_error)',
+    CarrierSettled.WRITE_REFUSED: 'the done-write, or a read it needed, raised',
+}
+
+#: Why each final outcome left a parked carrier as it was; each files an info L1.
+#: UNATTRIBUTED and STALE_EVIDENCE are absent: each already has its own record.
+UNCLOSED_REASONS: dict[CarrierSettled, str] = {
     CarrierSettled.LANDING_REFUTED: (
         "the patch-id detector found none of the branch's work on main "
         '(not_landed, no_op_landing or degenerate_branch)'
@@ -349,7 +394,6 @@ UNCLOSED_REASONS: dict[CarrierSettled, str] = {
         "its declared metadata.delivered_checks do not hold on main, so the done-write "
         'was withheld'
     ),
-    CarrierSettled.WRITE_REFUSED: 'the done-write, or a read it needed, raised',
 }
 
 #: What became of a carrier whose landing could not be attributed.

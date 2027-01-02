@@ -494,6 +494,7 @@ from orchestrator.trip_escalation import (
     TripVerdict,
 )
 from orchestrator.unknown_tier_streak import PriorityGate, UnknownTierStreak
+from orchestrator.unsettled_landings import UnsettledLandings
 from orchestrator.verify import IncarnationStart, redispatch_admission
 from orchestrator.verify_admission_gate import AdmissionPriorityWiring
 from orchestrator.verify_admission_watch import ADMISSION_WATCH_INTERVAL_SECS, AdmissionWatch
@@ -13718,6 +13719,7 @@ class Harness:
             escalations=self._escalation_queue,
             provenance_conflict_sink=self._provenance_conflict_sink,
             schedule=self._schedule_coro_threadsafe,
+            unsettled=UnsettledLandings.for_project(self.config.project_root),
             project_root=str(self.config.project_root),
             delivered_checks=self.config.delivered_checks,
             recovery_emission=self.config.recovery_emission,
