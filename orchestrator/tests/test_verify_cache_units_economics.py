@@ -347,10 +347,16 @@ class TestTheUnitsAChangeMadeMiss:
         assert await days.changed() == {1: 1, 0: 1}
 
     @pytest.mark.asyncio
-    async def test_a_program_counts_on_each_day_a_new_compiler_first_built_it(self, days):
-        newer = {**BUILD_FACTS, 'rustc': '1.94.0'}
-        for facts in (BUILD_FACTS, BUILD_FACTS, _NEW_COMPILER, _NEW_COMPILER, newer):
-            await days.verify(_REBUILT, facts=facts)
+    @pytest.mark.parametrize(('compilers', 'changed'), [
+        (('1.92', '1.92', '1.93', '1.93', '1.94'), [0, 0, 1, 0, 1]),
+        (('1.92', '1.93', '1.92', '1.93', '1.92'), [0, 1, 0, 0, 0]),
+        (('1.92', '1.93', '1.93', '1.93', '1.93', '1.92'), [0, 1, 0, 0, 0, 1]),
+    ], ids=['two-upgrades', 'two-hosts-taking-turns', 'a-return-after-its-recordings-are-gone'])
+    async def test_a_program_counts_on_each_day_a_compiler_it_has_no_recording_of_built_it(
+        self, days, compilers, changed,
+    ):
+        for rustc in compilers:
+            await days.verify(_REBUILT, facts={**BUILD_FACTS, 'rustc': rustc})
             days.now += _DAY
 
-        assert await days.changed() == {5: 0, 4: 0, 3: 1, 2: 0, 1: 1}
+        assert list((await days.changed()).values()) == changed

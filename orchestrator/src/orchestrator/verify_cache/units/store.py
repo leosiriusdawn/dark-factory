@@ -1,8 +1,8 @@
 """The test-unit cache's durable half: its tables in the verify-cache registry file, beside A7's
 and never touching them (plans/verify-result-cache-prd-a8-recorded-runs.md R4, R6, A8.6).
 
-It holds unit recordings and build recordings, pins, and the loop's record of each class and each
-host. A recording's command, launch and observation set, and a build's inputs, are kept once each
+It holds unit recordings and build recordings, pins, the loop's record of each class and each host,
+and what each class cost and saved on each day. A recording's command, launch and observation set, and a build's inputs, are kept once each
 under the sha256 of their canonical JSON, since the units of one session share most of them. A
 recording expires RECORDING_MAX_AGE after its run (R6): no read returns it, and every admitting
 write deletes what has expired, as eviction deletes what it evicts. A unit keeps only its
@@ -896,14 +896,14 @@ def _count_verify(
     state_rows.write_sightings(conn, state.seen(verify, host, evidence_event_id, now))
 
 
-def _facts_built_before(conn: sqlite3.Connection, program: str, evidence_event_id: int) -> Iterator[Mapping[str, str]]:
-    """The facts of each build recording of *program* that the verify event *evidence_event_id* did not
-    make, most recent first, each read when it is asked for."""
-    for (facts,) in conn.execute(
-        'SELECT facts FROM test_unit_builds WHERE program = ? AND evidence_event_id <> ? ORDER BY build_id DESC',
-        (program, evidence_event_id),
-    ):
-        yield json.loads(facts)
+def _facts_built_before(conn: sqlite3.Connection, program: str, evidence_event_id: int) -> tuple[Mapping[str, str], ...]:
+    """The facts of the last RECORDINGS_PER_UNIT build recordings of *program* that the verify event
+    *evidence_event_id* did not make: a unit of it keeps no recording of an earlier build."""
+    rows = conn.execute(
+        'SELECT facts FROM test_unit_builds WHERE program = ? AND evidence_event_id <> ? ORDER BY build_id DESC LIMIT ?',
+        (program, evidence_event_id, RECORDINGS_PER_UNIT),
+    )
+    return tuple(json.loads(facts) for (facts,) in rows)
 
 
 def _decide_states(

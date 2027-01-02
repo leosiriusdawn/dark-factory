@@ -9,8 +9,8 @@ is neither "pays" nor "does not pay". A day no verify reported a unit of the cla
 
 changed_misses tells such a change from a change of the code, which is the class's ordinary cost, by
 what first kept a unit's recording from holding: something outside the checkout, or a processor
-count, affinity or limit of its process; or its program, when that was built with tools no earlier
-build of it was. A variable that differs is neither, and nor is a place tests write for each other.
+count, affinity or limit of its process; or its program, when that was built with tools none of its
+earlier builds was. A variable that differs is neither, and nor is a place tests write for each other.
 
 Everything here is a pure function; economics_rows.py keeps the days, and state.py is what a verdict
 does to the class.
@@ -50,7 +50,7 @@ _OF_THE_HOST: Final = frozenset({CommandPart.PROCESSORS, CommandPart.AFFINITY, C
 #: compiler, its flags or a library, is of the tools it was built with.
 _OF_THE_SELECTION: Final = frozenset({'packages', 'features'})
 
-#: The facts of each build recording of a program made before the verify in question, most recent first.
+#: The facts of each build of a program made before the verify in question that a recording may be of.
 BuiltBefore = Callable[[str], Iterable[Mapping[str, str]]]
 
 
@@ -195,19 +195,17 @@ def _changed(unit: TestUnitReport, new_tools: Callable[[str], str | None]) -> st
 
 def _new_tools(report: SessionReport, built_before: BuiltBefore) -> Callable[[str], str | None]:
     """For a program, a name of the tools *report* says it was built with, when it was built before and
-    never with these; else None."""
+    not with these; else None."""
     now = {build.program: _tools(build.facts) for build in report.builds}
 
     @functools.cache
     def named(program: str) -> str | None:
         if program not in now:
             return None
-        was_built = False
-        for facts in built_before(program):
-            if _tools(facts) == now[program]:
-                return None
-            was_built = True
-        return hashlib.sha256(canonical_json(now[program]).encode()).hexdigest() if was_built else None
+        before = [_tools(facts) for facts in built_before(program)]
+        if not before or now[program] in before:
+            return None
+        return hashlib.sha256(canonical_json(now[program]).encode()).hexdigest()
 
     return named
 

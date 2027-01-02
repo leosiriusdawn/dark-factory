@@ -62,19 +62,18 @@ def add_to_day(
 
 def class_days(conn: sqlite3.Connection) -> Mapping[TestUnitClass, tuple[ClassDay, ...]]:
     """The days kept of each class that has any, in order."""
-    changed = {
-        (unit_class, day): units for unit_class, day, units in conn.execute(
-            'SELECT unit_class, day, COUNT(DISTINCT test_unit) FROM ('
-            'SELECT unit_class, test_unit, MIN(day) AS day FROM test_unit_changed_misses '
-            'GROUP BY unit_class, test_unit, host, cause HAVING COUNT(*) = 1'
-            ') GROUP BY unit_class, day',
-        )
-    }
+    # Counted here, since grouping by day in SQL sorts, and a class's misses are enough to sort on disk.
+    changed: dict[tuple[str, str], set[str]] = {}
+    for unit_class, test_unit, day in conn.execute(
+        'SELECT unit_class, test_unit, MIN(day) FROM test_unit_changed_misses '
+        'GROUP BY unit_class, test_unit, host, cause HAVING COUNT(*) = 1',
+    ):
+        changed.setdefault((unit_class, day), set()).add(test_unit)
     days: dict[TestUnitClass, list[ClassDay]] = {}
     for unit_class, day, cost, saved, recorded_units in conn.execute(
         'SELECT unit_class, day, cost_cpu_seconds, saved_cpu_seconds, recorded_units FROM test_unit_days '
         'ORDER BY unit_class, day',
     ):
         days.setdefault(TestUnitClass(unit_class), []).append(ClassDay(
-            date.fromisoformat(day), cost, saved, changed.get((unit_class, day), 0), recorded_units))
+            date.fromisoformat(day), cost, saved, len(changed.get((unit_class, day), ())), recorded_units))
     return MappingProxyType({unit_class: tuple(kept) for unit_class, kept in days.items()})
