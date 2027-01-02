@@ -741,11 +741,11 @@ def test_lead_time_residual_is_never_negative_once_verify_is_scoped():
 
 def test_lead_time_verify_ignores_a_bool_duration_ms():
     result = _scoping_result()
-    # `_duration_minutes` rejects a bool; the old inline filter accepted it via
+    # `duration_minutes` rejects a bool; the old inline filter accepted it via
     # isinstance(True, int) and added 1 ms (1.667e-05 min) to the sum. An exact
     # 5.0 pins that the two code paths agree on what a usable duration is.
     assert result['verify']['p50'] == 5.0
-    assert mlt._duration_minutes({'duration_ms': True}) is None
+    assert mlt.duration_minutes({'duration_ms': True}) is None
 
 
 def test_lead_time_counts_a_negative_residual_rather_than_hiding_it():

@@ -292,7 +292,7 @@ def _split_landing(
     attempt = [
         (ts, minutes)
         for ts, row in _rows_in(verify_rows, attempt_start, finalized_ts)
-        if (minutes := _duration_minutes(row.get('data', {}))) is not None
+        if (minutes := duration_minutes(row.get('data', {}))) is not None
     ]
     lead = _minutes(queued_ts, finalized_ts)
     verify = sum(minutes for _, minutes in attempt) if attempt else None
@@ -331,7 +331,7 @@ def compute_lead_time(
     Neither `merge_queued` nor `merge_dequeued` carries an in-payload
     timestamp, so every duration here is a difference of row ``timestamp``
     columns.  Verify time is the sum of ``data['duration_ms']`` — read via
-    :func:`_duration_minutes`, NOT the events table's ``duration_ms`` COLUMN,
+    :func:`duration_minutes`, NOT the events table's ``duration_ms`` COLUMN,
     which `event_store.py` leaves NULL for this event type.
 
     THE DISPATCHES.  An internal re-queue
@@ -426,7 +426,7 @@ def compute_lead_time(
 UNKNOWN = '(unknown)'
 
 
-def _duration_minutes(data: dict[str, Any]) -> float | None:
+def duration_minutes(data: dict[str, Any]) -> float | None:
     """Minutes from a payload's ``duration_ms``, or ``None`` when unusable.
 
     `merge_verify` stores its duration in the JSON payload; the events table's
@@ -454,7 +454,7 @@ def compute_verify_by_runner(
     Emitted by `verify_runner.py::VerifyRunnerPool.dispatch`; ``runner`` is the
     host name that actually ran the verify ('local' for the orchestrator host,
     otherwise a configured remote).  Durations come from
-    ``data['duration_ms']`` — see :func:`_duration_minutes` for why the column
+    ``data['duration_ms']`` — see :func:`duration_minutes` for why the column
     is not read.
 
     A runner with no rows in the window is ABSENT from the result, never
@@ -485,7 +485,7 @@ def compute_verify_by_runner(
         data = event.get('data', {})
         runner = data.get('runner') or UNKNOWN
         passes[runner].append(bool(data.get('passed')))
-        minutes = _duration_minutes(data)
+        minutes = duration_minutes(data)
         if minutes is not None:
             durations[runner].append(minutes)
         reason = data.get('fallback_reason')
@@ -582,7 +582,7 @@ def compute_occupancy(
     verify_minutes: dict[str, float] = defaultdict(float)
     for event in verify_events:
         data = event.get('data', {})
-        minutes = _duration_minutes(data)
+        minutes = duration_minutes(data)
         if minutes is not None and data.get('runner'):
             verify_minutes[str(data['runner'])] += minutes
 

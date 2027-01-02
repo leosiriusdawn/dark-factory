@@ -11,6 +11,7 @@ from typing import Any, Generic, TypeVar
 
 import _checkout as _checkout
 from _report_stats import parse_instant
+from merge_lane_throughput import duration_minutes
 from orchestrator.merge_lane.verify_cancellation import (
     VerifyCancelCause,
     read_merge_verify_cancelled,
@@ -115,12 +116,12 @@ def _lease_timeline(heartbeats: Iterable[Event]) -> _Timeline[Sequence[Event]]:
 
 
 def _completed_run(event: Event) -> VerifyRun | None:
-    data, ended_at, duration_ms = event['data'], parse_instant(event['timestamp']), event['data'].get('duration_ms')
-    if ended_at is None or isinstance(duration_ms, bool) or not isinstance(duration_ms, (int, float)):
+    data, ended_at, minutes = event['data'], parse_instant(event['timestamp']), duration_minutes(event['data'])
+    if ended_at is None or minutes is None:
         return None
     return VerifyRun(
         request_ids=tuple(data.get('chain_request_ids') or ()), merge_commit=data.get('merge_sha'),
-        started_at=ended_at - timedelta(milliseconds=duration_ms), ended_at=ended_at,
+        started_at=ended_at - timedelta(minutes=minutes), ended_at=ended_at,
         ending=Verdict.GREEN if data.get('passed') else Verdict.RED, host=data.get('runner'),
     )
 
