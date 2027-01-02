@@ -319,7 +319,7 @@ class ChainResult:
       names the FIRST member, which was never attempted.
     * ``truncated_reason`` — ``'conflict'`` (genuine textual conflict — an
       expected, benign chain outcome), ``'train_request'`` (a
-      :class:`GroupMergeRequest`, which ``_do_train_merge`` owns),
+      ``merge_lane/types.py::GroupMergeRequest``, which ``_do_train_merge`` owns),
       ``'stacked_on_unlanded_base'`` (the item's branch carries a recorded
       stack base that never landed on main — benign: it takes the sequential
       path, where ``classify_and_merge`` un-stacks it first),

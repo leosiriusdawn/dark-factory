@@ -68,8 +68,8 @@ def remote_dispatch_live(lease: HostLease) -> bool:
 def lease_activity(lease: HostLease, pending_task: asyncio.Task[object] | None) -> LeaseActivity:
     """What *lease* is doing while finalize waits on *pending_task* (task 5290).
 
-    *pending_task* is :attr:`InflightEntry.pending_task`, so a parked gate
-    re-verify reads as running.
+    *pending_task* is ``merge_lane/pipeline_items.py::InflightEntry.pending_task``,
+    so a parked gate re-verify reads as running.
     """
     if pending_task is None:
         return LeaseActivity.DISPATCHING

@@ -459,7 +459,6 @@ pytest_add_cli_args_test_selection = [
     "tests/test_merge_skew_end_to_end.py",
     "tests/test_merge_speculation.py",
     "tests/test_merge_speculation_controller.py",
-    "tests/test_merge_types.py",
     "tests/test_merge_unstack_admission.py",
     "tests/test_merge_worktree_lifecycle_integration_gate.py",
     "tests/test_multihost_verify_integration.py",

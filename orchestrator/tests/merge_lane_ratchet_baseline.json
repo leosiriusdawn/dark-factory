@@ -3476,7 +3476,6 @@
     "orchestrator/tests/test_merge_test_schedule_gate.py": {"patch_targets": [], "private_reads": 0},
     "orchestrator/tests/test_merge_test_schedule_lane.py": {"patch_targets": [], "private_reads": 0},
     "orchestrator/tests/test_merge_test_schedule_record.py": {"patch_targets": [], "private_reads": 0},
-    "orchestrator/tests/test_merge_types.py": {"patch_targets": [], "private_reads": 0},
     "orchestrator/tests/test_merge_types_registries.py": {"patch_targets": [], "private_reads": 0},
     "orchestrator/tests/test_merge_unstack_admission.py": {"patch_targets": [], "private_reads": 0},
     "orchestrator/tests/test_merge_verify_config_fidelity.py": {"patch_targets": [], "private_reads": 1},

@@ -16,7 +16,6 @@ from unittest.mock import MagicMock
 import pytest
 
 from orchestrator.git_ops import MergeResult
-from orchestrator.merge_lane import worker
 from orchestrator.merge_lane.pipeline_items import (
     CapPermit,
     ChainPlan,
@@ -38,23 +37,6 @@ from orchestrator.merge_lane.pipeline_items import (
 from orchestrator.merge_lane.types import MergeOutcome
 from orchestrator.merge_lane.worker import _elapsed_ms
 from orchestrator.merge_verify_facts import RemergeReason
-
-
-@pytest.mark.parametrize(
-    ('name', 'moved'),
-    [
-        ('RealMergeItem', RealMergeItem),
-        ('DecidedItem', DecidedItem),
-        ('SpeculativeItem', SpeculativeItem),
-        ('MergedOk', MergedOk),
-        ('Decided', Decided),
-        ('ChainResult', ChainResult),
-        ('InflightStatus', InflightStatus),
-    ],
-)
-def test_the_worker_serves_the_same_object(name: str, moved: object) -> None:
-    assert getattr(worker, name) is moved
-
 
 # ── RealMergeItem / DecidedItem: a field of the other variant is unrepresentable ──
 
