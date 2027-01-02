@@ -2,14 +2,17 @@
 what was decided for each unit the command started, how its first attempt ended, the recordings and
 build recordings it made, why the rest made none, and the divergences close found.
 
-build_report reads the session alone: session.json, the journal, the pass documents open saved, each
-unit's decision (decide.py), the recordings those cite, and each collected unit (collector.py). A unit's first
-attempt fixes its decision and ending; a later attempt changes neither (R10).
+build_report reads the session alone: session.json, the journal, what begin handed on (leave_out.py),
+the pass documents open saved, each unit's decision (decide.py), the recordings those cite, and each
+collected unit (collector.py). A unit's first attempt fixes its decision and ending; a later attempt
+changes neither (R10).
 
 A unit that ran is recorded when the collector found no reason against it and every shared
 observation it made still holds (shared_paths.recheck); one that does not is counted under
 SHARED_PATH. A replayed unit whose recording's shared observation no longer answers as stored is a
-SHARED_PATH divergence, which voids the session (R1). A unit whose first attempt ran with the command
+SHARED_PATH divergence, which voids the session (R1). Every unit of a program left out of the build is
+reported as one that replayed, citing its recording (R2), and its shared observations are asked again
+in the same way; so is what open already found of it, and of the builds it compared, taken over. A unit whose first attempt ran with the command
 of a recording it held is compared with that recording, whatever reason it is reported to have run
 for, and divergence.py says what the two, and the later runs of one that failed, show (A8.6). A later
 run is no attempt: it adds no unit, no recording and no count. A Rust unit's recording carries its program's
@@ -41,6 +44,7 @@ from orchestrator.verify_cache.units import (
     divergence,
     journal,
     later_runs,
+    leave_out,
     shared_paths,
 )
 from orchestrator.verify_cache.units.collector import CollectedUnit
@@ -51,7 +55,9 @@ from orchestrator.verify_cache.units.documents import (
     CommandPart,
     DecisionReason,
     Divergence,
+    DivergenceKind,
     LaterRunOutcome,
+    LeftOutProgram,
     NotRecordedReason,
     ProgramTests,
     RecordedBuild,
@@ -94,9 +100,12 @@ REAL_SEAMS: Final = Seams()
 
 @dataclass(frozen=True)
 class _Passes:
-    """Every pass open saved: the programs by name, with the launch of the pass each came from."""
+    """Every pass open saved: the programs by name, with the launch of the pass each came from, those
+    whose builds open compared, and the divergences it found."""
 
     programs: Mapping[str, tuple[SavedProgram, RecordedLaunch]]
+    checked_builds: tuple[str, ...]
+    divergences: tuple[Divergence, ...]
 
     @property
     def built(self) -> tuple[ProgramTests, ...]:
@@ -140,11 +149,12 @@ def build_report(session_dir: Path, seams: Seams = REAL_SEAMS) -> SessionReport:
     asks = _Asks(session_dir, seams)
     places = _places(records)
     thresholds = shared_paths.thresholds_ns(records)
-    tally = _Tally([], Counter(reason for unit in collected.values() for reason in unit.reasons), [])
+    tally = _Tally([], Counter(reason for unit in collected.values() for reason in unit.reasons), list(passes.divergences))
     units: list[TestUnitReport] = []
     held_runs = _HeldRuns(session)
     later = tuple(record for record in records if isinstance(record, journal.LaterRunEnded))
-    for first in _first_attempts(records):
+    firsts = _first_attempts(records)
+    for first in firsts:
         decided = _decision(session_dir, first.test_unit, held_runs)
         if isinstance(first, journal.Replayed):
             units.append(_replayed_unit(first, decided))
@@ -159,9 +169,13 @@ def build_report(session_dir: Path, seams: Seams = REAL_SEAMS) -> SessionReport:
             _compare(unit, decided.held.run, later_runs.outcomes(session_dir, first.unit_dir, later), tally)
         if unit is not None and unit.recorded:
             _record(first, unit, passes, asks.of(first.policy_key), thresholds[first.unit_dir], tally)
+    left_out = _left_out(session_dir, records, firsts, passes, held_runs)
+    units.extend(_replay_of(cited) for program in left_out for cited in program.replays)
+    _recheck_left_out(left_out, asks, tally)
     return SessionReport(
-        host=_host(records, seams), ending=_ending(session_dir), built=passes.built, left_out=(), units=tuple(units),
-        recordings=tuple(tally.recordings), builds=passes.builds, checked_builds=(),
+        host=_host(records, seams), ending=_ending(session_dir), built=passes.built,
+        left_out=tuple(LeftOutProgram(program.program, program.build.build.tests, program.build.cites) for program in left_out),
+        units=tuple(units), recordings=tuple(tally.recordings), builds=passes.builds, checked_builds=passes.checked_builds,
         not_recorded=MappingProxyType(dict(tally.not_recorded)), divergences=tuple(tally.divergences), drawn=(),
         canary=session.canary, complete=tally.complete,
     )
@@ -188,11 +202,15 @@ class _Asks:
 
 def _passes(session_dir: Path, records: Sequence[journal.Record]) -> _Passes:
     programs: dict[str, tuple[SavedProgram, RecordedLaunch]] = {}
+    checked_builds: dict[str, None] = {}
+    divergences: list[Divergence] = []
     for opened in (record for record in records if isinstance(record, journal.Opened)):
         saved: SavedPass = load_pass((session_dir / journal.PASSES_DIR / opened.pass_name).read_bytes())
         for program in saved.programs:
             programs.setdefault(program.program, (program, saved.launch))
-    return _Passes(MappingProxyType(programs))
+        checked_builds.update(dict.fromkeys(saved.checked_builds))
+        divergences.extend(saved.divergences)
+    return _Passes(MappingProxyType(programs), tuple(checked_builds), tuple(divergences))
 
 
 def _places(records: Sequence[journal.Record]) -> shared_paths.SharedPlaces:
@@ -215,17 +233,31 @@ def _first_attempts(records: Iterable[journal.Record]) -> tuple[journal.Entered 
 
 
 class _HeldRuns:
-    """The runs a session's decisions hold, its recordings read once the first decision cites one."""
+    """The runs a session's decisions hold, its recordings read once something cites one."""
 
     def __init__(self, session: Session) -> None:
         self._session = session
 
     @cached_property
-    def _recordings(self) -> SessionRecordings | None:
+    def recordings(self) -> SessionRecordings | None:
         return decide.session_recordings(self._session)
 
     def cited_run(self, recording_id: int) -> CitedRun | None:
-        return None if self._recordings is None else self._recordings.cited_run(recording_id)
+        return None if self.recordings is None else self.recordings.cited_run(recording_id)
+
+
+def _left_out(
+    session_dir: Path, records: Sequence[journal.Record], firsts: Iterable[journal.Entered | journal.Replayed],
+    passes: _Passes, held_runs: _HeldRuns,
+) -> tuple[leave_out.LeftOut, ...]:
+    """The programs left out of the session's builds, with the units of them not among *firsts*."""
+    handed_on = [record for record in records if isinstance(record, journal.Begun)]
+    if not handed_on:
+        return ()
+    return leave_out.stays_left_out(
+        leave_out.begun_passes(session_dir, handed_on, held_runs.recordings),
+        built=passes.programs, started=frozenset(first.test_unit for first in firsts),
+    )
 
 
 def _decision(session_dir: Path, test_unit: str, held_runs: _HeldRuns) -> Decided | None:
@@ -238,9 +270,13 @@ def _decision(session_dir: Path, test_unit: str, held_runs: _HeldRuns) -> Decide
 def _replayed_unit(replayed: journal.Replayed, decided: Decided | None) -> TestUnitReport:
     if decided is None or decided.held is None or decided.decision is not TestUnitDecision.REPLAY:
         raise ValueError(f'unit {replayed.test_unit!r} was replayed, yet its decision holds no recording to replay')
-    held = decided.held
+    return _replay_of(decided.held)
+
+
+def _replay_of(held: CitedRun) -> TestUnitReport:
+    """The report of a unit whose earlier pass *held* stands."""
     return TestUnitReport(
-        replayed.test_unit, replayed.unit_class, TestUnitDecision.REPLAY, DecisionReason.HELD, TestUnitEnding.REPLAYED,
+        held.run.test_unit, held.run.unit_class, TestUnitDecision.REPLAY, DecisionReason.HELD, TestUnitEnding.REPLAYED,
         None, None, held.cites, held.run.cpu_seconds, (), (),
     )
 
@@ -356,6 +392,17 @@ def _recheck_replayed(
               if shared_paths.is_shared(observation, places)]
     if shared_paths.recheck_replayed(shared, ask):
         tally.divergences.append(divergence.of_replay(decided.held.run))
+
+
+def _recheck_left_out(left_out: Sequence[leave_out.LeftOut], asks: _Asks, tally: _Tally) -> None:
+    """Adds the divergence of each unit of *left_out* a shared answer of which has changed, but for those
+    open had found already."""
+    found = {one.subject for one in tally.divergences if one.kind is DivergenceKind.SHARED_PATH}
+    tally.divergences.extend(
+        divergence.of_replay(run)
+        for run in leave_out.with_changed_answers(left_out, asks.of, leave_out.ALL_BUT_THE_PROGRAM)
+        if run.test_unit not in found
+    )
 
 
 def _host(records: Sequence[journal.Record], seams: Seams) -> str:

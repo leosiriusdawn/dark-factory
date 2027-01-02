@@ -145,13 +145,12 @@ def hand_on(session_dir: Path, begun: BegunPass) -> None:
 
 
 def begun_passes(
-    session_dir: Path, records: Iterable[journal.Record], recordings: SessionRecordings | None,
+    session_dir: Path, records: Iterable[journal.Begun], recordings: SessionRecordings | None,
 ) -> tuple[BegunPass, ...]:
-    """What each begin of *records* handed on, in their order, its citations resolved in *recordings*,
-    the session's (None: they cannot be read). DocumentError for a document that cannot be read so: a
-    program may have been left out that nothing else names."""
-    return tuple(_begun_pass(session_dir / journal.BEGUN_DIR / record.document, recordings)
-                 for record in records if isinstance(record, journal.Begun))
+    """What the begins of *records* handed on, its citations resolved in *recordings*, the session's (None:
+    they cannot be read). DocumentError for a document that cannot be read so: a program may have been
+    left out that nothing else names."""
+    return tuple(_begun_pass(session_dir / journal.BEGUN_DIR / record.document, recordings) for record in records)
 
 
 def _begun_pass(path: Path, recordings: SessionRecordings | None) -> BegunPass:
@@ -163,7 +162,7 @@ def _begun_pass(path: Path, recordings: SessionRecordings | None) -> BegunPass:
 
 def begun_since_open(session_dir: Path, recordings: SessionRecordings | None) -> tuple[BegunPass, ...]:
     """What begin handed on since the session last opened a pass: of the pass that open is called for."""
-    unopened: list[journal.Record] = []
+    unopened: list[journal.Begun] = []
     for line in journal.read_lines(session_dir)[0]:
         if isinstance(line.record, journal.Opened):
             unopened.clear()
