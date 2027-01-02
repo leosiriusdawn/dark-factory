@@ -3,6 +3,7 @@ plans/verify-result-cache-prd-a8-recorded-runs.md A8.6 step 3)."""
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -33,6 +34,11 @@ def _evidence(
         None if ran is None else parts.ObservationSet(ran), later_runs), NOW)
 
 
+def _wrong_build(recorded: docs.BuildOutcome, built: docs.BuildOutcome) -> ev.Evidence:
+    evidence = _evidence(later_runs=(), kind=K.WRONG_BUILD)
+    return replace(evidence, divergence=replace(evidence.divergence, outcomes=docs.OutcomesDiffer(recorded, built)))
+
+
 @pytest.fixture
 def files(tmp_path: Path) -> ev.EvidenceFiles:
     return ev.EvidenceFiles(tmp_path / 'divergences')
@@ -42,7 +48,8 @@ class TestKeeping:
     @pytest.mark.parametrize('evidence', [
         _evidence(), _evidence(None, None, (), kind=K.WRONG_BUILD), _evidence(ran=None, later_runs=(), kind=K.SHARED_PATH),
         _evidence((), (_file('/usr/lib/libé.so'),)),
-    ], ids=['both-observed', 'neither-exists', 'no-run', 'nothing-recorded'])
+        _wrong_build(docs.BuildOutcome('id-1', frozenset({'a', 'b'})), docs.BuildOutcome('id-2', frozenset())),
+    ], ids=['both-observed', 'neither-exists', 'no-run', 'nothing-recorded', 'wrong-build'])
     def test_what_is_kept_is_read_back(self, files: ev.EvidenceFiles, evidence: ev.Evidence):
         files.keep(_NAME, evidence)
 
@@ -152,6 +159,29 @@ class TestTelling:
         assert missing in told
         assert other in told
         assert 'Only the' not in told
+
+    def test_a_wrong_build_tells_both_contents_and_the_tests_one_side_alone_lists(self, files: ev.EvidenceFiles):
+        files.keep(_NAME, _wrong_build(
+            docs.BuildOutcome('id-1', frozenset({'kept', 'gone'})), docs.BuildOutcome('id-2', frozenset({'kept', 'new'}))))
+
+        told = files.told(_NAME)
+
+        assert PROGRAM in told
+        [content] = [line for line in told.splitlines() if 'id-1' in line]
+        assert 'id-2' in content
+        assert '`kept`' not in told
+        assert told.index('Only the recording lists') < told.index('`gone`') < told.index('Only the build lists') < told.index('`new`')
+        assert 'the inputs of the two builds' in told
+
+    def test_a_wrong_build_of_the_same_content_says_so_and_cuts_a_long_list_of_tests(self, files: ev.EvidenceFiles):
+        files.keep(_NAME, _wrong_build(
+            docs.BuildOutcome('id-1', frozenset()), docs.BuildOutcome('id-1', frozenset(f'case_{n}' for n in range(200)))))
+
+        told = files.told(_NAME)
+
+        assert 'content came out as recorded' in told
+        assert told.count('`case_') == ev.DIFFERENCES_TOLD
+        assert f'and {200 - ev.DIFFERENCES_TOLD} more' in told
 
     def test_evidence_that_cannot_be_read_is_told_as_its_reason(self, files: ev.EvidenceFiles):
         assert f'{files.path(_NAME)} does not exist' in files.told(_NAME)
