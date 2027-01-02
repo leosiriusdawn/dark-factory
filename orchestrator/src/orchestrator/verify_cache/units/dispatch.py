@@ -111,6 +111,7 @@ _NEVER: Final = datetime.max.replace(tzinfo=UTC)
 #: What a verify event keeps of one session's faults, a row being no place for a journal.
 MAX_FAULTS: Final = 8
 MAX_FAULT_LENGTH: Final = 400
+_CANARY_NEVER_ENDED: Final = 'the canary was due and no call of the session ended it'
 #: Under the project's orchestrator data dir: the built client, and one directory per verify.
 SESSIONS_ROOT_NAME: Final = 'verify_units'
 _BIN_DIR: Final = 'bin'
@@ -200,6 +201,8 @@ class HandedSession:
                 faults.extend(found.faults)
             else:
                 use, report = SessionUse.VOID if found.void else SessionUse.REPORTED, found
+                if found.canary is CanaryState.DUE:
+                    faults.insert(0, _CANARY_NEVER_ENDED)
         return LegSession(
             self.module, self.leg, use, reason, report, journalled.failed_units, journalled.unended, timed_out,
             self.classes_on, _bounded(faults), started_at=self.started_at,

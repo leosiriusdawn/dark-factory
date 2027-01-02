@@ -592,6 +592,16 @@ class TestHowALegCommandsSessionEnded:
         [warning] = caplog.messages
         assert fault in warning
 
+    @pytest.mark.asyncio
+    async def test_a_canary_no_call_of_it_ended_is_named_however_many_faults_it_journalled(self, tmp_path):
+        many = [journal.Fault(None, f'fault {number}') for number in range(dispatch.MAX_FAULTS)]
+        canary_due = report(canary=docs.CanaryState.DUE)
+
+        outcome, _ = await _outcome(units_access(tmp_path), lambda d: leave(d, first_use(), *many, report=canary_due))
+
+        assert len(outcome.faults) == dispatch.MAX_FAULTS
+        assert any('canary' in fault for fault in outcome.faults)
+
     @pytest.mark.parametrize('canary', [docs.CanaryState.NOT_DUE, docs.CanaryState.PASSED])
     @pytest.mark.asyncio
     async def test_a_canary_not_due_or_passed_is_no_fault(self, tmp_path, canary):

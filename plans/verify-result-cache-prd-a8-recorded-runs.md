@@ -460,7 +460,9 @@ its sessions still running is admitted or backed. Two days in a row raise one le
 
 The project times the first call from outside, and no call comes before it, so the canary's time counts against
 that call. A call the project gives up on leaves the canary due, the next call runs it, and until one ends it
-the project builds and runs everything. A canary that has not ended after five minutes has failed.
+the project builds and runs everything. A canary that has not ended after five minutes has failed. A session
+that ends with its canary still due could not use the cache: it says so among its faults and counts towards
+R1's three in a row, so a host on which the project always gives up before the canary ends is reported.
 
 The dispatcher learns of a failure from a report, while other sessions of that host run. It dates a failure when
 it admits the report, and a pass when the session started. A session counts only if its host is not failing and
